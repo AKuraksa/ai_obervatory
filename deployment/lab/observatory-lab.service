@@ -1,0 +1,20 @@
+[Unit]
+Description=AI Observatory disposable lab
+After=network.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/observatory-lab
+LoadCredential=key:/opt/observatory-lab/secrets/backend.key
+LoadCredential=cert:/opt/observatory-lab/secrets/backend.pem
+LoadCredential=trust:/opt/observatory-lab/secrets/trust.json
+LoadCredential=inventory:/opt/observatory-lab/secrets/inventory.json
+ExecStart=/usr/bin/node /opt/observatory-lab/receiver.cjs
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077

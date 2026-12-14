@@ -1,0 +1,9 @@
+{
+  "type":"object",
+  "properties":{
+    "Enabled":{"type":"boolean"},
+    "Scope":{"type":"string"},
+    "Authority":{"type":"string"},
+    "ApprovedKey":{"type":"string"}
+  }
+}
