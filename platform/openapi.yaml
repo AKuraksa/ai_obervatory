@@ -1,0 +1,74 @@
+openapi: 3.1.0
+info: {title: AI Observatory, version: 0.2.0}
+servers: [{url: 'https://audit.example.test:9443'}]
+paths:
+  /events:
+    post:
+      summary: Accept one signed, uncompressed UTF-8 event of at most 1024 bytes
+      parameters:
+        - {name: X-Key, in: header, required: true, schema: {type: string, pattern: '^[a-f0-9]{64}$'}}
+        - {name: X-Public, in: header, required: true, schema: {type: string, contentEncoding: base64}}
+        - {name: X-Signature, in: header, required: true, schema: {type: string, contentEncoding: base64}}
+        - {name: X-Grant, in: header, required: true, schema: {type: string, contentEncoding: base64}}
+        - {name: X-Scope, in: header, required: true, schema: {enum: [local, fleet, profile, endpoint]}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: Closed combinations and UTC constraints in protocol.cjs and sensor/contract.js
+              required: [v, id, day, sensor, registry, service, kind, source, confidence]
+              properties:
+                v: {enum: [1, 2]}
+                id: {type: string, format: uuid}
+                day: {type: string, format: date}
+                sensor: {const: 1}
+                registry: {const: 1}
+                service: {enum: [chatgpt, claude, gemini, copilot, cursor, windsurf, ollama, lmstudio, gpt4all, chatgpt-desktop, claude-desktop, github-copilot, cline, continue, roo-code, available, unsupported]}
+                kind: {enum: [visit, interaction, permission, file, installed, running, extension, coverage]}
+                source: {enum: [document, send_click, browser_query, unavailable, picker, drop, adapter_submit, package, managed_extension, cim, probe]}
+                confidence: {enum: [inferred, observed, unknown]}
+                capability: {enum: [camera, microphone, geolocation, notifications]}
+                state: {enum: [prompt, granted, denied, unknown, selected, attempted]}
+                size: {enum: [zero, small, medium, large]}
+                type: {enum: [unknown, document, image, archive, other]}
+                outcome: {const: unknown}
+      responses:
+        '204': {description: Accepted or duplicate}
+        '400': {description: Invalid schema or envelope}
+        '401': {description: Authentication failed}
+        '403': {description: Revoked}
+        '409': {description: Conflicting UUID}
+        '413': {description: Too large}
+        '429': {description: Rate exceeded}
+        '503': {description: Storage failure}
+  /health:
+    get:
+      responses:
+        '204': {description: Live}
+  /ready:
+    get:
+      responses:
+        '204': {description: Database available}
+        '503': {description: Database unavailable}
+  /report:
+    servers: [{url: 'http://receiver:9081'}]
+    get:
+      security: [{operator: []}]
+      responses:
+        '200': {description: Aggregate statistics and role-limited inventory}
+        '401': {description: Authentication required}
+  /revoke/{id}:
+    servers: [{url: 'http://receiver:9081'}]
+    post:
+      security: [{operator: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: '^[a-f0-9]{64}$'}}
+      responses:
+        '204': {description: Revoked}
+        '403': {description: Administrator required}
+components:
+  securitySchemes:
+    operator: {type: http, scheme: bearer}

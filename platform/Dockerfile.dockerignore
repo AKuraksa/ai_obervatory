@@ -1,0 +1,12 @@
+**
+!sensor/contract.js
+!platform/package*.json
+!platform/protocol.cjs
+!platform/app/**
+!platform/components/**
+!platform/server/**
+!platform/migrations/**
+!platform/tsconfig.json
+!platform/next.config.mjs
+!platform/postcss.config.mjs
+!platform/tailwind.config.js

@@ -35,7 +35,7 @@ if($LabIP){
  [IO.File]::WriteAllText("$root\hosts-entry.txt",$line,[Text.Encoding]::ASCII)
  [IO.File]::AppendAllText($hostsFile,$line,[Text.Encoding]::ASCII)
 }
-foreach($name in 'station.cjs','enroll.cjs','endpoint.cjs','endpoint.ps1','diagnose.ps1','remove.ps1'){
+foreach($name in 'station.cjs','profile.cjs','enroll.cjs','endpoint.cjs','endpoint.ps1','diagnose.ps1','remove.ps1'){
  Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root
 }
 foreach($p in $paths){

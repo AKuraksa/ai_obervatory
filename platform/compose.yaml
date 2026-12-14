@@ -1,0 +1,60 @@
+name: observatory
+services:
+  database:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: observatory
+      POSTGRES_PASSWORD: ${DB_ROOT:?}
+      APP_PASSWORD: ${DB_KEY:?}
+    command: ["postgres","-c","log_min_error_statement=panic","-c","log_parameter_max_length_on_error=0"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./ops/init.sh:/docker-entrypoint-initdb.d/create.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres -d observatory"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [store]
+    restart: unless-stopped
+  receiver:
+    build: {context: .., dockerfile: platform/Dockerfile}
+    image: observatory-local:0.2
+    environment:
+      DATABASE_URL: postgres://obs:${DB_KEY:?}@database/observatory
+      ANCHOR: /anchor
+      ADMIN_KEY: ${ADMIN_KEY:?}
+      VIEWER_KEY: ${VIEWER_KEY:?}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      BIND: 0.0.0.0
+      INTERNAL_PROXY: '1'
+    volumes: ["./state/anchor:/anchor:ro"]
+    networks: [store,control,ingress]
+    depends_on:
+      database: {condition: service_healthy}
+    restart: unless-stopped
+  console:
+    image: observatory-local:0.2
+    command: ["node","node_modules/next/dist/bin/next","start","-H","0.0.0.0"]
+    environment: {MANAGEMENT_URL: 'http://receiver:9081', __NEXT_PRIVATE_ORIGIN: 'http://127.0.0.1:3000'}
+    networks: [control,ui]
+    depends_on: [receiver]
+    restart: unless-stopped
+  gateway:
+    image: nginx:stable-alpine
+    volumes:
+      - ./ops/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./state/tls:/etc/obs:ro
+    ports:
+      - "${BIND_IP:?}:9443:9443"
+      - "${ADMIN_IP:-127.0.0.1}:443:443"
+    networks: [ingress,ui,front]
+    depends_on: [receiver,console]
+    restart: unless-stopped
+volumes: {pgdata: {}}
+networks:
+  store: {internal: true}
+  control: {internal: true}
+  ingress: {internal: true}
+  ui: {internal: true}
+  front: {}
