@@ -1,0 +1,37 @@
+{
+  "name": "observatory-platform",
+  "version": "0.2.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "tsc -p server && next build --webpack",
+    "start": "next start",
+    "test": "node --test test/*.test.cjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "pg": "^8",
+    "reflect-metadata": "^0.2",
+    "rxjs": "^7",
+    "next": "^16",
+    "react": "^19.2",
+    "react-dom": "^19.2",
+    "lucide-react": "^0.577.0",
+    "class-variance-authority": "^0.7",
+    "clsx": "^2",
+    "tailwind-merge": "^3"
+  },
+  "devDependencies": {
+    "postcss": "^8.5",
+    "tailwindcss": "^3.4",
+    "typescript": "^5.9",
+    "@types/node": "^24",
+    "@types/pg": "^8",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/express": "^5"
+  }
+}

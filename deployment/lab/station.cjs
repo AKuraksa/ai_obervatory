@@ -10,6 +10,7 @@ const dir=path.join(process.env.LOCALAPPDATA,'ObservatoryLab-'+cfg.id,channel+'-
 const file=kind=>path.resolve(location,slot+'-'+kind+'.json');
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8'));
 async function main(){
+ require('./profile.cjs')(dir,cfg.id,mode==='prepare');
  if(mode==='trust'){
    const {X509Certificate,createHash}=require('node:crypto');
    const ca=new X509Certificate(fs.readFileSync(location));
@@ -25,15 +26,31 @@ async function main(){
    console.log('Temporary profile CA installed. Never use this profile outside the isolated lab.');
    return;
  }
- assert(['prepare','prove','accept','enroll','test','deny','offline'].includes(mode));
- if(mode!=='prepare')assert(fs.existsSync(path.join(dir,'lab-owner')));
- if(mode==='prepare' && fs.existsSync(dir))assert.equal(fs.readFileSync(path.join(dir,'lab-owner'),'utf8'),cfg.id);
+ assert(['prepare','prove','accept','enroll','test','deny','offline','files','malformed'].includes(mode));
+ if(mode==='malformed'){
+   const https=require('node:https'),ca=fs.readFileSync(location);
+   const probe=(method,route,status)=>new Promise((resolve,reject)=>{
+     const req=https.request({hostname:cfg.host,path:route,method,ca,rejectUnauthorized:true,
+       headers:method==='POST'?{'Content-Type':'application/json'}:{}},res=>{
+       res.resume();
+       res.on('error',reject);
+       res.on('end',()=>res.statusCode===status?resolve():reject(Error('Unexpected HTTP status '+res.statusCode)));
+     });
+     req.on('error',reject);
+     req.setTimeout(5000,()=>req.destroy(Error('Probe timeout')));
+     req.end(method==='POST'?'{}':undefined);
+   });
+   await probe('GET','/health',200);
+   await probe('POST','/events',400);
+   await probe('GET','/events',405);
+   console.log('PASS HTTP 200 / 400 / 405. Verify zero aggregate delta on VM1.');
+   return;
+ }
  const ctx=await chromium.launchPersistentContext(dir,{channel,headless:false,chromiumSandbox:true,
    ignoreDefaultArgs:['--disable-extensions'],args:['--profile-directory=Default']});
  try{
    const page=ctx.pages()[0]||await ctx.newPage();
    if(mode==='prepare'){
-     fs.writeFileSync(path.join(dir,'lab-owner'),cfg.id);
      await page.goto((channel==='chrome'?'chrome':'edge')+'://certificate-manager/localcerts').catch(()=>{});
      await pause(500);
      await page.goto(channel==='chrome'?'chrome://extensions/':'edge://extensions/');
@@ -74,7 +91,20 @@ async function main(){
    assert.equal(await authorized(),mode!=='deny');
    const origin='https://'+cfg.host;
    let posts=0,acks=0;
-   ctx.on('request',r=>{if(r.url()===origin+'/events'&&r.method()==='POST')posts++});
+   const canary=require('node:crypto').randomUUID(),events=[];
+   let unsafe=false;
+   ctx.on('request',r=>{
+     if(r.url()!==origin+'/events'||r.method()!=='POST')return;
+     posts++;
+     if(mode==='files'){
+       const body=r.postData()||'';
+       try{
+         const event=JSON.parse(body);
+         if(body.includes(canary)||!require('./sensor/contract.js')(event,['chatgpt']))unsafe=true;
+         else events.push(event);
+       }catch{unsafe=true}
+     }
+   });
    ctx.on('response',r=>{if(r.url()===origin+'/events'&&r.status()===204)acks++});
    ctx.on('requestfailed',r=>{if(r.url()===origin+'/events')console.log(r.failure()?.errorText.match(/ERR_[A-Z_]+/)?.[0]||'transport error')});
    const response=await page.goto(origin+'/fixture/');
@@ -88,13 +118,38 @@ async function main(){
      await new Promise(resolve=>process.stdin.once('data',resolve));process.stdin.pause();
      assert.equal(acks,5);
    }
+   if(mode==='files'){
+     assert.equal(acks,5);
+     const picker=path.join(require('node:os').tmpdir(),canary+'-a.txt');
+     fs.writeFileSync(picker,'content-a-'+canary,{flag:'wx'});
+     try{
+       await page.locator('#file').setInputFiles(picker);
+       for(let i=0;i<80 && acks<6;i++)await pause(100);
+       assert.equal(acks,6);
+     }finally{fs.unlinkSync(picker)}
+   }
    await page.locator('button').click({timeout:5000});
+   if(mode==='files'){
+     const file=path.join(require('node:os').tmpdir(),canary+'-b.txt');
+     fs.writeFileSync(file,'content-b-'+canary,{flag:'wx'});
+     try{
+       const box=await page.locator('button').boundingBox();
+       const session=await ctx.newCDPSession(page);
+       for(const type of ['dragEnter','dragOver','drop'])
+         await session.send('Input.dispatchDragEvent',{type,x:box.x+5,y:box.y+5,data:{items:[],files:[file],dragOperationsMask:1}});
+       for(let i=0;i<100 && acks<9;i++)await pause(100);
+     }finally{fs.unlinkSync(file)}
+     assert(!unsafe,'Canary or invalid event in request');
+     assert.deepEqual(events.map(e=>e.source).filter(s=>['picker','drop','adapter_submit'].includes(s)).sort(),['adapter_submit','drop','picker']);
+     assert.deepEqual(events.map(e=>e.kind).sort(),['file','file','file','interaction','permission','permission','permission','permission','visit']);
+     assert(events.filter(e=>e.kind==='file').every(e=>e.outcome==='unknown'));
+   }
    assert.equal(await page.locator('output').innerText(),'1');
    await pause(500);
    for(let i=0;i<240 && await sw.evaluate(()=>pending.size>0);i++)await pause(100);
    assert(await sw.evaluate(()=>pending.size===0));
    console.log({posts,acks});
-   assert.deepEqual([posts,acks],mode==='deny'?[0,0]:mode==='offline'?[8,5]:[6,6]);
+   assert.deepEqual([posts,acks],mode==='deny'?[0,0]:mode==='offline'?[8,5]:mode==='files'?[9,9]:[6,6]);
    console.log('PASS',mode);
  }finally{await ctx.close()}
 }

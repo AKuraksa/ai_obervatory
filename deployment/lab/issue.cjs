@@ -24,7 +24,7 @@ const transport=path.join(ext,'transport.js'), source=fs.readFileSync(transport,
 if(source.split('https://127.0.0.1:9443/events').length!==2)throw Error('Transport template changed');
 fs.writeFileSync(transport,source.replace('https://127.0.0.1:9443/events',origin+'/events'));
 fs.writeFileSync(path.join(ext,'station.html'),'<!doctype html><title>Lab enrollment</title>Disposable installation only');
-for(const f of ['station.ps1','station.cjs','endpoint.cjs','endpoint.ps1','diagnose.ps1','remove.ps1','runtime/enroll.cjs'])
+for(const f of ['station.ps1','station.cjs','profile.cjs','endpoint.cjs','endpoint.ps1','diagnose.ps1','remove.ps1','runtime/enroll.cjs'])
  fs.copyFileSync(path.join(__dirname,f),path.join(client,path.basename(f)));
 fs.writeFileSync(path.join(client,'deployment.json'),JSON.stringify({host,id,policy:issuer.policy}));
 function put(file,data){

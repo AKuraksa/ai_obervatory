@@ -1,0 +1,31 @@
+AI Observatory 0.2.0 development inventory
+
+Apache-2.0 covers first-party source. No paid component is required. The source bundle contains a lockfile and excludes node_modules, browser binaries, container layers, npm and the .NET runtime. The Windows build is framework dependent. Operators obtain .NET 8, Node 24, PostgreSQL, Nginx and Docker-compatible tooling separately under their own terms.
+
+The platform CycloneDX file lists all 262 npm lockfile entries with integrity hashes and declared licenses. Sources are registry.npmjs.org. MIT, ISC, Apache-2.0, BSD-3-Clause and 0BSD are permissive with applicable notices. The MIT terms of busboy 1.6.0 and streamsearch 1.1.0 were checked inside the integrity-verified registry archives (Brian White). caniuse-lite contains CC-BY-4.0 data from https://github.com/browserslist/caniuse-lite and https://caniuse.com/ under https://creativecommons.org/licenses/by/4.0/. Retain attribution. Optional sharp/libvips binaries carry LGPL-3.0-or-later terms alongside other licenses. Preserve replaceability, notices, corresponding sources and relevant relinking rights when redistributing images. Do not relicense those libraries as Apache. No such image distribution is approved. Registry metadata does not audit embedded native or WebAssembly dependencies. Independently scan final images before release.
+
+NestJS, Next.js, React, Tailwind CSS and pg use MIT. TypeScript, RxJS and PGlite use Apache-2.0. Lucide icons use ISC and inherited icon notices. Keep each installation's LICENSE and NOTICE files. Playwright Core (Apache-2.0) is an external test prerequisite. No Sysmon, Wazuh, Chromium or provider code incorporated. npm CLI (Artistic-2.0) was used only as a tool. Existing lab notices and provenance remain in docs/COMPONENTS.md.
+
+platform/components/card.tsx adapts Card from shadcn-ui/ui, revision c257f688cf4de7ec10cc1be84cad29cd4631182c, apps/v4/registry/new-york-v4/ui/card.tsx. Styling and class merger changed.
+
+MIT License
+
+Copyright (c) 2023 shadcn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

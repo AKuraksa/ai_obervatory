@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"commonjs","target":"ES2022","strict":true,"skipLibCheck":true,"experimentalDecorators":true,"emitDecoratorMetadata":true,"esModuleInterop":true,"outDir":"../dist","rootDir":"."},"include":["*.ts"]}

@@ -1,0 +1,73 @@
+# Phase 2 file inventory
+
+This list covers the Phase 2 work only. Earlier uncommitted lab, research and user changes remain separate. The original sensor source is a build input. Platform-specific assembly happens on a copy.
+
+- .github/workflows/platform.yml
+- AGENTS.md
+- ARCHITECTURE.md
+- CHANGELOG.md
+- PRIVACY.md
+- README.md
+- ROADMAP.md
+- SECURITY.md
+- THIRD_PARTY_NOTICES
+- THREAT-MODEL.md
+- docs/PHASE-2.md
+- docs/PHASE-2-FILES.md
+- docs/PROJECT-SPECIFICATION.md
+- docs/adr/0007-modules.md
+- research/reports/TECHNOLOGIES.md
+- research/reports/VMWARE-RESULTS.md
+- tests/tls.cjs
+- platform/.gitattributes
+- platform/.gitignore
+- platform/Dockerfile
+- platform/Dockerfile.dockerignore
+- platform/README.md
+- platform/app/access.ts
+- platform/app/catalog.ts
+- platform/app/layout.tsx
+- platform/app/page.tsx
+- platform/app/style.css
+- platform/components/card.tsx
+- platform/compose.yaml
+- platform/demo.cjs
+- platform/issuer.cjs
+- platform/migrations/001.sql
+- platform/next.config.mjs
+- platform/openapi.yaml
+- platform/ops/backup.sh
+- platform/ops/init.sh
+- platform/ops/nginx.conf
+- platform/ops/policy.cjs
+- platform/ops/release.cjs
+- platform/ops/restore.sh
+- platform/ops/sbom.cjs
+- platform/ops/setup.sh
+- platform/ops/tickets.cjs
+- platform/package-lock.json
+- platform/package-sensor.cjs
+- platform/package.json
+- platform/postcss.config.mjs
+- platform/protocol.cjs
+- platform/register.js
+- platform/sbom.cdx.json
+- platform/server/main.ts
+- platform/server/store.ts
+- platform/server/tsconfig.json
+- platform/tailwind.config.js
+- platform/test/browser.cjs
+- platform/test/console.cjs
+- platform/test/guest.cjs
+- platform/test/mv3.cjs
+- platform/test/path.test.cjs
+- platform/tsconfig.json
+- platform/windows/.gitignore
+- platform/windows/Authorize.ps1
+- platform/windows/Endpoint.csproj
+- platform/windows/Install.ps1
+- platform/windows/NuGet.Config
+- platform/windows/Program.cs
+- platform/windows/Remove.ps1
+
+Outputs under platform/dist/packages are intentionally ignored. The platform inventory is separate from the historical lab SBOM. The package excludes the build cache, source worktrees, host credentials, browser profiles and operator tickets.

@@ -1,0 +1,89 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "AI Observatory lab",
+      "version": "0.1.2",
+      "bom-ref": "lab",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "application",
+      "name": "Node.js",
+      "version": "24.22.1",
+      "scope": "required",
+      "bom-ref": "Node.js",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "name": "OpenSSL CLI",
+      "version": "4.1.0",
+      "scope": "optional",
+      "bom-ref": "OpenSSL CLI",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "name": "playwright-core",
+      "version": "1.64.0-beta-1791568591000",
+      "scope": "optional",
+      "bom-ref": "playwright-core",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "name": "Chrome for Testing",
+      "version": "156.0.8078.4",
+      "scope": "optional",
+      "bom-ref": "Chrome for Testing",
+      "licenses": [
+        {
+          "license": {
+            "name": "Chrome for Testing distribution terms and bundled third-party notices"
+          }
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "lab",
+      "dependsOn": [
+        "Node.js",
+        "OpenSSL CLI",
+        "playwright-core",
+        "Chrome for Testing"
+      ]
+    }
+  ]
+}

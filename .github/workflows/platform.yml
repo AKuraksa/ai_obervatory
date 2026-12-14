@@ -1,0 +1,52 @@
+name: Platform development checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Windows, X64, ephemeral-observatory-lab]
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      ENDPOINT_TEST: '1'
+      CONSOLE_TEST: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Confirm checkout and dependencies
+        shell: pwsh
+        run: |
+          if ((git rev-parse --show-object-format) -ne 'sha256') {throw 'Expected SHA-256'}
+          node platform/ops/sbom.cjs
+          if ($LASTEXITCODE) {throw 'Dependency policy'}
+          git diff --exit-code platform/sbom.cdx.json
+          if ($LASTEXITCODE) {throw 'Update SBOM'}
+          Set-Location platform
+          npm ci --ignore-scripts --no-fund --no-audit
+          if ($LASTEXITCODE) {throw 'Lockfile install'}
+          npm audit --audit-level=high
+      - name: Build, verify and assemble unsigned candidates
+        working-directory: platform
+        shell: pwsh
+        run: |
+          dotnet build windows/Endpoint.csproj -c Release --configfile windows/NuGet.Config
+          if ($LASTEXITCODE) {throw 'Endpoint'}
+          npm run build
+          if ($LASTEXITCODE) {throw 'Build'}
+          foreach ($script in 'test/path.test.cjs','test/mv3.cjs','../tests/security.cjs','../tests/validation.cjs','ops/release.cjs') {
+            if ($script.StartsWith('../')) {Push-Location ..; node $script.Substring(3); Pop-Location}
+            else {node $script}
+            if ($LASTEXITCODE) {throw "Failed $script"}
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-synthetic-candidates
+          path: platform/dist/packages/
+          retention-days: 3

@@ -184,6 +184,12 @@ In direct IPv4 and B, Windows diagnose.ps1 uses OS trust and should fail with an
 
 After every run execute `sudo bash diagnose.sh` on VM1. A successful fresh profile run must add one visit, four permission snapshots and one send click. Verify **six HTTP 204 acknowledgments and six new aggregate observations**. A duplicate also returns 204, so both checks are needed. Signals trigger aggregate output only. No raw event log. See [scenarios and diagnostics](SCENARIOS.md). No phase gate is approved by packaging this kit.
 
+### Existing batch
+
+For an existing disposable guest with this same lab version, close both browsers and take a snapshot. Transfer only the reviewed station.cjs and profile.cjs together. Compare SHA-256 against the trusted source, then copy both into the protected C:\ObservatoryLab directory as the administrator. Preserve the ACL, deployment.json, sensor, policies, CA and profiles. Return to the non-administrator account for the [automated probes](SCENARIOS.md#repeatable-controls-for-an-existing-private-ca-batch). No new batch is needed for those two probes.
+
+Only prepare may initialize an absent or empty profile directory. All other operations, including trust, require a matching lab-owner. A nonempty directory with an absent or invalid marker is refused. Never manufacture a marker to claim existing data. Restore a known-good snapshot if ownership cannot be established. This guard prevents accidental reuse and does not authenticate a local administrator.
+
 ## 7. Remove the lab
 
 Close browsers and stop issuance. Run the first command in every synthetic account before removing the machine folder. Use a shell outside that folder. Then run the second in elevated 64-bit PowerShell.

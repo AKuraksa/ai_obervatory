@@ -18,6 +18,19 @@ For a domain session repeat on a separately authorized test domain only. This pa
 
 ## Transport and functional cases
 
+### Repeatable controls for an existing private CA batch
+
+Use the [driver update instructions](README.md#existing-batch) before running these commands. On VM1 take a baseline with `sudo bash diagnose.sh` before each command and check the delta afterwards with no other traffic. On VM2 use the slot owner and the existing PW_MODULE setting.
+
+```powershell
+Set-Location C:\ObservatoryLab
+node .\station.cjs malformed chrome 1 C:\Transfer\front-ca.pem
+node .\station.cjs files chrome 1
+node .\station.cjs files msedge 2
+```
+
+The independent Node HTTPS client uses the verified lab CA and requires 200 for health, 400 for an empty JSON object and 405 for GET on events. Expect zero new observations. This does not test browser trust. Each files run requires nine POSTs, nine acknowledgments and a separate aggregate increase of nine. Expect one visit, four permission snapshots, one picker, one click, one inferred attempt and one drop. All three file observations must retain unknown outcome. The driver creates unique temporary picker and drop files, checks observed event bodies against the closed contract and canary, and removes the temporary files. This check covers observed event requests only. It cannot certify all network paths, local storage or server logs. A blocked drag simulation is a test failure to investigate.
+
 Run commands in C:\ObservatoryLab using the slot's original account. Start each test with a working /health and a recorded baseline from Debian diagnose.sh unless specifically testing a failure. The harness accesses only the lab fixture and local installation page. Application requests use HTTPS with no cookies, redirect following or response-body parsing by the worker.
 
 | Case | Action | Acceptance |
