@@ -1,3 +1,31 @@
+@'
+
+# Research repositories
+/research/upstream/
+
+# Git backup
+/.git-backup/
+
+# Local deployment
+/deployment/local/
+/data/
+
+# Dependencies and build
+node_modules/
+.next/
+dist/
+coverage/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+'@ | Add-Content -Path .gitignore
+
 # Logs
 logs
 *.log
