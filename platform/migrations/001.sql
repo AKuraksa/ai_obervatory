@@ -12,3 +12,7 @@ CREATE TABLE IF NOT EXISTS migrations(version integer PRIMARY KEY);
 INSERT INTO migrations VALUES(1) ON CONFLICT DO NOTHING;
 ALTER TABLE daily ADD COLUMN IF NOT EXISTS contributors text[] NOT NULL DEFAULT '{}';
 INSERT INTO migrations VALUES(2) ON CONFLICT DO NOTHING;
+
+-- Additive inventory only. Compatible with older senders and schema-2 receivers.
+ALTER TABLE sensors ADD COLUMN IF NOT EXISTS hostname varchar(63);
+ALTER TABLE sensors ADD COLUMN IF NOT EXISTS named_at bigint;

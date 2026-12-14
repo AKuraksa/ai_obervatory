@@ -1,0 +1,27 @@
+# Monitoring capabilities · 0.2.3
+
+The executable registry is platform/registry.cjs. Unsupported candidates have no enabled rule. Experimental indicates reviewed identifiers with incomplete runtime validation. Verified is reserved for independent acceptance. Deprecated indicates a retired rule, with no new collection. No live product has verified status in this release.
+
+| Module | Local evidence and authorization | Limits and diagnostic |
+|---|---|---|
+| Chromium browser | Local fixture ticket or managed grant, exact HTTPS origins, isolated content scripts, storage. Six synthetic adapters. | Popup reports grant validity. DOM drift yields no matching action. Coverage form signal is a single early snapshot. |
+| Desktop | Windows HKLM policy, LocalService filtered CIM, machine and accessible uninstall records. | Product and original filename plus optional publisher pin. Partial on denied metadata. No broad lifecycle subscription. |
+| IDE | Approved publisher and name plus versioned package manifest or prior managed receipt. | No workspace, extension state or secrets. No access to other user profiles by privilege escalation. |
+| CLI | Exact npm package under Program Files/nodejs/node_modules or reviewed Unix roots. | Portable, Python and shell launches unknown. Aider and OpenCode unsupported. No Node or Python process attribution. |
+| Local AI | Windows Ollama, LM Studio, GPT4All presence samples. Experimental Linux Ollama binary presence. | No availability or inference API. Jan, llama.cpp and Open WebUI unsupported. |
+| Network | Separate network grant, one locally minimized set of exact origins per interval. | No general DNS access or endpoint linkage. New snapshot required. |
+| Provider | Synthetic aggregate input only. | No live credentials, ingestion or deployment. |
+
+Chrome and Edge are experimental managed targets. Chromium automation used intercepted transport and synthetic markup. Firefox and Brave are packaging experiments only. Firefox worker compatibility, managed storage and signing are unverified. Brave policy scope and privacy controls were not exercised. Other browsers unsupported. The four inherited adapters require their original editor and send control inside one form. Perplexity expects #ask-input with Submit. DeepSeek requires textarea#chat-input plus submit button. Neither new adapter supports alternate controls. Exact origins are [ChatGPT](https://chatgpt.com), [Claude](https://claude.ai), [Gemini](https://gemini.google.com), [Copilot](https://copilot.microsoft.com), [Perplexity](https://www.perplexity.ai) and [DeepSeek](https://chat.deepseek.com). No wildcard subdomains. Clipboard read/write are descriptor queries only. File handles have no authorized general permission feed here.
+
+Source checks covered [Codex](https://github.com/openai/codex), [Claude Code](https://github.com/anthropics/claude-code), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Ollama](https://github.com/ollama/ollama/blob/main/docs/linux.mdx), [Cline](https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev), [Continue](https://marketplace.visualstudio.com/items?itemName=Continue.continue) and [Copilot](https://marketplace.visualstudio.com/items?itemName=GitHub.copilot). Roo Code remains a legacy candidate whose marketplace listing could not be independently reconfirmed. Other inherited Windows names are provisional. [VS Code extension APIs](https://code.visualstudio.com/api/references/vscode-api) could report host-local activation, which would not establish a prompt. No IDE plug-in ships. Cursor, Windsurf and JetBrains metadata layouts require separate host testing.
+
+## Integration choices
+
+A trusted resolver-side job may export only approved positive indicators. [Pi-hole authentication](https://docs.pi-hole.net/api/auth/) entails administrative session exposure. Do not forward the query database. OPNsense and Wazuh should perform exact indicator filtering before export. IP-only firewall flows cannot reliably distinguish shared infrastructure. No direct appliance connector or paid add-on is required.
+
+[OpenAI Admin APIs](https://developers.openai.com/api/docs/guides/admin-apis) require organizational administrative authority. Audit actions, actors and project details would expose unnecessary identity data. [Claude usage and cost APIs](https://platform.claude.com/docs/en/manage-claude/usage-cost-api) distinguish Console administration from Enterprise analytics. Only a coarse request presence summary is modeled. Exact tenant entitlements, numeric limits and additional fees remain unverified. Before enabling any connector require a separately controlled read-only principal, tenant approval, secret vault, explicit quota and cost review, source-side reduction and expiry. Reject a connector requiring unrestricted admin privileges. No key belongs on the audit receiver. The fixture accepts only provider and bounded requests and produces no signed event.
+
+## 0.2.4 scope update
+
+Administrative hostname inventory is separate from observations. A cleared known file selection signals removal only. Route changes reset local associations where navigation events exist. Retry uses the same event ID with up to 128 local entries eligible for less than 24 hours, pruned on queue access. A positive DNS observation cannot prove a visit. A positive inference counter delta cannot identify a request or user. See REQUIREMENTS-TRACEABILITY.md and KNOWN-LIMITATIONS.md for current evidence.

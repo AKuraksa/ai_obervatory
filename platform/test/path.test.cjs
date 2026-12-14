@@ -25,9 +25,10 @@ test('closed signals and forbidden cross-module promotion',()=>{
   for(const key of ['path','name','prompt','user','args','pid','clipboard','domain','text'])assert(!normalize({...e,[key]:random()},'endpoint'));
   assert(!normalize({...e,service:'node'},'endpoint'));
  }
- const src=fs.readFileSync(path.join(__dirname,'../windows/Program.cs'),'utf8');
- assert.match(src,/SELECT Name FROM Win32_Process WHERE "\+filter/);
- assert.doesNotMatch(src,/Get-Process|Get-ChildItem|CommandLine|ExecutablePath|Get-Clipboard|Invoke-Expression/i);
+ const src=['Program','Evidence','Service'].map(n=>fs.readFileSync(path.join(__dirname,'../windows/'+n+'.cs'),'utf8')).join('\n');
+ assert.doesNotMatch(src.match(/public string Body\(\)[\s\S]+?;\n/)[0],/ExecutablePath|path|filename|publisher|user/i);
+ assert.match(src,/SELECT Name,ExecutablePath FROM Win32_Process WHERE "\+filter/);
+ assert.doesNotMatch(src,/Get-Process|Get-ChildItem|CommandLine|SELECT \* FROM Win32_Process|Get-Clipboard|Invoke-Expression/i);
 });
 test('HTTPS registration, admission, restart, replay, RBAC, revocation and burst',async t=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'obs-test-')),authority=path.join(temp,'issuer');
@@ -69,6 +70,11 @@ test('HTTPS registration, admission, restart, replay, RBAC, revocation and burst
  assert.deepEqual(await request(api.port,ca,'/report'),[405,'']);
  assert.equal((await management('/report',random())).status,401);
  assert.equal((await management('/revoke/'+id,viewer,'POST')).status,403);
+ const label=(k,name)=>fetch('http://127.0.0.1:'+api.management+'/label/'+id,{method:'POST',headers:{authorization:'Bearer '+k,'X-Inventory-Name':name}});
+ assert.equal((await label(viewer,'NODE-7')).status,403);
+ assert.equal((await label(admin,'bad.name')).status,400);
+ assert.equal((await label(admin,'NODE-7')).status,204);
+ assert.equal((await report(admin)).keys[0].hostname,'NODE-7');
  assert.deepEqual((await report()).keys,[]);
  await api.close();api=undefined;api=await boot();
  assert.deepEqual(await send(visit),[204,'']);
@@ -87,6 +93,23 @@ test('HTTPS registration, admission, restart, replay, RBAC, revocation and burst
    await require('node:util').promisify(require('node:child_process').execFile)('dotnet',
      [path.join(__dirname,'../windows/bin/Release/net8.0/Endpoint.dll'),'--synthetic'],{env,windowsHide:true});
    assert((await report()).rows.some(r=>r.service==='cursor'&&r.kind==='running'&&r.n===1));
+   assert((await report(admin)).keys.some(k=>k.hostname==='LAB-PC-017'));
+   assert(!JSON.stringify(await report()).includes('LAB-PC-017'));
+   assert(!JSON.stringify((await report(admin)).rows).includes('LAB-PC-017'));
+   let calls=0;
+   const hostile=https.createServer(tls.server,(req,res)=>{
+     calls++;
+     req.resume();
+     res.writeHead(307,{Location:'/unexpected'}).end('{"command":"collect","interval":1}');
+   });
+   hostile.listen(0,'127.0.0.1');
+   await require('node:events').once(hostile,'listening');
+   try{
+    await assert.rejects(require('node:util').promisify(require('node:child_process').execFile)('dotnet',
+      [path.join(__dirname,'../windows/bin/Release/net8.0/Endpoint.dll'),'--synthetic'],
+      {env:{...env,OBS_VOUCHER:issuer.issue(authority,'endpoint'),OBS_AUDIT:'https://127.0.0.1:'+hostile.address().port},windowsHide:true}));
+    assert.equal(calls,1);
+   }finally{hostile.close()}
    t.diagnostic('Native .NET client, synthetic input, independent registration and HTTPS');
  }
  if(process.env.CONSOLE_TEST==='1'){

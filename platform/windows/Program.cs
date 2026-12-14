@@ -9,6 +9,8 @@ using System.Runtime.Versioning;
 
 internal static partial class Program {
     const string Root = @"SOFTWARE\AIObservatory";
+    static string? announced;
+    static DateTime refresh;
     const string Name = "AIObservatory-Endpoint-v2";
     record Policy(string Audit, string Issuer, string Authority);
     record Signal(string Kind, string Service, string Source, string Confidence);
@@ -25,6 +27,7 @@ internal static partial class Program {
                 Console.WriteLine("Synthetic endpoint sample accepted");
                 return 0;
             }
+            if(args is ["--self-test"])return SelfTest();
             if (!OperatingSystem.IsWindows()) return 2;
             if(args is ["--service"])return Dispatch();
             if (args is ["--remove-key"]) {
@@ -62,43 +65,21 @@ internal static partial class Program {
         using var bootstrap=service?Registry.LocalMachine.OpenSubKey(Root+@"\Bootstrap"):null;
         var ticket=(service?bootstrap:state)?.GetValue("Voucher") as string;
         var grant=state.GetValue("Grant") as string;
-        if(ticket==null&&grant==null)return 0;
+        if(ticket==null&&grant==null)return 2;
+        if(grant!=null&&!CngKey.Exists(Name))return 2;
         using var k=CngKey.Exists(Name)?CngKey.Open(Name):CngKey.Create(CngAlgorithm.ECDsaP256,Name,
             new CngKeyCreationParameters{ExportPolicy=CngExportPolicies.None,KeyUsage=CngKeyUsages.Signing});
         if(k.ExportPolicy!=CngExportPolicies.None)return 2;
         using var key=new ECDsaCng(k);
-        await Run(p,key,()=>ReadPolicy()==p,Probe,ticket,grant,s=>{
+        await Run(p,key,()=>!Stop.IsCancellationRequested&&ReadPolicy()==p,Probe,ticket,grant,s=>{
             state.SetValue("Grant",s);
             state.DeleteValue("Voucher",false);
             if(service)state.SetValue("Handle",Convert.ToHexString(SHA256.HashData(key.ExportSubjectPublicKeyInfo())).ToLowerInvariant());
-        });
+        },queue:service?state:null);
         return 0;
     }
-    [SupportedOSPlatform("windows")]
-    static List<Signal> Probe(){
-        var apps=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase){
-            ["Cursor.exe"]="cursor",["Windsurf.exe"]="windsurf",["ollama.exe"]="ollama",
-            ["LM Studio.exe"]="lmstudio",["GPT4All.exe"]="gpt4all",["ChatGPT.exe"]="chatgpt-desktop",["Claude.exe"]="claude-desktop"};
-        List<Signal> result=new();
-        try {
-            dynamic wmi=Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator",true)!)!;
-            dynamic local=wmi.ConnectServer(".",@"root\cimv2");
-            var filter=string.Join(" OR ",apps.Keys.Select(x=>"Name='"+x+"'"));
-            HashSet<string> present=new();
-            foreach(dynamic row in local.ExecQuery("SELECT Name FROM Win32_Process WHERE "+filter))
-                if(apps.TryGetValue((string)row.Name,out string? app))present.Add(app);
-            result.Add(new("coverage","available","probe","observed"));
-            foreach(var app in present)result.Add(new("running",app,"cim","inferred"));
-        }catch{result.Add(new("coverage","unsupported","probe","observed"));}
-        using var packages=Registry.LocalMachine.OpenSubKey(Root+@"\Packages");
-        foreach(var app in apps.Values)if(packages?.GetValue(app) is 1)result.Add(new("installed",app,"package","observed"));
-        using var extensions=Registry.LocalMachine.OpenSubKey(Root+@"\Extensions");
-        foreach(var ext in new[]{"github-copilot","cline","continue","roo-code"})
-            if(extensions?.GetValue(ext) is 1)result.Add(new("extension",ext,"managed_extension","observed"));
-        return result;
-    }
     static async Task Run(Policy p,ECDsa signing,Func<bool> enabled,Func<IEnumerable<Signal>> collect,
-        string? ticket,string? grant,Action<string> save,string? testCa=null) {
+        string? ticket,string? grant,Action<string> save,string? testCa=null,RegistryKey? queue=null) {
         foreach(string value in new[]{p.Audit,p.Issuer}) {
             var u=new Uri(value);
             if(u.Scheme!="https"||value!="https://"+u.Authority||u.UserInfo.Length!=0)throw new InvalidOperationException();
@@ -123,11 +104,12 @@ internal static partial class Program {
         using var anchor=ECDsa.Create();
         anchor.ImportSubjectPublicKeyInfo(Convert.FromBase64String(p.Authority),out _);
         string Sign(string text)=>Convert.ToBase64String(signing.SignData(Encoding.UTF8.GetBytes(text),HashAlgorithmName.SHA256));
+        if(!enabled())return;
         if(grant==null){
             if(!Regex.IsMatch(ticket??"",@"\A[0-9a-f]{64}\z"))throw new InvalidOperationException();
             var req=JsonSerializer.Serialize(new{token=ticket,spki,proof=Sign("obs-proof-v1|"+ticket)});
             using var msg=new StringContent(req,Encoding.UTF8,"application/json");
-            using var response=await http.PostAsync(p.Issuer+"/enroll",msg);
+            using var response=await http.PostAsync(p.Issuer+"/enroll",msg,Stop.Token);
             if(response.StatusCode!=HttpStatusCode.OK)throw new InvalidOperationException();
             using var doc=JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync());
             grant=doc.RootElement.GetProperty("grant").GetString();
@@ -136,16 +118,50 @@ internal static partial class Program {
             Convert.FromBase64String(grant),HashAlgorithmName.SHA256))throw new InvalidOperationException();
         if(!enabled())return;
         save(grant);
-        foreach(var s in collect()){
+        var now=DateTime.UtcNow;
+        var pending=OperatingSystem.IsWindows()?Load(queue,id,now):new Batch();
+        if(!enabled())return;
+        if(!retryOnly){
+            foreach(var s in collect()){
+                if(!enabled())return;
+                generated++;
+                pending.Add(new EntryData(Guid.NewGuid(),now,s));
+            }
+            observed=DateTime.UtcNow;
+        }
+        void Persist(){
+            if(OperatingSystem.IsWindows() && queue!=null && enabled())Save(queue,id,pending);
+        }
+        Persist();
+        if(pending.Next>now)throw new HttpRequestException("Backoff");
+        for(int i=0;i<32 && pending.Items.Count>0;i++){
             if(!enabled())return;
-            var body=JsonSerializer.Serialize(new{v=2,id=Guid.NewGuid(),day=DateTime.UtcNow.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture),
-              sensor=1,registry=1,kind=s.Kind,service=s.Service,source=s.Source,confidence=s.Confidence});
+            var body=pending.Items[0].Body();
             using var req=new HttpRequestMessage(HttpMethod.Post,p.Audit+"/events");
             req.Content=new StringContent(body,Encoding.UTF8,"application/json");
             req.Headers.Add("X-Key",id);req.Headers.Add("X-Public",spki);req.Headers.Add("X-Scope","endpoint");
             req.Headers.Add("X-Grant",grant);req.Headers.Add("X-Signature",Sign(body));
-            using var res=await http.SendAsync(req,HttpCompletionOption.ResponseHeadersRead);
-            if(res.StatusCode!=HttpStatusCode.NoContent)throw new InvalidOperationException();
+            // Administrative inventory travels separately from normalized event fields.
+            var hostname=testCa!=null?"LAB-PC-017":queue!=null?Environment.MachineName:"";
+            var announce=(hostname!=announced||now>=refresh)&&Regex.IsMatch(hostname,@"\A(?=.*[A-Za-z])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z");
+            if(announce){
+                var stamp=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+                req.Headers.Add("X-Node",hostname);
+                req.Headers.Add("X-Node-Time",stamp);
+                req.Headers.Add("X-Node-Proof",Sign($"obs-node-v1|{pending.Items[0].Id}|{stamp}|{hostname}"));
+            }
+            try{
+                using var res=await http.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,Stop.Token);
+                if(res.StatusCode!=HttpStatusCode.NoContent)throw new HttpRequestException("Rejected",null,res.StatusCode);
+                if(announce){announced=hostname;refresh=now.AddDays(1);}
+                pending.Items.RemoveAt(0);
+                pending.Attempt=0;
+                pending.Next=default;
+                sent++;submitted=DateTime.UtcNow;
+            }catch{
+                pending.Delay(DateTime.UtcNow);
+                throw;
+            }finally{Persist();}
         }
     }
 }

@@ -25,7 +25,17 @@ export async function start(db:Store,publicKey:string,admin:string,viewer:string
   class Ingest{
     @Get('health') live(@Res() res:Response){res.status(204).end()}
     @Get('ready') async ready(@Res() res:Response){
-      try{await db.tx(q=>q.query('SELECT version FROM migrations'));res.status(204).end()}
+      try{await db.tx(async q=>{
+        const {rows}=await q.query(`SELECT max(version) AS version FROM migrations`);
+        if(rows[0]?.version!==2)throw Error();
+        for(const table of ['sensors','receipts','daily','operations']){
+          await q.query('SELECT * FROM '+table+' LIMIT 0');
+          for(const privilege of ['SELECT','INSERT','UPDATE','DELETE']){
+            const r=await q.query('SELECT has_table_privilege(current_user,$1::text,$2::text) AS ok',[table,privilege]);
+            if(!r.rows[0]?.ok)throw Error();
+          }
+        }
+      });res.status(204).end()}
       catch{res.status(503).end()}
     }
     @Post('events') async post(@Req() req:Request,@Res() res:Response){
@@ -68,6 +78,12 @@ export async function start(db:Store,publicKey:string,admin:string,viewer:string
       const r=role(req);if(!r)return res.status(401).end();
       try{return res.set('Cache-Control','no-store').json(await db.report(r,resActors.get(req)))}
       catch{return res.status(503).end()}
+    }
+    @Post('label/:id') async label(@Req() req:Request,@Res() res:Response){
+      if(role(req)!=='admin')return res.status(403).end();
+      const id=String(req.params.id),value=req.headers['x-inventory-name'];
+      if(!/^[a-f0-9]{64}$/.test(id)||typeof value!=='string'||(value!=='-'&&!/^(?=.*[a-zA-Z])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(value)))return res.status(400).end();
+      return res.status(await db.label(id,value==='-'?'':value,resActors.get(req))?204:409).end();
     }
     @Post('revoke/:id') async revoke(@Req() req:Request,@Res() res:Response){
       if(role(req)!=='admin')return res.status(403).end();

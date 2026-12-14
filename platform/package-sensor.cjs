@@ -16,12 +16,13 @@ function build(target,audit,issuer,anchor,scope,voucher='',fixture=false){
   const write=(f,v)=>fs.writeFileSync(path.join(target,f),v);
   const replace=(f,a,b)=>{if(read(f).split(a).length!==2)throw Error('Template changed');write(f,read(f).replace(a,b))};
   const m=JSON.parse(read('manifest.json'));
-  m.version='0.2.0';m.name='AI Observatory • '+(fixture?'synthetic fixture':'managed sensor');
+  m.version='0.2.4';m.name='AI Observatory • '+(fixture?'synthetic fixture':'managed sensor');
   m.description='Reports supported AI visits, clicks, coarse file categories and permission states to your organization.';
   m.host_permissions=[audit,issuer].map(s=>new URL(s).protocol+'//'+new URL(s).hostname+'/*').filter((s,i,a)=>a.indexOf(s)===i);
   m.content_security_policy.extension_pages="script-src 'self'; object-src 'none'; connect-src "+audit+' '+issuer;
+  require('./ops/browser-rules.cjs')(m,read,write,replace,fixture);
   if(fixture){
-    m.content_scripts[0].matches=[audit+'/fixture/'];
+    m.content_scripts[0].matches=['https://'+new URL(audit).hostname+'/fixture/'];
     write('registry.js','const services=Object.freeze('+JSON.stringify({[audit]:'chatgpt'})+');const adapters=new Map();');
   }
   write('manifest.json',JSON.stringify(m,null,2));

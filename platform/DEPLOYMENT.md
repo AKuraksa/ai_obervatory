@@ -1,10 +1,19 @@
-# Phase 2.1 • Isolated deployment candidate
+# Phase 2.3 • VMware acceptance candidate
 
-**NO-GO for real devices.** No Linux or Windows release is certified. Debian 13, Debian 12 and Ubuntu 24.04 x64 are installer targets only. No live organization data, hidden installation, browser sign-in, remote administration or audit-driven updates. Keep the existing lab intact until the guest checks are approved. Run in fresh snapshots only. Separate package custody, registration and audit privileges.
+Use clean, isolated Debian 13 and Windows 11 x64 guests with synthetic inputs. Restrict ports as below. No host modifications or production use. Prepare a reviewed, read-only release directory on both guests. Obtain the SHA-256 of lab-signing.pem independently. Verify the complete folder as below before executing any script or extracting observatory-server.tar.gz. Keep trusted media immutable through installation.
+
+1. Extract the verified server archive into an empty root-only /opt/obs23 directory. From there run as root `bash deployment/lab/lab-server.sh /mnt/release "$PIN" 10.77.40.10` with the lowercase independent PEM file digest in PIN. The script publishes public files, prepares one ticket and starts a bounded local enrollment check. Do not copy the full server state.
+2. Transfer only platform/state/client via private, authenticated administrator-only media to D:\client, retaining the release at E:\release. Validate the CA and anchor against their original server hashes. Use a fresh guest without existing trust or policy. In elevated Windows PowerShell 5.1 x64 run `E:\release\lab-client.ps1 -Server 10.77.40.10 -Release E:\release -Bootstrap D:\client -SignerHash $Pin`. This authorizes lab CA trust, MSI and observations every ten seconds. No online downloader, administrator credential on the sensor, or execution policy bypass. Use the same command after interruption.
+3. Check platform/state/enrollment-result on Debian within one hour. Expect enrolled. Run `bash deployment/lab/verify-client.sh` for current status. Remove the two protected ticket copies state/client/client.ticket and state/ledger/client.ticket and dispose of the transfer copy after success. Retain the digest and issuer ledger. A timed-out unused ticket requires administrator reissue through the separate issuer. Never clone the guest.
+4. Follow docs/PHASE-2.4-ACCEPTANCE.md for all channels, diagnostic scripts, upgrade gates and retirement. The signed browser-0.2.4.zip and unix-0.2.4.tar.gz contain the respective build or install inputs. Use independent one-hour tickets. Retire on Windows with `E:\release\remove-client.ps1 -ConfirmRetirement` using the identical release. On Debian use `bash deployment/lab/remove-server.sh --keep-data` or explicitly `--delete-lab-database-and-keys` for irreversible destruction of lab database, issuer and trust. Preserve independent backups. Distribution packages, release media and shared base images remain operator-owned.
+
+## Alternative manual and offline procedures
+
+**NO-GO for real devices.** No Linux or Windows release is certified. Debian 13, Debian 12 and Ubuntu 24.04 x64 are installer targets only. No live organization data, hidden installation, browser sign-in, remote administration or audit-driven updates. Keep the existing lab intact until the guest checks are approved. Use dedicated guests. Separate package custody, registration and audit privileges.
 
 ## Release verification
 
-Obtain the fingerprint of lab-signing.pem over an independent channel. The disposable RSA certificate proves a signing exercise only. Compare the fingerprint with the approved record first. The signature covers SHA256SUMS including release.json.
+Obtain the fingerprint of lab-signing.pem over an independent channel. The pinned laboratory RSA certificate proves a signing exercise only. Compare the fingerprint with the approved record first. The signature covers SHA256SUMS including release.json.
 
 ```bash
 sha256sum lab-signing.pem
@@ -21,9 +30,9 @@ All files must be present in one folder. Do not trust a digest from an unverifie
 Use a fresh dedicated x64 VM. Stage approved repositories and restrict network access before starting. Docker may manage firewall rules and published ports bind the specified guest address. If that is not authorized, preconfigure an approved Docker host instead. Do not run on a shared server. Supply the guest IP explicitly. Use a protected, permanent installation path. Example after verification in a root shell:
 
 ```bash
-mkdir -m 700 /opt/obs21
-tar -xzf observatory-server.tar.gz -C /opt/obs21
-cd /opt/obs21
+mkdir -m 700 /opt/obs23
+tar -xzf observatory-server.tar.gz -C /opt/obs23
+cd /opt/obs23
 printf 'ip=10.77.40.10\nhost=10.77.40.10\n' > deployment.conf
 bash install.sh --check --config deployment.conf
 bash install.sh --non-interactive --config deployment.conf
@@ -50,7 +59,7 @@ msiexec.exe /i AIObservatory-x64.msi /qn /norestart
 .\windows\Diagnose.ps1
 ```
 
-Wait for MSI completion before provisioning. Without /qn Windows Installer shows the UI. Before sampling notify operators and limit the VM to synthetic data. Provision sets administrator-owned HKLM policy, protects Bootstrap with an ACL for SYSTEM, administrators and LocalService, and restarts the service if present. A missing policy is inert. LocalService uses its own profile CNG key and HKCU grant, independent of signed-in people. Other LocalService processes share that security context. Remove the expired bootstrap input following independent confirmation in Sensors. Disable Enabled before removal. Use Services recovery settings or IT policy for process-crash recovery. The worker retries operational errors at two-minute intervals, otherwise samples roughly every 30 minutes. Use msiexec /fa for repair and /x for removal. Keep the authorized policy and grant across repair. Revoke the handle and explicitly retire deployment-owned policy and LocalService key state before reassignment. Removing the MSI does not erase enrollment. Never clone an enrolled VM.
+Wait for MSI completion before provisioning. Without /qn Windows Installer shows the UI. Before sampling notify operators and limit the VM to synthetic data. Provision sets administrator-owned HKLM policy, protects Bootstrap with an ACL for SYSTEM, administrators and LocalService, and requests a cycle through local policy when enabled. A missing policy is inert. LocalService uses its own profile CNG key and HKCU grant, independent of signed-in people. Other LocalService processes share that security context. Remove the expired bootstrap input following independent confirmation in Sensors. Disable Enabled before removal. Use Services recovery settings or IT policy for process-crash recovery. The worker retries operational errors at two-minute intervals, otherwise samples roughly every 30 minutes. Use msiexec /fa for repair and /x for removal. Keep the authorized policy and grant across repair. Revoke the handle and explicitly retire deployment-owned policy and LocalService key state before reassignment. Removing the MSI does not erase enrollment. Never clone an enrolled VM.
 
 ## Browser distribution and downloads
 
@@ -60,12 +69,16 @@ The included browser ZIPs and .reg files are examples with reserved hosts and a 
 node ops/browser.cjs /secure/candidates https://10.77.40.10:9443 https://10.77.40.10:9444 /secure/anchor /secure/extension-public.pem https://distribution.example.org/
 ```
 
-Use the public RSA SPKI corresponding to the maintained signing identity. Reuse that key for stable IDs. Review the .reg entries, including list slot 21901, and merge only into a free slot via official ADMX. Use the actual authorized update feed and signed packages. For Firefox adapt policies.json with the approved signed XPI URL and validate its managed storage and background compatibility separately. No permission bypass. Browser and platform restrictions on private feeds still apply. Use the Authorize example in README.md only with the correct per-installation ticket. Revoke, withdraw managed policy and remove extension assignments through the original management system. See research/reports/PHASE-1.2.md for vendor policy references.
+Use the Chromium directory for managed Chromium builds. The extension scratch directory is overwritten for Firefox. Use the public RSA SPKI corresponding to the maintained signing identity. Reuse that key for stable IDs. Review the .reg entries, including list slot 21901, and merge only into a free slot via official ADMX. Use the actual authorized update feed and signed packages. For Firefox adapt policies.json with the approved signed XPI URL and validate its managed storage and background compatibility separately. No permission bypass. Browser and platform restrictions on private feeds still apply. Use the Authorize example in README.md only with the correct per-installation ticket. Revoke, withdraw managed policy and remove extension assignments through the original management system. See research/reports/PHASE-1.2.md for vendor policy references.
 
 The Deployment Center displays admin-only downloads from a read-only catalog. After verifying release signatures offline, copy only approved public files into platform/state/catalog with file mode 0644. Append their independently verified SHA-256 lines in standard two-space format to approved. Never bless files by hashing an untrusted source on the server. The page checks hashes at read time. The server cannot issue tickets from the console.
 
 ## Operations and guest tests
 
-From platform/ use `bash ops/maintenance.sh diagnose`, `renew` for lab PKI, `backup /secure/new.dump`, `upgrade /secure/pre-upgrade.dump` after staging reviewed source, or `rollback` for the previous image only. Use `restore /secure/new.dump` on an isolated empty database. Reconcile revocations before resuming. Use `uninstall --keep-data` to remove containers and timer while retaining database and keys. Repeating install after successful installation checks health. A partial installation must be inspected or reset to the original snapshot. Do not delete unknown state. Secrets and issuer state require separate protected backups.
+From platform/ use `bash ops/maintenance.sh diagnose`, `renew` for lab PKI, `backup /secure/new.dump`, `upgrade /secure/pre-upgrade.dump --confirm-upgrade` after staging reviewed source, or `rollback --confirm-rollback` for the previous image only. Use `restore /secure/new.dump` on an isolated empty database. Reconcile revocations before resuming. Use `uninstall --keep-data` to remove containers and timer while retaining database and keys. Repeating install after successful installation checks health. Resume a marked partial install with the identical command. Use bash install.sh --repair with the original config to reapply initialization grants after diagnosed failure. Do not delete unknown state. Secrets and issuer state require separate protected backups.
 
 On a clean isolated Debian guest from the extracted root run `sudo bash platform/test/server-vm.sh --disposable-vm deployment.conf` instead of manual installation. On a clean isolated Windows guest run elevated `./test/windows-vm.ps1 -DisposableVM -Msi ./AIObservatory-x64.msi -Digest $approvedDigest` after unpacking lab-tests.zip. This lifecycle test does not enable inventory. Use test/guest.cjs as described in README.md for transport. Run `node test/load.cjs` after building in platform/ for a local 500-key test. Set EMPTY_TEST_DATABASE_URL only to a newly created disposable PostgreSQL database to exercise the pg driver. Never aim it at a populated database. Guest reboots, GPO, server rollback and real device enrollment remain separate acceptance gates.
+
+## 0.2.4 inventory exception
+
+This section supersedes earlier blanket exclusions of device labels for the platform only. Authorized native clients can send one short hostname in separate signed headers. The receiver checks the sensor key, event UUID, timestamp within five minutes and label syntax before updating current inventory on a fresh receipt. A signature identifies the reporting key, not the physical machine. Administrators may name unlabeled sensors manually. A native report takes precedence. The name is cleared on revocation. Protect database backups and exclude request headers from proxy logs. Use non-personal asset labels only. No hostname in event bodies, viewer reports, URL filters or behavioral dimensions. See docs/FLEET-DEPLOYMENT.md.

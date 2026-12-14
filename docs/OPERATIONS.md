@@ -1,0 +1,9 @@
+# Operational checks
+
+Run bash ops/maintenance.sh diagnose from platform on the installed guest. Check password-authenticated database access, schema, /ready, /health, portal, certificate expiry, signed CRL next update and last verified dump listing. The last dump marker does not establish recoverability. Use accept23.sh backup with explicit scratch-database approval and paused writers for that. The console reports available checks and identifies unavailable probes. It does not open a command path to clients.
+
+Run Fleet.ps1 -Action check with trusted release and pin or Diagnose.ps1 on Windows. Local success does not establish server acceptance. Use accept-client.ps1 only on disposable installations for immediate observation. For Linux use systemctl start observatory23.service and journalctl -u observatory23.service. Replace the signed public CRL in advance through bash platform/ops/unix.sh refresh-crl /secure/current.pem, after verifying the authority and newer validity. Use upgrade --verified-release from the verified new kit with existing ownership marker. Optional prerequisites --approve-debian-packages explicitly authorizes distribution packages on a clean Debian guest. Never use this command on the operator workstation.
+
+Admin console filters apply only to already published cells. Report windows are UTC 7 or 30 days. Application category describes a registry category. Client channel is the acquisition path. Confidence concerns the specific row. Counts of file actions, visits, generation intervals and DNS presence cannot be summed as usage.
+
+Retain database and issuer backups separately, including deployment state and protected authority keys. Never include these in support reports. Escalate unexpected hostnames as potentially spoofed metadata. Check the original assignment by key rather than trusting a name. Remove grant and reassign with a fresh identity if necessary.
