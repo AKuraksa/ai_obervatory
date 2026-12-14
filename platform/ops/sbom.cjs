@@ -9,6 +9,8 @@ const c=Object.entries(lock.packages).slice(1).map(([name,p])=>{
     scope:p.dev?'excluded':p.optional?'optional':'required',
     licenses:[{expression:license}],hashes:[{alg:'SHA-512',content:Buffer.from(p.integrity.slice(7),'base64').toString('hex')}]};
 });
-const out={bomFormat:'CycloneDX',specVersion:'1.5',version:1,metadata:{component:{type:'application',name:lock.name,version:lock.version}},components:c};
+const out={bomFormat:'CycloneDX',specVersion:'1.5',version:1,metadata:{component:{type:'application',name:lock.name,version:'0.2.1'}},components:[...c,
+ {type:'framework',name:'Microsoft.NETCore.App.Runtime.win-x64',version:'8.0.33',licenses:[{expression:'MIT'}]},
+ {type:'application',name:'WiX Toolset',version:'3.14.1',scope:'excluded',licenses:[{expression:'MS-RL'}]}]};
 fs.writeFileSync(path.join(root,'sbom.cdx.json'),JSON.stringify(out,null,2)+'\n');
 console.log(c.length+' lockfile entries checked');

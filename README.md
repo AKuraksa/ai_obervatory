@@ -1,5 +1,7 @@
 # AI Observatory
 
+**Phase 2.1 development candidate.** See [deployment and verification](platform/DEPLOYMENT.md), [decision and test status](docs/PHASE-2.1.md) and [operating boundaries](docs/adr/0008-deployment.md). Do not deploy to real users.
+
 An Apache-2.0 self-hosted platform for aggregate AI evidence. **Phase 2 development build. Synthetic data only. No pilot or production deployment.**
 
 Start with the [local demonstration and deployment guide](platform/README.md). The [implementation record](docs/PHASE-2.md) distinguishes verified components from pending guest tests. See [architecture](ARCHITECTURE.md), [privacy notice](PRIVACY.md), [threat model](THREAT-MODEL.md), [security policy](SECURITY.md), [API](platform/openapi.yaml), [dependency inventory](platform/sbom.cdx.json) and [changes](CHANGELOG.md).

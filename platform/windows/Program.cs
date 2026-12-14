@@ -7,7 +7,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Runtime.Versioning;
 
-internal static class Program {
+internal static partial class Program {
     const string Root = @"SOFTWARE\AIObservatory";
     const string Name = "AIObservatory-Endpoint-v2";
     record Policy(string Audit, string Issuer, string Authority);
@@ -26,6 +26,7 @@ internal static class Program {
                 return 0;
             }
             if (!OperatingSystem.IsWindows()) return 2;
+            if(args is ["--service"])return Dispatch();
             if (args is ["--remove-key"]) {
                 if (CngKey.Exists(Name)) CngKey.Open(Name).Delete();
                 using var state=Registry.CurrentUser.OpenSubKey(Root,true);
@@ -53,12 +54,13 @@ internal static class Program {
         return new Policy(Read("Audit"),Read("Issuer"),Read("Authority"));
     }
     [SupportedOSPlatform("windows")]
-    static async Task<int> Windows(){
+    static async Task<int> Windows(bool service=false){
         var p=ReadPolicy();
         if(p==null)return 0;
-        using var state=Registry.CurrentUser.OpenSubKey(Root,true);
+        using var state=service?Registry.CurrentUser.CreateSubKey(Root):Registry.CurrentUser.OpenSubKey(Root,true);
         if(state==null)return 0;
-        var ticket=state.GetValue("Voucher") as string;
+        using var bootstrap=service?Registry.LocalMachine.OpenSubKey(Root+@"\Bootstrap"):null;
+        var ticket=(service?bootstrap:state)?.GetValue("Voucher") as string;
         var grant=state.GetValue("Grant") as string;
         if(ticket==null&&grant==null)return 0;
         using var k=CngKey.Exists(Name)?CngKey.Open(Name):CngKey.Create(CngAlgorithm.ECDsaP256,Name,
@@ -68,6 +70,7 @@ internal static class Program {
         await Run(p,key,()=>ReadPolicy()==p,Probe,ticket,grant,s=>{
             state.SetValue("Grant",s);
             state.DeleteValue("Voucher",false);
+            if(service)state.SetValue("Handle",Convert.ToHexString(SHA256.HashData(key.ExportSubjectPublicKeyInfo())).ToLowerInvariant());
         });
         return 0;
     }

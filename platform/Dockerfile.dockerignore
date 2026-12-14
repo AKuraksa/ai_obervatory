@@ -2,6 +2,8 @@
 !sensor/contract.js
 !platform/package*.json
 !platform/protocol.cjs
+!platform/issuer.cjs
+!platform/ops/tickets.cjs
 !platform/app/**
 !platform/components/**
 !platform/server/**

@@ -3,8 +3,10 @@ import {Activity,Layers,Boxes,FileStack,ShieldCheck,Grid2X2,Radio,ChartColumn,Se
 import {Card} from '../components/card'
 import {call,login,logout,revoke} from './access'
 import {catalog} from './catalog'
-const views=['Overview','AI Services','Applications','File Exposure','Permissions','Coverage','Sensors','Reports','Administration','System Health']
-const icons=[Activity,Layers,Boxes,FileStack,ShieldCheck,Grid2X2,Radio,ChartColumn,Settings,HeartPulse]
+import {inventory} from './catalog-files'
+import {Package} from 'lucide-react'
+const views=['Overview','AI Services','Applications','File Exposure','Permissions','Coverage','Sensors','Reports','Administration','Deployment Center','System Health']
+const icons=[Activity,Layers,Boxes,FileStack,ShieldCheck,Grid2X2,Radio,ChartColumn,Settings,Package,HeartPulse]
 type Row={day:string,module:string,service:string,kind:string,source:string,detail:string,size:string,state:string,confidence:string,n:number}
 type Report={role:string,rows:Row[],totals:{active:number,known:number},keys:{handle:string,module:string,day:string,revoked:boolean}[],history:{time:string,actor:string,action:string}[]}
 function Table({head,rows}:{head:string[],rows:React.ReactNode[][]}){
@@ -35,6 +37,11 @@ export default async function Page({searchParams}:{searchParams:Promise<Record<s
  <main className="p-5 lg:p-10"><div className="mx-auto max-w-7xl grid gap-6">
  <header className="flex flex-wrap justify-between gap-4 items-center"><div><p className="text-xs tracking-widest font-semibold uppercase">Organization · Aggregate evidence</p><h1>{view}</h1></div>
  <div className="flex items-center gap-3"><small>UTC · Latest {last||'unavailable'}</small>{[7,30].map(n=><a key={n} className={days===n?'primary':'p-2'} href={'/?view='+encodeURIComponent(view)+'&days='+n}>{n} days</a>)}</div></header>
+ {'minimum' in report&&report.minimum===5&&<p>Daily cells with fewer than five distinct sensor keys are suppressed. Empty results may include hidden observations.</p>}
+ {view==='Deployment Center'&&<Card><h2>Deployment Center · 0.2.1</h2>{admin?<><p>Windows x64 candidate · Windows 10/11 verification pending. Browser packages require signing and policy approval. Only locally approved files are listed.</p>
+ <p>Known keys including revocations: {report.totals.known}. Active in seven days: {report.totals.active}. See Sensors for authorization status.</p>
+ <pre className="my-4 overflow-auto bg-slate-100 p-3">msiexec /i AIObservatory-x64.msi /qn</pre>
+ <Table head={['Download','SHA-256']} rows={inventory().map(f=>[<a className="underline" key={f.name} href={'/download?file='+f.name}>{f.name}</a>,f.hash])}/></>:<p>Administrator access required.</p>}</Card>}
  {view==='Overview'&&<>
  <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[['Visits',count(web,'visit'),'Visible documents'],['Interactions',count(web,'interaction'),'Inferred from clicks'],['File attempts',count(web.filter(r=>r.state==='attempted'),'file'),'Completion unknown'],['Active sensors',report.totals.active,'Reporting keys · 7 days']].map(([label,n,sub])=><Card key={label}><p>{label}</p><div className="text-4xl font-semibold my-2 tabular-nums">{n}</div><small>{sub}</small></Card>)}</section>
  <Card><div className="flex justify-between"><h2>Browser activity</h2><p className="text-sm"><span className="text-teal-700">● Visits</span>　<span className="text-indigo-600">● Interactions</span></p></div>

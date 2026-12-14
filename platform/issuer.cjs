@@ -30,6 +30,9 @@ function redeem(dir,{token,spki,proof}){
 function listener(dir,tls){
   let since=0,count=0;
   return require('node:https').createServer({...tls,requestTimeout:6000,maxHeaderSize:4096},(req,res)=>{
+    if(req.url==='/health'&&req.method==='GET'){
+      res.writeHead(fs.existsSync(file(dir,'signer.pem'))?204:503).end();return;
+    }
     if(Date.now()-since>=60000){count=0;since=Date.now()}
     if(++count>3000){res.writeHead(429).end();return}
     if(req.url!=='/enroll'||req.method!=='POST'||!/^application\/json(?:; charset=utf-8)?$/i.test(req.headers['content-type']||'')){

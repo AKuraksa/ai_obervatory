@@ -1,5 +1,7 @@
 # AI Observatory 0.2 • Administrator guide
 
+For the newer automated installer use [Phase 2.1](DEPLOYMENT.md). Do not combine the two deployment methods on one guest.
+
 This is an unsigned development build for disposable guests and synthetic input only. Read ../PRIVACY.md and ../THREAT-MODEL.md before use. The operator must supply clean guests, management access, restricted firewall rules, trusted distribution and accurate UTC. Never enroll an operational machine. Do not copy a live profile.
 
 ## A. Shortest repeatable demonstration

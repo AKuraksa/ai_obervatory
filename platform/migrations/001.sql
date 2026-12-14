@@ -10,3 +10,5 @@ CREATE TABLE IF NOT EXISTS operations(
  at_time timestamptz NOT NULL DEFAULT now(), actor text NOT NULL, action text NOT NULL, target text);
 CREATE TABLE IF NOT EXISTS migrations(version integer PRIMARY KEY);
 INSERT INTO migrations VALUES(1) ON CONFLICT DO NOTHING;
+ALTER TABLE daily ADD COLUMN IF NOT EXISTS contributors text[] NOT NULL DEFAULT '{}';
+INSERT INTO migrations VALUES(2) ON CONFLICT DO NOTHING;

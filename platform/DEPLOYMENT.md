@@ -1,0 +1,71 @@
+# Phase 2.1 • Isolated deployment candidate
+
+**NO-GO for real devices.** No Linux or Windows release is certified. Debian 13, Debian 12 and Ubuntu 24.04 x64 are installer targets only. No live organization data, hidden installation, browser sign-in, remote administration or audit-driven updates. Keep the existing lab intact until the guest checks are approved. Run in fresh snapshots only. Separate package custody, registration and audit privileges.
+
+## Release verification
+
+Obtain the fingerprint of lab-signing.pem over an independent channel. The disposable RSA certificate proves a signing exercise only. Compare the fingerprint with the approved record first. The signature covers SHA256SUMS including release.json.
+
+```bash
+sha256sum lab-signing.pem
+openssl x509 -in lab-signing.pem -checkend 0 -noout
+openssl x509 -in lab-signing.pem -pubkey -noout > verification.pub
+openssl dgst -sha256 -verify verification.pub -signature signature.bin SHA256SUMS
+sha256sum -c SHA256SUMS
+```
+
+All files must be present in one folder. Do not trust a digest from an unverified download. For production use a protected organizational signing key, sign the executable and DLL before MSI creation, sign MSI with Authenticode and an approved SHA-256 timestamp provider, verify with signtool verify /pa, then sign the final manifest independently. No production trust or store approval is implied.
+
+## Linux server
+
+Use a fresh dedicated x64 VM. Stage approved repositories and restrict network access before starting. Docker may manage firewall rules and published ports bind the specified guest address. If that is not authorized, preconfigure an approved Docker host instead. Do not run on a shared server. Supply the guest IP explicitly. Use a protected, permanent installation path. Example after verification in a root shell:
+
+```bash
+mkdir -m 700 /opt/obs21
+tar -xzf observatory-server.tar.gz -C /opt/obs21
+cd /opt/obs21
+printf 'ip=10.77.40.10\nhost=10.77.40.10\n' > deployment.conf
+bash install.sh --check --config deployment.conf
+bash install.sh --non-interactive --config deployment.conf
+```
+
+Interactive alternative from the extracted root is `sudo bash install.sh`. The config is literal key=value, never sourced. Use host=audit.your-domain.example for DNS. For external PKI set certs=/secure/approved containing tls.pem, tls.key, registration.pem, registration.key and root.pem. Use distinct 0600 keys, matching SAN and chain. External PKI owns renewal and revocation. A dedicated client CA supplied through ADMIN_CLIENT_CA enables Nginx client certificate verification on the console as a second factor. Use a separate CA restricted to administrators. It is not bound to a specific role key. Do not use the generated server CA for this.
+
+The wizard requires systemd, iproute2 and working package trust. It uses distribution docker.io and Compose packages when available. Prestage an approved Docker Compose v2 plugin on Debian 12. Do not substitute Compose v1. The installer will not add external repositories. Its local image is built from reviewed source and the npm lock. Pin production base images by digest before any rollout. For offline mode on a trusted connected build guest run `bash platform/ops/offline.sh`. Sign the resulting images.tar digest out of band. On a prepared offline guest place images.tar under platform/ and use `IMAGE_SHA256=APPROVED_DIGEST bash install.sh --offline --non-interactive --config deployment.conf`. The provided preparation kit does not contain images or OS packages. Use fresh hosts to avoid tag collisions.
+
+Use TCP 443 from management only, 9443 from sensors, 9444 for enrollment and 9080 for the public signed CRL only. Do not publish PostgreSQL or management port 9081. In lab PKI mode the root is private under state/pki, available to the installation operator only. Leaves last 30 days. The daily systemd timer renews the seven-day CRL and replaces leaves within a week of expiry. Root rollover is manual. Never give the receiver or issuer the CA key. Verify the public root fingerprint independently and distribute only through explicitly authorized guest trust management. Never install a lab root on operational systems. Certificate rejection must stop enrollment.
+
+After success check platform/state/report.txt and open https://10.77.40.10/. Use platform/state/credentials/bootstrap once. From platform/ run `bash ops/account.sh operator01 admin` and `bash ops/account.sh reader01 viewer`. Transfer each unique credential privately, delete its plaintext file, then `bash ops/account.sh bootstrap disable`. Run the same command with the desired role to rotate one credential. Individual key digests replace shared key login on the new installation. Legacy role secrets are still required by the process bootstrap but do not grant access in account-file mode. Account identifiers appear in the operator audit. Do not use names or emails. Cells with fewer than five reporting keys are suppressed in this installation, including for admins. This is not a guarantee of anonymity. Inventory counts are separate.
+
+## Provisioning, Windows and AD
+
+1. Restrict the issuer host and ledger to authorized administrators. The issuer is a separate unprivileged container on a dedicated network. To run it on a separate VM use the standalone command in README.md with independent DNS and TLS. Same-host Docker administrators remain trusted. Never put signing keys or tickets in the download catalog.
+2. Run `docker compose exec -T issuer node ops/tickets.cjs /ledger/authority endpoint 500 /ledger/batch01` from platform/. Use fleet for browser batches. Each protected file under state/ledger/batch01 expires in one hour and can only bind to one key. An MDM secret channel or protected deployment job must deliver exactly one per installation. Do not publish tickets through SYSVOL, ordinary shares, shared policies, command lines or logs. Authenticate the recipient device independently with existing machine identity and ACLs. Automatic targeting is an external prerequisite. No AD connector, machine-certificate broker or universal bootstrap secret is included.
+3. Review the MSI hash and scripts. In Group Policy Management link to an isolated test computer OU. Assign the signed MSI via Computer Configuration / Policies / Software Settings / Software installation from a read-only UNC package share. Use a controlled computer startup task for the separate provisioning script with machine-specific protected input. On a non-domain guest the local administrator can perform the same two steps. The endpoint needs no SDK, npm, Node or OpenSSL.
+4. Example in elevated x64 PowerShell from the approved distribution directory after extracting policies.zip. Use the independent root and anchor verification procedures first. The final switch authorizes actual sampling. Omit it during installation-only tests.
+
+```powershell
+msiexec.exe /i AIObservatory-x64.msi /qn /norestart
+.\windows\Provision.ps1 -Audit https://10.77.40.10:9443 -Issuer https://10.77.40.10:9444 -AnchorFile C:\Transfer\anchor -TicketFile C:\Protected\device.ticket -Enable
+.\windows\Diagnose.ps1
+```
+
+Wait for MSI completion before provisioning. Without /qn Windows Installer shows the UI. Before sampling notify operators and limit the VM to synthetic data. Provision sets administrator-owned HKLM policy, protects Bootstrap with an ACL for SYSTEM, administrators and LocalService, and restarts the service if present. A missing policy is inert. LocalService uses its own profile CNG key and HKCU grant, independent of signed-in people. Other LocalService processes share that security context. Remove the expired bootstrap input following independent confirmation in Sensors. Disable Enabled before removal. Use Services recovery settings or IT policy for process-crash recovery. The worker retries operational errors at two-minute intervals, otherwise samples roughly every 30 minutes. Use msiexec /fa for repair and /x for removal. Keep the authorized policy and grant across repair. Revoke the handle and explicitly retire deployment-owned policy and LocalService key state before reassignment. Removing the MSI does not erase enrollment. Never clone an enrolled VM.
+
+## Browser distribution and downloads
+
+The included browser ZIPs and .reg files are examples with reserved hosts and a disposable extension ID. They cannot be deployed as provided. Generate the group-specific set in platform/ on the trusted packaging workstation with Node 24:
+
+```bash
+node ops/browser.cjs /secure/candidates https://10.77.40.10:9443 https://10.77.40.10:9444 /secure/anchor /secure/extension-public.pem https://distribution.example.org/
+```
+
+Use the public RSA SPKI corresponding to the maintained signing identity. Reuse that key for stable IDs. Review the .reg entries, including list slot 21901, and merge only into a free slot via official ADMX. Use the actual authorized update feed and signed packages. For Firefox adapt policies.json with the approved signed XPI URL and validate its managed storage and background compatibility separately. No permission bypass. Browser and platform restrictions on private feeds still apply. Use the Authorize example in README.md only with the correct per-installation ticket. Revoke, withdraw managed policy and remove extension assignments through the original management system. See research/reports/PHASE-1.2.md for vendor policy references.
+
+The Deployment Center displays admin-only downloads from a read-only catalog. After verifying release signatures offline, copy only approved public files into platform/state/catalog with file mode 0644. Append their independently verified SHA-256 lines in standard two-space format to approved. Never bless files by hashing an untrusted source on the server. The page checks hashes at read time. The server cannot issue tickets from the console.
+
+## Operations and guest tests
+
+From platform/ use `bash ops/maintenance.sh diagnose`, `renew` for lab PKI, `backup /secure/new.dump`, `upgrade /secure/pre-upgrade.dump` after staging reviewed source, or `rollback` for the previous image only. Use `restore /secure/new.dump` on an isolated empty database. Reconcile revocations before resuming. Use `uninstall --keep-data` to remove containers and timer while retaining database and keys. Repeating install after successful installation checks health. A partial installation must be inspected or reset to the original snapshot. Do not delete unknown state. Secrets and issuer state require separate protected backups.
+
+On a clean isolated Debian guest from the extracted root run `sudo bash platform/test/server-vm.sh --disposable-vm deployment.conf` instead of manual installation. On a clean isolated Windows guest run elevated `./test/windows-vm.ps1 -DisposableVM -Msi ./AIObservatory-x64.msi -Digest $approvedDigest` after unpacking lab-tests.zip. This lifecycle test does not enable inventory. Use test/guest.cjs as described in README.md for transport. Run `node test/load.cjs` after building in platform/ for a local 500-key test. Set EMPTY_TEST_DATABASE_URL only to a newly created disposable PostgreSQL database to exercise the pg driver. Never aim it at a populated database. Guest reboots, GPO, server rollback and real device enrollment remain separate acceptance gates.
