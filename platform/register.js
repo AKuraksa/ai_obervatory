@@ -44,12 +44,19 @@ async function register(){
       await put({...pair,scope:installScope,grant},'put');
   }finally{db.close()}
 }
-const enroll=async()=>{
+async function initialize(){
   for(const ms of [0,2000,5000]){
     if(ms)await new Promise(resolve=>setTimeout(resolve,ms));
-    try{await register();return}catch{/* retry transient startup failures only */}
+    try{await register();flush().catch(()=>{});return}catch{/* retry transient startup failures only */}
   }
 };
+let registering;
+function enroll(){
+  if(!registering)registering=initialize().finally(()=>{registering=undefined});
+  return registering;
+}
+// A worker can start before or without an install/startup notification.
+enroll();
 chrome.runtime.onInstalled.addListener(enroll);
 chrome.runtime.onStartup.addListener(enroll);
 chrome.storage.onChanged.addListener((_,area)=>{if(area==='managed')enroll()});

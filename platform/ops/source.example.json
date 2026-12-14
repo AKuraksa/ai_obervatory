@@ -1,0 +1,1 @@
+{"mode":"network","sources":["pihole","opnsense","wazuh"],"input":"exact positive DNS hosts only","default":"disabled","cadenceSeconds":300,"database":"/etc/pihole/pihole-FTL.db","handoff":"/var/lib/obs-source/domains"}

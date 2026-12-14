@@ -1,9 +1,9 @@
 import {cookies} from 'next/headers'
 import {redirect} from 'next/navigation'
-export async function call(path:string,token:string,post=false){
- if(!/^[a-f0-9]{64}$/.test(token)||!/^\/(report|revoke\/[a-f0-9]{64})$/.test(path))return null
+export async function call(path:string,token:string,post=false,label?:string){
+ if(!/^[a-f0-9]{64}$/.test(token)||!/^\/(report|(?:label|revoke)\/[a-f0-9]{64})$/.test(path))return null
  try{return await fetch((process.env.MANAGEMENT_URL||'http://127.0.0.1:9081')+path,{
-  method:post?'POST':'GET',headers:{Authorization:'Bearer '+token},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)
+  method:post?'POST':'GET',headers:{...(label?{'X-Inventory-Name':label}:{}),Authorization:'Bearer '+token},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)
  })}catch{return null}
 }
 export async function login(form:FormData){
@@ -20,4 +20,12 @@ export async function revoke(form:FormData){
  if(form.get('confirm')!=='yes'||!/^[a-f0-9]{64}$/.test(id))redirect('/?view=Sensors&error=1')
  const r=await call('/revoke/'+id,(await cookies()).get('obs')?.value||'',true)
  redirect('/?view=Sensors'+(r?.ok?'':'&error=1'))
+}
+
+export async function labelSensor(form:FormData){
+ 'use server'
+ const id=String(form.get('id')),name=String(form.get('name')??'').trim()
+ if(!/^[a-f0-9]{64}$/.test(id)||name&&!/^(?=.*[a-zA-Z])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(name))redirect('/?view=Sensors&error=label')
+ const r=await call('/label/'+id,(await cookies()).get('obs')?.value||'',true,name||'-')
+ redirect('/?view=Sensors'+(r?.ok?'':'&error=label'))
 }

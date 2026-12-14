@@ -11,7 +11,7 @@ function init(dir){
   return anchor;
 }
 function issue(dir,scope){
-  if(!['local','fleet','profile','endpoint'].includes(scope))throw Error('scope');
+  if(!['local','fleet','profile','endpoint','linux','darwin','network'].includes(scope))throw Error('scope');
   const token=crypto.randomBytes(32).toString('hex');
   fs.writeFileSync(file(dir,digest(token)),JSON.stringify({scope,expires:Date.now()+3600000}),{mode:0o600,flag:'wx'});
   return token;

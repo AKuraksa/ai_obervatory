@@ -13,6 +13,7 @@ module.exports=async function check(viewer,admin){
   page.setDefaultTimeout(7500);
   await page.goto('http://127.0.0.1:'+ui.address().port);
   for(const key of [viewer,admin]){
+   await page.waitForLoadState('networkidle');
    await page.locator('input[name=key]').fill(key);
    await page.locator('button').click();
    await page.getByRole('heading',{name:'Overview'}).waitFor();
@@ -24,9 +25,27 @@ module.exports=async function check(viewer,admin){
      if(name==='Applications'&&process.env.ENDPOINT_TEST==='1')await page.getByRole('cell',{name:'cursor',exact:true}).waitFor();
      if(name==='Sensors'){
        if(key===viewer)await page.getByText('Key details require administrator access.').waitFor();
-       else await page.getByRole('button',{name:'Revoke'}).first().waitFor();
+       else {
+        await page.getByRole('button',{name:'Revoke'}).first().waitFor();
+        if(process.env.ENDPOINT_TEST==='1'){
+         await page.getByText('LAB-PC-017',{exact:true}).waitFor();
+         await page.waitForLoadState('networkidle');
+         const search=page.getByRole('searchbox');
+         await search.fill('missing-device');
+         await page.getByText('No matching sensors.').waitFor();
+         await search.fill('pc-017');
+         await page.getByText('LAB-PC-017',{exact:true}).waitFor();
+         await page.getByRole('button',{name:'Reset'}).click();
+         await page.getByText('Edit manual name',{exact:true}).first().click();
+         await page.getByLabel('Short hostname').first().fill('ROOM-021');
+         await page.getByRole('button',{name:'Save'}).first().click();
+         await page.getByText('ROOM-021',{exact:true}).waitFor();
+         if(page.url().includes('pc-017'))throw Error('Search escaped inventory');
+        }
+       }
      }
    }
+   await page.waitForLoadState('networkidle');
    await page.getByRole('button',{name:/Sign out/}).click();
    await page.getByRole('heading',{name:'Sign in'}).waitFor();
   }

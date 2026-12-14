@@ -1,5 +1,11 @@
 # Development threat review
 
+See [the 0.2.3 module review](docs/PRIVACY-THREAT-MODEL.md) for additional trust boundaries.
+
+## Phase 2.2
+
+An approved signer pin and immutable distribution media are separate trust inputs. The issuer, installer and local administrators remain trusted. Compromise of a sibling LocalService process can affect key use and queue integrity. Metadata spoofing, local file replacement, sparse observations and stale receipts remain possible. The request nonce lives under administrator-controlled HKLM. Restrict remote registry access. No audit response selects a command or changes timing policy. Stop local authorization before retiring. A revoked grant alone blocks ingestion and cannot notify the endpoint.
+
 ## Automated installation delta
 
 The new installation uses independent operator credentials with role and operator audit, optional administrator mTLS and suppression below five different signing keys per daily cell. Per-cell SHA-256 values are pseudonymous and vulnerable to linkage if handles are known. Threshold crossing and differencing remain risks. A compromised console can misrepresent digests. Verify detached release signatures independently. The testing certificate is not an organizational trust anchor.
@@ -25,3 +31,7 @@ LocalService is shared with other services. An equivalent process can misuse enr
 - Medium · No automatic expiry of revoked tombstones, backup copies or issuer ledger files. Administrators need custody and deletion procedures.
 
 A forged, duplicate or stale event must never increment a count. Distinct signed IDs can still describe the same action. Correlation is deliberately absent. An unsupported module or absent sample must never be treated as evidence of inactivity.
+
+## 0.2.4 inventory exception
+
+This section supersedes earlier blanket exclusions of device labels for the platform only. Authorized native clients can send one short hostname in separate signed headers. The receiver checks the sensor key, event UUID, timestamp within five minutes and label syntax before updating current inventory on a fresh receipt. A signature identifies the reporting key, not the physical machine. Administrators may name unlabeled sensors manually. A native report takes precedence. The name is cleared on revocation. Protect database backups and exclude request headers from proxy logs. Use non-personal asset labels only. No hostname in event bodies, viewer reports, URL filters or behavioral dimensions. See docs/FLEET-DEPLOYMENT.md.

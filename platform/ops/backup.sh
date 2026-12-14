@@ -6,3 +6,4 @@ umask 077
 set -C
 docker compose exec -T database pg_dump -U obs -Fc observatory > "$1"
 docker compose exec -T database pg_restore -l < "$1" >/dev/null
+date -u +%FT%TZ >| state/last-backup-check

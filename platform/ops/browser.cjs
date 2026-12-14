@@ -10,16 +10,18 @@ const target=path.resolve(out);fs.mkdirSync(target);
 const dir=path.join(target,'extension');
 require('../package-sensor.cjs')(dir,audit,issuer,fs.readFileSync(anchor,'utf8').trim(),'fleet');
 const manifest=path.join(dir,'manifest.json'),m=JSON.parse(fs.readFileSync(manifest));
+fs.writeFileSync(path.join(target,'managed.template.json'),JSON.stringify({id,Enabled:false,Scope:'fleet',Authority:fs.readFileSync(anchor,'utf8').trim()},null,2));
 m.key=der.toString('base64');m.update_url=feed;
 for(const [browser,vendor] of Object.entries({Chrome:'Google\\Chrome',Edge:'Microsoft\\Edge',Brave:'BraveSoftware\\Brave',Firefox:'Mozilla\\Firefox'})){
  let policy;
  if(browser==='Firefox'){
+  fs.cpSync(dir,path.join(target,'Chromium'),{recursive:true});
   delete m.key;delete m.update_url;delete m.storage;delete m.incognito;
   m.background={scripts:['worker.js']};m.browser_specific_settings={gecko:{id:'observatory-'+id+'@example.invalid'}};
   const worker=path.join(dir,'worker.js');
   const js=fs.readFileSync(worker,'utf8').replace(/^importScripts\(.*?\);/,'').replace("importScripts('register.js');",'');
   fs.writeFileSync(worker,js);
-  m.background.scripts=['registry.js','contract.js','deployment.js','identity.js','transport.js','worker.js','register.js'];
+  m.background.scripts=['registry.js','contract.js','contract23.js','deployment.js','identity.js','transport.js','outbox.js','worker.js','register.js'];
   policy={policies:{ExtensionSettings:{[m.browser_specific_settings.gecko.id]:{installation_mode:'force_installed',install_url:feed+'Firefox.xpi'}}}};
   fs.writeFileSync(path.join(target,'policies.json'),JSON.stringify(policy,null,2));
  }else{

@@ -1,15 +1,18 @@
 const crypto = require('node:crypto');
 const browser = require('../sensor/contract.js');
+const registry=require('./registry.cjs'),project=require('./contract23.js');
 const web = ['chatgpt','claude','gemini','copilot'];
 const tools = ['cursor','windsurf','ollama','lmstudio','gpt4all','chatgpt-desktop','claude-desktop'];
 const extensions=['github-copilot','cline','continue','roo-code'];
 const rules = {
   running:['cim','inferred',tools],
+  cli:['npm','observed',registry.entries.filter(x=>x.pkg).map(x=>x.id)],
   installed:['package','observed',tools],
   extension:['managed_extension','observed',extensions],
-  coverage:['probe','observed',['available','unsupported']]
+  coverage:['probe','observed',['available','partial','unsupported']]
 };
 function normalize(e,scope){
+  if(e?.v===3)return project(e,scope,browser,Object.values(registry.origins),registry.entries);
   if(scope!=='endpoint'){
     if(!['fleet','profile','local'].includes(scope)||!browser(e,web))return;
     return ['browser',e.service,e.kind,e.source,e.type||e.capability||'',e.size||'',e.state||'',e.confidence];
@@ -39,7 +42,16 @@ function authenticate(body,h,issuer){
     const spki=h['x-public'],id=digest(Buffer.from(spki,'base64'));
     if(id!==h['x-key']||!verify(issuer,'obs-enroll-v1|'+scope+'|'+id,h['x-grant'])||
       !verify(key(spki),body,h['x-signature']))return 401;
-    return {id,fields,uuid:e.id,day:e.day,hash:digest(body)};
+    const hostname=h['x-node'],stamp=h['x-node-time'],proof=h['x-node-proof'];
+    let inventory;
+    if([hostname,stamp,proof].some(x=>x!==undefined)){
+      if(!['endpoint','linux','darwin','network'].includes(scope)||typeof hostname!=='string'||
+         !/^(?=.*[a-zA-Z])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(hostname)||
+         typeof stamp!=='string'||!/^\d{13}$/.test(stamp)||Math.abs(Date.now()-Number(stamp))>300000)return 400;
+      if(!verify(key(spki),'obs-node-v1|'+e.id+'|'+stamp+'|'+hostname,proof))return 401;
+      inventory={hostname,stamp:Number(stamp)};
+    }
+    return {id,fields,uuid:e.id,day:e.day,hash:digest(body),inventory};
   }catch{return 400}
 }
 module.exports={normalize,authenticate,key,digest,verify,web,tools,extensions};
