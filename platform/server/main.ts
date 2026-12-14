@@ -3,7 +3,7 @@ import {Module,Controller,Get,Post,Req,Res} from '@nestjs/common';
 import {NestFactory} from '@nestjs/core';
 import {Request,Response} from 'express';
 import {readFileSync} from 'node:fs';
-import {timingSafeEqual} from 'node:crypto';
+import {timingSafeEqual,createHash} from 'node:crypto';
 import {Store} from './store';
 const {authenticate,key}=require('../protocol.cjs');
 class Budget{
@@ -45,22 +45,34 @@ export async function start(db:Store,publicKey:string,admin:string,viewer:string
   }
   function role(req:Request){
     const value=Buffer.from(req.headers.authorization||'');
+    if(process.env.ACCOUNTS){
+      if(!/^Bearer [0-9a-f]{64}$/.test(value.toString()))return;
+      const digest=createHash('sha256').update(value.subarray(7)).digest('hex');
+      for(const line of readFileSync(process.env.ACCOUNTS,'utf8').split('\n')){
+        const [actor,r,h]=line.split(' ');
+        if(h===digest&&/^[a-z0-9_-]{1,32}$/.test(actor)&&['admin','viewer'].includes(r)){
+          resActors.set(req,actor);return r;
+        }
+      }
+      return;
+    }
     for(const [name,secret] of [['admin',admin],['viewer',viewer]]){
       const expected=Buffer.from('Bearer '+secret);
       if(value.length===expected.length&&timingSafeEqual(value,expected))return name;
     }
   }
+  const resActors=new WeakMap<Request,string>();
   @Controller()
   class Manage{
     @Get('report') async report(@Req() req:Request,@Res() res:Response){
       const r=role(req);if(!r)return res.status(401).end();
-      try{return res.set('Cache-Control','no-store').json(await db.report(r))}
+      try{return res.set('Cache-Control','no-store').json(await db.report(r,resActors.get(req)))}
       catch{return res.status(503).end()}
     }
     @Post('revoke/:id') async revoke(@Req() req:Request,@Res() res:Response){
       if(role(req)!=='admin')return res.status(403).end();
       const id=String(req.params.id);if(!/^[a-f0-9]{64}$/.test(id))return res.status(400).end();
-      await db.revoke(id);res.status(204).end();
+      await db.revoke(id,resActors.get(req));res.status(204).end();
     }
   }
   @Module({controllers:[Ingest]}) class Public{}

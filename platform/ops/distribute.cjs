@@ -1,0 +1,38 @@
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),{execFileSync:exec}=require('node:child_process');
+process.chdir(path.join(__dirname,'..'));
+const out=path.resolve('dist/phase21'),tmp=fs.mkdtempSync(path.resolve('dist/work-'));
+fs.mkdirSync(out,{recursive:true});
+const run=(bin,args)=>exec(bin,args,{windowsHide:true,stdio:'pipe'});
+const tar=(name,...args)=>run('tar',['-acf',path.join(out,name),...args]);
+const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const copy=(from,name)=>fs.copyFileSync(from,path.join(out,name));
+run(process.execPath,['ops/release.cjs']);
+copy('dist/packages/observatory-source.tar.gz','observatory-server.tar.gz');
+copy('dist/AIObservatory-x64.msi','AIObservatory-x64.msi');
+copy('DEPLOYMENT.md','deployment.md');
+copy('sbom.cdx.json','sbom.cdx.json');
+const pub=(name,k)=>{const f=path.join(tmp,name);fs.writeFileSync(f,k);return f};
+const anchor=pub('anchor',crypto.generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey.export({format:'der',type:'spki'}).toString('base64'));
+const key=pub('extension.pem',crypto.generateKeyPairSync('rsa',{modulusLength:2048}).publicKey.export({format:'pem',type:'spki'}));
+const browser=path.join(tmp,'browser');
+run(process.execPath,['ops/browser.cjs',browser,'https://audit.example.invalid:9443','https://issuer.example.invalid:9444',anchor,key,'https://distribution.example.invalid/']);
+for(const n of ['Chrome','Edge','Brave','Firefox'])copy(path.join(browser,n+'.zip'),n+'.zip');
+tar('policies.zip','windows/Provision.ps1','windows/Diagnose.ps1','DEPLOYMENT.md','-C',browser,'Chrome.reg','Edge.reg','Brave.reg','policies.json');
+tar('lab-tests.zip','test','DEPLOYMENT.md');
+tar('offline-preparation.zip','ops/offline.sh','DEPLOYMENT.md');
+const msi=path.join(out,'AIObservatory-x64.msi');
+const manifest={version:'0.2.1',status:'unsigned development MSI, detached laboratory signature only',browsers:'Non-deployable templates with reserved hosts. Rebuild with organization keys.',offline:'Preparation only. Supply reviewed images and OS dependencies.',runtime:'.NET 8.0.33 win-x64 MIT',installer:'WiX 3.14.1 MS-RL build only',files:{}};
+const names=['observatory-server.tar.gz','AIObservatory-x64.msi','deployment.md','sbom.cdx.json','Chrome.zip','Edge.zip','Brave.zip','Firefox.zip','policies.zip','lab-tests.zip','offline-preparation.zip'];
+for(const name of names)manifest.files[name]=sha(path.join(out,name));
+fs.writeFileSync(path.join(out,'release.json'),JSON.stringify(manifest,null,2));
+const sums=Buffer.from([...names,'release.json'].map(n=>sha(path.join(out,n))+'  '+n+'\n').join(''));
+fs.writeFileSync(path.join(out,'SHA256SUMS'),sums);
+const openssl=process.env.OPENSSL||'openssl';
+const signer=path.join(tmp,'signer.key'),cert=path.join(out,'lab-signing.pem');
+try{
+ run(openssl,['req','-new','-x509','-newkey','rsa:3072','-nodes','-days','14','-subj','/CN=Disposable Release Test','-keyout',signer,'-out',cert]);
+ const sig=crypto.sign('sha256',sums,fs.readFileSync(signer));
+ fs.writeFileSync(path.join(out,'signature.bin'),sig);
+ if(!crypto.verify('sha256',sums,fs.readFileSync(cert),sig)||crypto.verify('sha256',Buffer.concat([sums,Buffer.from('x')]),fs.readFileSync(cert),sig))throw Error('Signature test');
+ console.log('Verified signature and tamper rejection',sha(cert),sha(msi));
+}finally{fs.rmSync(signer,{force:true})}

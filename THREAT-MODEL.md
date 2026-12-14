@@ -1,5 +1,11 @@
 # Development threat review
 
+## Automated installation delta
+
+The new installation uses independent operator credentials with role and operator audit, optional administrator mTLS and suppression below five different signing keys per daily cell. Per-cell SHA-256 values are pseudonymous and vulnerable to linkage if handles are known. Threshold crossing and differencing remain risks. A compromised console can misrepresent digests. Verify detached release signatures independently. The testing certificate is not an organizational trust anchor.
+
+LocalService is shared with other services. An equivalent process can misuse enrollment material or the non-exportable CNG key. A local administrator can change or remove the deployment. Guest tests must assess access, impersonation, session boundaries and recovery before authorization. The issuer and receiver are separate containers but the host administrator and Docker daemon control both. The root-owned renewal unit must run only from an administrator-protected directory. The private root is never mounted into containers. CRL distribution is public, signed and replayable until expiration. Monitor nextUpdate and offline failures. Only externally approved trust installation is allowed.
+
 | Boundary | Required and technically possible | Actual behavior and local changes | Compromise and residual risk |
 |---|---|---|---|
 | MV3 | Storage, approved site DOM, audit and enrollment origins. Can access page content. | Writes non-exportable profile key and grant. Emits browser v1 only. | Malicious update could expand collection. Pin packages and audit policy independently. A page can mislead selectors. |

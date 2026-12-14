@@ -18,7 +18,7 @@ module.exports=async function check(viewer,admin){
    await page.getByRole('heading',{name:'Overview'}).waitFor();
    await page.getByText('chatgpt',{exact:true}).waitFor();
    await page.getByRole('cell',{name:'51',exact:true}).waitFor();
-   for(const name of ['AI Services','Applications','File Exposure','Permissions','Coverage','Sensors','Reports','Administration','System Health']){
+   for(const name of ['AI Services','Applications','File Exposure','Permissions','Coverage','Sensors','Reports','Administration','Deployment Center','System Health']){
      await page.getByRole('link',{name,exact:true}).click();
      await page.locator('h1').getByText(name,{exact:true}).or(page.getByRole('heading',{name,exact:true,level:1})).first().waitFor();
      if(name==='Applications'&&process.env.ENDPOINT_TEST==='1')await page.getByRole('cell',{name:'cursor',exact:true}).waitFor();
@@ -30,6 +30,6 @@ module.exports=async function check(viewer,admin){
    await page.getByRole('button',{name:/Sign out/}).click();
    await page.getByRole('heading',{name:'Sign in'}).waitFor();
   }
-  console.log('PASS Next console, all ten sections, viewer and admin, logout');
+  console.log('PASS Next console, all eleven sections, viewer and admin, logout');
  }finally{await browser?.close();ui.close();await app.close()}
 };

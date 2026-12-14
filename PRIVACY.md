@@ -1,5 +1,7 @@
 # What the sensor observes
 
+An optional Windows service can perform the same limited machine-level presence checks automatically without a user signed in. Large deployments must publish a notice before enabling it. Service status is visible in Windows Services. The automated server adds per-cell contributor digests for up to five sensor keys per daily bucket, retained with that bucket. Operator account aliases replace role-only audit actors on that installation. These fields are pseudonymous. Aggregation cannot establish anonymity on shared machines.
+
 **Notice for people using a managed device.** In an authorized regular browser profile the extension can count visits, send clicks, selected and dropped file categories, possible attachment attempts and permission states on the four listed AI sites. A separate optional Windows check can report whether a listed AI program is running on the machine and whether IT has marked a package or extension as installed. Shared computers can include activity from other sessions. Ask the local administrator which modules are enabled, how to request access or correction and where to find an unmonitored profile. No real deployment is authorized by this build.
 
 The project does not request clipboard, history, file contents, file names, full URLs, chats, passwords or prompts. No camera or microphone is activated. Browser host access can technically expose page content. Prohibitions are implemented and tested, not enforced by an absolute platform sandbox. No ranking or evaluation of people is supported.

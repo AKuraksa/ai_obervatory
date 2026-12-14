@@ -1,5 +1,9 @@
 # Changes
 
+## 0.2.1 · Deployment candidate
+
+Added a guarded Linux installer, standalone registration container, lab CRL publisher, account digests and cell suppression, an admin distribution catalog, a self-contained Windows service MSI, deployment templates and synthetic load and lifecycle checks. Guest validation pending.
+
 ## 0.2.0 · Unreleased development snapshot
 
 - Added an independent enrollment service, browser package builder and optional Windows probe.

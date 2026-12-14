@@ -1,0 +1,24 @@
+services:
+  receiver:
+    environment: {ACCOUNTS: /accounts/list, SUPPRESS_SMALL: "1"}
+    volumes: ["./state/accounts:/accounts:ro"]
+  issuer:
+    image: observatory-local:0.2
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node","issuer.cjs","serve","/ledger/authority"]
+    volumes:
+      - ./state/ledger:/ledger
+      - ./state/registration:/tls:ro
+    environment: {BIND: 0.0.0.0, TLS_CERT: /tls/front.pem, TLS_KEY: /tls/front.key}
+    ports: ["${BIND_IP}:9444:9444"]
+    networks: [enrollment]
+    restart: unless-stopped
+  gateway:
+    ports: ["${BIND_IP}:9080:9080"]
+    volumes: ["./state/public:/public:ro"]
+  console:
+    volumes: ["./state/catalog:/catalog:ro"]
+networks: {enrollment: {}}
