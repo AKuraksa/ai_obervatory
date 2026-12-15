@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths: ['v1_0/**', '.github/workflows/platform.yml']
 permissions:
   contents: read
 jobs:
@@ -21,9 +22,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Confirm checkout and dependencies
+        working-directory: v1_0
         shell: pwsh
         run: |
           if ((git rev-parse --show-object-format) -ne 'sha256') {throw 'Expected SHA-256'}
+          # The legacy packager expects these shared files beside its sources.
+          Copy-Item -LiteralPath ../LICENSE -Destination .
+          New-Item -ItemType Directory -Force -Path research | Out-Null
+          Copy-Item -LiteralPath ../research/reports -Destination research -Recurse
           node platform/ops/sbom.cjs
           if ($LASTEXITCODE) {throw 'Dependency policy'}
           git diff --exit-code platform/sbom.cdx.json
@@ -33,7 +39,7 @@ jobs:
           if ($LASTEXITCODE) {throw 'Lockfile install'}
           npm audit --audit-level=high
       - name: Build, verify and assemble unsigned candidates
-        working-directory: platform
+        working-directory: v1_0/platform
         shell: pwsh
         run: |
           dotnet build windows/Endpoint.csproj -c Release --configfile windows/NuGet.Config
@@ -48,5 +54,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-synthetic-candidates
-          path: platform/dist/packages/
+          path: v1_0/platform/dist/packages/
           retention-days: 3

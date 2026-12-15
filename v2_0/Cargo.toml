@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "observatory"
+version = "2.0.0-alpha.6"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+autobins = false
+
+[[bin]]
+name = "ao-client"
+path = "src/client.rs"
+required-features = ["client"]
+
+[[bin]]
+name = "ao-server"
+path = "src/main.rs"
+required-features = ["server"]
+
+[features]
+default = ["client"]
+client = ["dep:windows-sys"]
+server = ["dep:postgres", "dep:rcgen"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+base64 = "0.22"
+postgres = { version = "0.19", optional = true }
+rcgen = { version = "0.13.2", optional = true }
+ring = "0.17"
+rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", optional = true, features = [
+ "Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_WinTrust","Win32_Security_Cryptography_Catalog","Win32_Security_Cryptography_Sip",
+ "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Console",
+ "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Registry"
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,9 @@
+Package: ai-observatory-server
+Version: 2.0.0~m04-1
+Architecture: amd64
+Section: admin
+Priority: optional
+Maintainer: AI Observatory Lab <admin@localhost.invalid>
+Depends: libc6 (>= 2.41), libgcc-s1, postgresql-17, postgresql-client-17, python3 (>= 3.11), systemd, adduser, util-linux
+Description: AI Observatory 2.0 Debian laboratory server
+ Czech HTTPS administration, enrollment, TLS ingestion and private PostgreSQL.

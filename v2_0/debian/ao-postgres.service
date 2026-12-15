@@ -1,0 +1,28 @@
+[Unit]
+Description=AI Observatory private PostgreSQL 17
+ConditionPathExists=/var/lib/ao-m04-db/data/PG_VERSION
+After=local-fs.target
+
+[Service]
+Type=exec
+User=ao-m04-db
+Group=ao-m04
+UMask=0077
+RuntimeDirectory=ao-pg
+RuntimeDirectoryMode=0750
+WorkingDirectory=/var/lib/ao-m04-db
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D /var/lib/ao-m04-db/data -c listen_addresses= -c unix_socket_directories=/run/ao-pg -c unix_socket_permissions=0770 -p 55404
+ExecStartPost=/usr/lib/ai-observatory/wait-db
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=90
+Restart=on-failure
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ao-m04-db
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
