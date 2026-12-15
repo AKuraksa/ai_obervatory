@@ -1,1 +1,9 @@
 install.sh text eol=lf
+*.sh text eol=lf
+v2_0/** text=auto eol=lf
+v2_0/windows.cmd text eol=crlf
+*.deb binary
+*.tar.gz binary
+*.zip binary
+*.pdf binary
+*.png binary

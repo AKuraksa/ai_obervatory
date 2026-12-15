@@ -1,30 +1,56 @@
-@'
-
-# Research repositories
+# Local research, prompts and repository backups
 /research/upstream/
-
-# Git backup
+/ai/
+/v1_0/ai/
 /.git-backup/
 
-# Local deployment
+# Local deployments and credentials
 /deployment/local/
 /data/
-
-# Dependencies and build
-node_modules/
-.next/
-dist/
-coverage/
-
-# Secrets
+/v1_0/deployment/local/
+/v1_0/data/
+*.pem
+*.key
+*.pfx
+*.p12
+*.ticket
+*.sqlite*
+*.db
+*.db-*
+*.dump
+*.bak
+*.dpapi
+*.kdbx
+*.keys
+*.crt
+trust.json
+.npmrc
 .env
 .env.*
 !.env.example
 
+# Build products and local archives
+node_modules/
+.next/
+dist/
+coverage/
+target/
+__pycache__/
+*.pyc
+*.zip
+*.tar.gz
+*.tar.xz
+*.deb
+*.exe
+*.dll
+*.msi
+*.pdb
+
 # IDE
 .vscode/
 .idea/
-'@ | Add-Content -Path .gitignore
+Thumbs.db
+.DS_Store
 
 # Logs
 logs
@@ -92,11 +118,6 @@ web_modules/
 
 # Yarn Integrity file
 .yarn-integrity
-
-# dotenv environment variable files
-.env
-.env.*
-!.env.example
 
 # parcel-bundler cache (https://parceljs.org/)
 .cache

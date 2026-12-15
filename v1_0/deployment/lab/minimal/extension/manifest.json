@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "AI Observatory · HTTPS probe",
+  "version": "1.0.0",
+  "description": "One synthetic HTTPS POST per toolbar click. Disposable lab only.",
+  "action": {
+    "default_title": "Send one synthetic HTTPS probe"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "host_permissions": [
+    "https://probe.example.org/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src https://probe.example.org"
+  },
+  "incognito": "not_allowed"
+}

@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Observatory HTTPS, enrollment, ingestion and daily closure
+Wants=network-online.target
+Requires=ao-postgres.service
+After=network-online.target ao-postgres.service
+ConditionPathExists=/var/lib/ao-m04/config.json
+
+[Service]
+Type=exec
+User=ao-m04
+Group=ao-m04
+WorkingDirectory=/var/lib/ao-m04
+ExecStart=/usr/lib/ai-observatory/ao-server
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Restart=on-failure
+RestartSec=10
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ao-m04
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+{
+  "profile": "release, locked, x86_64-pc-windows-gnu",
+  "rust": "1.94.0",
+  "gcc": "16.2.0",
+  "signer": null,
+  "lock_sha256": "be8cf2165263c53d2735c2ba19f92c52aab4606c10cffaca5e74d0feef8c897b",
+  "binaries": {
+    "wrapper": {
+      "admission.exe": "8c3a343b7e621a8e4cdb2b806bbeb777d1da3d9252cab0d9b111dd2345c15517",
+      "lab.exe": "ddfe58208cb84a8ed762ec8e383957a099d0188f2cd7f41509f9290a72fabe1d",
+      "report.exe": "9c40acfdb6ae899947a1a5d2825beebdc1aecf3ab41556757f65cb7ef69c3c0f",
+      "sender.exe": "c01dc3c54e77339c00561dca767a64a8d987d919cf692756210f0fa39348dba8",
+      "verifier.exe": "21ac24c0dcee43e3b0306da4c89b2cfa15039b7187e6d97072d918cd377f8e3f"
+    },
+    "clean": {
+      "admission.exe": "ae2c8b072a81d2e45947268e6bbe78bc69c47c4784c7225f4f5a4c87c4d7c3d3",
+      "lab.exe": "3e49c6f3fe6d3b7472f565b331949be4b0807a179a5a50364e4d3541ecf92739",
+      "report.exe": "796f89636711fd5ca929dee97c5bedde6b6405aaa5ecd8e7ede851d9140ff265",
+      "sender.exe": "2cedcc52c12b74b70fb2befa6f4057c411ea3ce0d3f08d441838d49894c928a4",
+      "verifier.exe": "7916f8bd41af9d53a79213d5f199e25975577d60d5a5384176ece16ca86de2fc"
+    }
+  }
+}

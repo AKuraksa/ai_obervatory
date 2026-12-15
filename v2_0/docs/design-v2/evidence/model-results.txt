@@ -1,0 +1,23 @@
+test_duplicate_order_and_size (__main__.Contract.test_duplicate_order_and_size) ... ok
+test_numeric_limits (__main__.Contract.test_numeric_limits) ... ok
+test_parser (__main__.Contract.test_parser) ... ok
+test_registry_scope (__main__.Contract.test_registry_scope) ... ok
+test_roundtrip (__main__.Contract.test_roundtrip) ... ok
+test_semantics (__main__.Contract.test_semantics) ... ok
+test_unknown_and_personal_fields (__main__.Contract.test_unknown_and_personal_fields) ... ok
+test_ambiguous_ack_and_reload (__main__.Delivery.test_ambiguous_ack_and_reload) ... ok
+test_cap_disclosed (__main__.Delivery.test_cap_disclosed) ... ok
+test_commit_failure (__main__.Delivery.test_commit_failure) ... ok
+test_gap_after_expiry (__main__.Delivery.test_gap_after_expiry) ... ok
+test_inflight_and_late_ack (__main__.Delivery.test_inflight_and_late_ack) ... ok
+test_privacy_threshold_and_window (__main__.Delivery.test_privacy_threshold_and_window) ... ok
+test_reuse_with_changed_bytes (__main__.Delivery.test_reuse_with_changed_bytes) ... ok
+test_revoked_after_commit (__main__.Delivery.test_revoked_after_commit) ... ok
+test_seven_days_reconnect (__main__.Delivery.test_seven_days_reconnect) ... ok
+test_untrusted_or_non_commit_response (__main__.Delivery.test_untrusted_or_non_commit_response) ... ok
+test_withdrawal (__main__.Delivery.test_withdrawal) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 0.004s
+
+OK

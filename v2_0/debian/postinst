@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+ for user in ao-m04 ao-m04-db; do
+   if ! getent passwd "$user" >/dev/null; then
+     adduser --system --group --no-create-home --home "/var/lib/$user" --shell /usr/sbin/nologin "$user"
+   fi
+   install -d -o "$user" -g "$user" -m700 "/var/lib/$user"
+ done
+ systemctl daemon-reload
+ echo "New installation: run sudo ao-setup with the approved server address."
+fi
