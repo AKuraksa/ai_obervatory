@@ -1,9 +1,8 @@
-install.sh text eol=lf
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
 *.sh text eol=lf
-v2_0/** text=auto eol=lf
-v2_0/windows.cmd text eol=crlf
-*.deb binary
-*.tar.gz binary
-*.zip binary
-*.pdf binary
-*.png binary
+*.service text eol=lf
+*.ps1 text eol=crlf
+*.md text eol=lf

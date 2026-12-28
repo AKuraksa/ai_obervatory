@@ -1,7 +1,0 @@
-state/
-next-env.d.ts
-*.pem
-*.key
-*.ticket
-*.zip
-*.tgz

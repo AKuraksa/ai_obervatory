@@ -1,35 +1,134 @@
-# AI Observatory
+# AI Observatory 3.0 (prototyp)
 
-AI Observatory zobrazuje souhrnné statistiky v českém webovém rozhraní. Aktuální verze **2.0 M04** je určená pro zkoušku na dvou izolovaných počítačích. Na Debianu běží server s PostgreSQL a na Windows samostatný klient. Balíčky jsou nepodepsané a určené pro laboratoř.
+Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s jakými oprávněními**. Hlavním cílem je odhalit nebezpečné nastavení AI agentů, třeba když uživatel povolí agentovi spouštět příkazy bez ptaní, připojí MCP server se shellem nebo agent začne skenovat síť.
 
-| Verze | Obsah |
-| --- | --- |
-| [v2_0](v2_0/) | Aktivní vývoj v Rustu. Správa zařízení, registrace přes TLS, místní náhled a trvalá fronta SQLite. |
-| [v1_0](v1_0/) | Původní větev projektu. Obsahuje starší platformu, rozšíření prohlížeče, dokumentaci a testy. |
+- **Agent pro Windows** (`ao-agent.exe`, 1,2 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
+- **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP API, databázi SQLite a českou webovou nástěnku.
 
-## M04 ke stažení
+> Jde o výzkumný prototyp. Spojení je zatím **nešifrované HTTP** se sdíleným tokenem. TLS, podpisy a řízení přístupu přijdou v další fázi.
 
-Začněte [českým návodem pro Debian 13 a Windows](v2_0/downloads/M04-Instalace-Debian-13.md). Pro běžnou instalaci stačí první dva balíčky. Před spuštěním porovnejte jejich [kontrolní součty SHA-256](v2_0/downloads/SHA256SUMS).
+## Co agent zjišťuje
 
-| Soubor | Použití |
-| --- | --- |
-| [Server pro Debian 13 amd64 · DEB](https://github.com/AKuraksa/ai_obervatory/raw/refs/heads/main/v2_0/downloads/ai-observatory-server_2.0.0~m04-1_amd64.deb) | Verze `2.0.0~m04-1` s instalačním průvodcem a jednotkami systemd. APT musí mít dostupné systémové závislosti včetně PostgreSQL 17. |
-| [Klient pro Windows x64 · ZIP](https://github.com/AKuraksa/ai_obervatory/raw/refs/heads/main/v2_0/downloads/ao-client-windows-x64.zip) | Rozbalte do vlastní složky. Ke spuštění klienta stačí Windows a ověřený soubor `trust.json` ze serveru. |
-| [Zdrojový archiv pro Debian · TAR.GZ](https://github.com/AKuraksa/ai_obervatory/raw/refs/heads/main/v2_0/downloads/AI-Observatory-M04-Debian13-amd64.tar.gz) | Volitelný archiv se zdroji, závislostmi Cargo pro sestavení serveru, návodem a hotovým DEB. |
+| Oblast | Jak | Příklad výsledku |
+|---|---|---|
+| Nainstalované AI aplikace | registry Uninstall (stroj i uživatelé), balíčky AppX, známé složky ve všech profilech | ChatGPT, Claude Desktop, Codex, Copilot, Cursor, Windsurf, Kiro, Ollama, LM Studio… |
+| AI agenti v příkazové řádce | npm, `~/.local/bin`, konfigurační složky | Claude Code, Codex CLI, Gemini CLI, Copilot CLI, opencode, Aider |
+| Rozšíření editorů | `.vscode`, `.cursor`, `.windsurf`… | Copilot, Cline, Roo Code, Continue, Claude Code, Codex, Gemini, Amazon Q… |
+| Lokální modely | `~/.ollama/models` | `llama3:8b`, `qwen2.5-coder:7b` |
+| Intenzita používání | počet relací za 7 dní podle souborů s historií (obsah se nečte), doba běhu aplikací podle uživatele | „Claude Code: 14 relací, naposledy včera“ |
+| **Riziková nastavení** | čtení konfigurací (viz níže) | `defaultMode=bypassPermissions`, `sandbox_mode=danger-full-access` |
+| **MCP servery** | konfigurace Claude Desktop/Code, Codex, Gemini, VS Code, Cursor, Windsurf, Cline, Roo, LM Studio | `nmap-mcp` se štítkem *network-scan*, `filesystem` na `C:\` |
+| **Příkazy spuštěné AI agentem** | ETW (start každého procesu), záložně snímky procesů | `claude.exe > powershell.exe > Test-NetConnection 10.0.0.5 -Port 445` |
+| Webové AI | DNS cache stanice (vzorek každých 5 min) | chatgpt.com, claude.ai, gemini.google.com… |
+| Kdo | přihlášení uživatelé (relace), vlastník profilu | `FIRMA\novak` na `PC-UCETNI-03` |
 
-## První připojení
+### Riziková nastavení, která agent hlásí
 
-1. Na čistém Debianu ověřte IP adresu a volné porty. Nainstalujte DEB podle návodu a jednou spusťte `sudo ao-setup <IPv4-serveru>` s vlastní adresou. Nastavte heslo správce.
-2. Z konzole serveru ověřte otisky veřejných souborů `admin-ca.crt` a `trust.json`. První slouží správci pro HTTPS, druhý patří vedle `ao-client.exe`. Soukromé klíče zůstanou na serveru.
-3. V administraci otevřete **Zařízení → Vytvořit jednorázový kód**. Spusťte klienta, zadejte ověřený otisk a kód. Před schválením porovnejte celý otisk stanice v obou oknech.
-4. V klientovi zvolte **4** pro ověření spojení bez sběru. **1** zobrazí místní náhled, **2** potvrdí odeslání neprázdné dávky a **3** náhled zahodí.
+- **Claude Code:** `bypassPermissions`, potvrzený `--dangerously-skip-permissions`, povolený libovolný `Bash(*)`/`PowerShell` nebo síťové příkazy (`nmap`, `ssh`, `curl`…), přístup k celému disku, auto-povolení MCP z repozitářů, hooky, přesměrovaný API endpoint. Prochází i nastavení jednotlivých projektů.
+- **Codex:** `danger-full-access`, `approval_policy=never`, síť v sandboxu (i v profilech).
+- **Gemini CLI:** režim YOLO, `autoAccept`.
+- **VS Code / Cursor / Windsurf:** `chat.tools.autoApprove`, automaticky schválené příkazy terminálu (včetně zástupného `/.*/`), YOLO režim Cursoru.
+- **MCP servery:** štítky *shell, network-scan, remote, filesystem(-broad), database, directory, infra, email, browser* a automatické schvalování nástrojů (Cline, Roo…).
+- **Ollama** otevřená do sítě (`OLLAMA_HOST=0.0.0.0`).
+- **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
+- **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované PowerShell příkazy, stahování.
 
-Výchozí porty jsou **443** pro administraci, **9443** pro hlášení a **9444** pro registraci. Soukromý cluster PostgreSQL používá místní unixový socket.
+U editorů (VS Code, Cursor) se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládá vše.
 
-## Co znamenají výsledky
+Ze souborů se neposílají žádné hodnoty proměnných prostředí. Argumenty MCP serverů, které vypadají jako tokeny nebo hesla, se maskují (`***`).
 
-Klient rozlišuje instalaci a běh aplikací Cursor, Ollama, ChatGPT Desktop a Codex Desktop. Samotný nález nedokládá použití AI. Inventář stanic je oddělený od statistik. Každá zveřejněná denní skupina vyžaduje alespoň pět různých klíčů a uzávěrku devátý den po sledovaném dni. **S jedinou stanicí zůstanou grafy prázdné** i po potvrzení příjmu.
+## Instalace
 
-Instalace přes APT a systemd, skutečná detekce ve Windows a přenos mezi dvěma virtuálními stroji zatím čekají na ověření. Podrobnosti jsou v [dokumentaci M04](v2_0/README.md).
+Příkazy spouštějte z kořene rozbaleného repozitáře. Při prvním sestavení potřebujete internet. Pokud chcete sestavit obě instalační sady na jednom počítači, spusťte ve Windows `.\build.ps1 All` a přeneste příslušný balíček z `release/` na cílový počítač.
 
-Projekt používá [licenci Apache 2.0](LICENSE). Závislosti mají [vlastní licenční podmínky](v2_0/THIRD_PARTY_NOTICES.md).
+### 1. Server (Debian 12/13 amd64)
+
+Na Debianu se systemd spusťte jako uživatel s přístupem k `sudo` nebo jako root. Skript připraví balíčky přes APT a nástroje Rustu, stáhne závislosti a sestaví server.
+
+```bash
+bash build.sh install
+sudo systemctl status ai-observatory
+sudo cat /etc/ai-observatory/server.env
+```
+
+Při první instalaci lze zvolit port, například `bash build.sh install 8090`. Pro instalaci z hotového balíčku přeneste na server `release/ai-observatory-server-debian.tar.gz` a ve složce s archivem spusťte:
+
+```bash
+tar xzf ai-observatory-server-debian.tar.gz
+sudo bash debian/install.sh
+```
+
+Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai-observatory/server.env` najdete přihlášení do nástěnky (`AO_ADMIN_USER`, `AO_ADMIN_PASSWORD`) a token pro agenty (`AO_TOKEN`). Nástěnku otevřete na `http://SERVER:8080/`. Nahraďte `SERVER` názvem nebo IP adresou serveru. Instalátor nemění firewall. Port zpřístupněte jen v testovací síti.
+
+Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
+
+### 2. Zkouška na jedné stanici (Windows 10/11 x64)
+
+V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte na výzvu.
+
+```powershell
+.\build.ps1 Install -Server http://SERVER:8080
+& "$env:ProgramFiles\AIObservatory\ao-agent.exe" status
+```
+
+Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho složce spusťte `.\Install-AOAgent.ps1 -Server http://SERVER:8080`. Tato varianta nevyžaduje kompilátor. Ve složce s binárkou můžete po konfiguraci služby použít také:
+
+```powershell
+.\ao-agent.exe scan    # vypíše hlášení bez odeslání
+.\ao-agent.exe send    # jednorázově odešle hlášení podle nastavení v registru
+.\ao-agent.exe status
+.\ao-agent.exe watch   # živě ukazuje příkazy spouštěné AI agenty
+```
+
+### 3. Nasazení přes AD (GPO)
+
+1. Zkopírujte obsah `release/windows/` do `\\DOMENA\NETLOGON\AIObservatory\`. Zápis povolte jen správcům.
+2. V předvolbách počítače nastavte pod `HKLM\SOFTWARE\AIObservatory` hodnoty `ServerUrl` a `Token` typu REG_SZ, případně `IntervalMinutes` typu REG_DWORD.
+3. Na testovací OU přidejte `Install-AOAgent.ps1` bez parametru `-Server` do *Konfigurace počítače → Zásady → Nastavení systému Windows → Skripty → Po spuštění → PowerShell*. Skript hledá binárku vedle sebe, poté v uvedené složce NETLOGON. Jinou složku lze zvolit parametrem `-Share`.
+4. Po restartu ověřte službu **AI Observatory Agent** a log v `C:\ProgramData\AIObservatory\`.
+
+Novou verzi nasadíte výměnou `ao-agent.exe` ve sdílené složce. Při shodné binárce se běžící služba nerestartuje. Pro odinstalaci nahraďte instalační skript souborem `Uninstall-AOAgent.ps1`, který odstraní i konfiguraci a logy.
+
+Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu. Neodeslané události ukládá do `spool.json` s limitem 1 MiB. Server podle `report_id` rozpozná opakované doručení stejné dávky.
+
+## Nástěnka
+
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Uživatelé** · **Nástroje** · **Rizika** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+
+## Omezení, o kterých je dobré vědět
+
+- **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code; agent ukazuje, kde je nasazená), AppLocker a firewall.
+- **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není.
+- **Bez práv SYSTEM/admin** (např. při ručním `scan`) agent vidí jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
+- Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
+- Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
+- **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
+
+## Vývoj
+
+Ve Windows spouštějte skript v 64bitovém PowerShellu. Používá systémové `curl.exe` a `tar.exe`, připraví Rust GNU přes rustup a stáhne Zig a cargo-zigbuild do `target/tools/`. U obou balíčků ověří SHA-256.
+
+```powershell
+.\build.ps1 Test     # všechny testy agenta, serveru a protokolu
+.\build.ps1 Agent    # balíček pro Windows
+.\build.ps1 Server   # balíček pro Debian
+.\build.ps1 All      # oba balíčky a release/SHA256SUMS
+```
+
+Na Debianu použijte `bash build.sh server` pro sestavení serveru a `bash build.sh test` pro testy serveru a protokolu.
+
+V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQLite a nástěnka) a `deploy/` (Debian a GPO). Výstupy v `target/` a `release/` zůstávají lokální.
+
+### Stav ověření
+
+| Co | Stav |
+|---|---|
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, DNS, ukládání a vykreslení na serveru, ochrana CSV, kompatibilita protokolu) | 40 testů prošlo (26 agent, 14 server) |
+| Sken reálné stanice bez admin práv (0,7 s, nalezeny Claude Code, Codex, rozšíření, webové AI) | ověřeno |
+| Zachycení příkazů spuštěných Claude Code snímkováním (`ping`, `Test-NetConnection`) a odeslání na server | ověřeno |
+| Spotřeba agenta (10,5 MB RAM, ~0,5 % jednoho jádra) | změřeno |
+| ETW pod SYSTEM, instalace služby, GPO skript, instalace serveru na Debianu | **zatím neověřeno, otestujte ve VM** |
+
+## Pro vývojáře a AI nástroje
+
+Zadání a myšlenka projektu: [docs/ZADANI.md](docs/ZADANI.md) · stav práce: [docs/STATUS.md](docs/STATUS.md) · pravidla pro Codex a Claude: [AGENTS.md](AGENTS.md) a [CLAUDE.md](CLAUDE.md) · hotové prompty: [docs/PROMPTY.md](docs/PROMPTY.md)

@@ -1,3 +1,0 @@
-*.sh text eol=lf
-*.cjs text eol=lf
-*.yaml text eol=lf
