@@ -13,7 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use proto::{Activity, Severity, Usage};
 
 use crate::catalog::{self, classify_process, needs_details, Watch};
-use crate::rules::{dangerous_flags, tag_command};
+use crate::rules::{dangerous_flags, redact_cmdline, tag_command};
 use crate::{etw, win};
 
 const MAX_CMDLINE: usize = 600;
@@ -21,6 +21,12 @@ const MAX_INFO_ACTIVITY: usize = 300;
 const MAX_ACTIVITY: usize = 2000;
 /// Keep ended processes this long so their children can still be attributed.
 const KEEP_DEAD_SECS: u64 = 120;
+
+/// Shells through which an agent runs commands. An info-level process is
+/// recorded only when a shell sits between it and the agent; what an AI app
+/// spawns directly (its runtime, MCP servers, `git --version` probes) is
+/// plumbing, unless a rule rates it Medium or higher.
+const SHELLS: &[&str] = &["pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "sh.exe", "zsh.exe", "fish.exe", "nu.exe"];
 
 /// Spawned helpers that say nothing about what the agent does.
 const NOISE: &[&str] = &[
@@ -135,6 +141,11 @@ impl Watcher {
         self._etw.is_some()
     }
 
+    /// ETW events carry the command line, so even very short commands have one.
+    pub fn etw_has_cmdline(&self) -> bool {
+        self._etw.as_ref().is_some_and(|e| e.has_cmdline())
+    }
+
     fn user_of_session(&mut self, session: Option<u32>) -> Option<String> {
         if self.users_at.is_none_or(|t| t.elapsed().as_secs() > 60) {
             self.users.clear();
@@ -164,7 +175,9 @@ impl Watcher {
             let starts: Vec<etw::Start> = rx.try_iter().collect();
             for s in starts {
                 let name = file_name(&s.image);
-                let (tool, cmd) = Self::classify(&name, Some(&s.image), s.pid, s.cmdline.as_deref());
+                // The kernel provider gives only the file name; then read the path from the process.
+                let path = Some(s.image.as_str()).filter(|p| p.contains('\\'));
+                let (tool, cmd) = Self::classify(&name, path, s.pid, s.cmdline.as_deref());
                 self.tree.insert(s.pid, Node { ppid: s.ppid, name, session: Some(s.session), tool, last_alive: tick_start });
                 fresh.push(Fresh { pid: s.pid, cmdline: cmd });
             }
@@ -221,7 +234,7 @@ impl Watcher {
                     user,
                     agent: tool.into(),
                     process: name.clone(),
-                    cmdline: truncate(cmd),
+                    cmdline: truncate(redact_cmdline(&cmd)),
                     chain: format!("{name} ({title})"),
                     tags: vec!["dangerous-mode".into()],
                     severity: Severity::High,
@@ -237,6 +250,7 @@ impl Watcher {
         let mut chain = vec![name.clone()];
         let mut cursor = ppid;
         let mut agent: Option<(&'static str, Watch)> = None;
+        let mut via_shell = false;
         for _ in 0..16 {
             if cursor == 0 || cursor == 4 || cursor == f.pid {
                 break;
@@ -247,6 +261,7 @@ impl Watcher {
                 agent = Some((t.id, t.watch));
                 break;
             }
+            via_shell |= SHELLS.contains(&parent.name.as_str());
             cursor = parent.ppid;
         }
         let Some((agent, watch)) = agent else { return };
@@ -256,7 +271,7 @@ impl Watcher {
         chain.reverse();
         let cmd = f.cmdline.or_else(|| win::command_line(f.pid)).unwrap_or_default();
         let (tags, severity) = tag_command(&name, &cmd);
-        if watch == Watch::Risky && severity < Severity::Medium {
+        if severity < Severity::Medium && (watch == Watch::Risky || (severity == Severity::Info && !via_shell)) {
             return;
         }
         let user = self.user_of_session(session);
@@ -265,7 +280,7 @@ impl Watcher {
             user,
             agent: agent.into(),
             process: name,
-            cmdline: truncate(cmd),
+            cmdline: truncate(redact_cmdline(&cmd)),
             chain: chain.join(" > "),
             tags,
             severity,
@@ -279,5 +294,69 @@ impl Watcher {
             println!("[{}] {} {} | {} | {} | {}", a.severity.as_str(), a.agent, a.user.as_deref().unwrap_or("-"), a.chain, a.tags.join(","), cmd);
         }
         out.add(a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A watcher over a fixed process tree: (pid, ppid, name, tool).
+    fn watcher(procs: &[(u32, u32, &str, Option<&'static str>)]) -> Watcher {
+        let mut tree = HashMap::new();
+        for &(pid, ppid, name, tool) in procs {
+            tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now() });
+        }
+        Watcher { tree, users: HashMap::new(), users_at: None, events: None, _etw: None, first: false, verbose: false }
+    }
+
+    fn record(w: &mut Watcher, pid: u32, cmd: &str) -> Vec<Activity> {
+        let mut c = Collected::default();
+        w.inspect(&mut c, Fresh { pid, cmdline: Some(cmd.into()) });
+        c.drain().1
+    }
+
+    // Process chains as seen on a Windows 11 station with Codex Desktop.
+    #[test]
+    fn app_plumbing_is_skipped_but_shell_commands_are_kept() {
+        let mut w = watcher(&[
+            (10, 1, "chatgpt.exe", Some("chatgpt-desktop")),
+            (11, 10, "git.exe", None),
+            (12, 10, "node.exe", None),
+            (20, 10, "codex.exe", Some("codex-desktop")),
+            (21, 20, "codex-command-runner.exe", None),
+            (22, 21, "pwsh.exe", None),
+            (23, 22, "arp.exe", None),
+            (24, 22, "git.exe", None),
+            (25, 21, "nmap.exe", None),
+        ]);
+        assert!(record(&mut w, 11, "git.exe --version").is_empty());
+        assert!(record(&mut w, 12, "node.exe host-daemon.mjs").is_empty());
+        assert!(record(&mut w, 21, "codex-core-command-runner.exe --pipe-in=x").is_empty());
+        // The shell itself is plumbing unless its command line is risky.
+        assert!(record(&mut w, 22, "pwsh.exe -NoProfile -Command \"git status\"").is_empty());
+        let shell = record(&mut w, 22, "pwsh.exe -NoProfile -Command \"arp -a\"");
+        assert_eq!(shell[0].severity, Severity::High);
+
+        // Short-lived arp without a command line is still a network scan.
+        let arp = record(&mut w, 23, "");
+        assert_eq!(arp.len(), 1);
+        assert_eq!(arp[0].agent, "codex-desktop");
+        assert_eq!(arp[0].chain, "codex.exe > codex-command-runner.exe > pwsh.exe > arp.exe");
+        assert_eq!(arp[0].severity, Severity::High);
+
+        let git = record(&mut w, 24, "git status");
+        assert_eq!((git.len(), git[0].severity), (1, Severity::Info));
+        // Risky commands are kept even without a shell in between.
+        assert_eq!(record(&mut w, 25, "nmap -sn 10.0.0.0/24")[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn recorded_command_lines_are_redacted() {
+        let mut w = watcher(&[(1, 0, "claude.exe", Some("claude-code")), (2, 1, "bash.exe", None), (3, 2, "curl.exe", None)]);
+        let a = record(&mut w, 3, "curl -H \"Authorization: Bearer abcdef0123456789abcdef\" https://u:p@x.local/a?token=1 -d @f");
+        let cmd = &a[0].cmdline;
+        assert!(!cmd.contains("abcdef0123456789") && !cmd.contains("u:p@") && !cmd.contains("token=1"), "{cmd}");
+        assert!(cmd.contains("Bearer ***") && cmd.contains("https://x.local/a"), "{cmd}");
     }
 }

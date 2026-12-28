@@ -249,7 +249,11 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         std::thread::spawn(move || {
             let mut w = Watcher::new();
             w.verbose = verbose;
-            status::set_collector(if w.uses_etw() { status::COLLECTOR_ETW } else { status::COLLECTOR_SNAPSHOT });
+            status::set_collector(match (w.uses_etw(), w.etw_has_cmdline()) {
+                (true, true) => status::COLLECTOR_ETW_KERNEL,
+                (true, false) => status::COLLECTOR_ETW,
+                _ => status::COLLECTOR_SNAPSHOT,
+            });
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let dt = last.elapsed().as_secs().clamp(1, 10);
@@ -528,7 +532,11 @@ fn main() {
             let mut w = Watcher::new();
             println!(
                 "Sleduji procesy spouštěné AI nástroji přes {} (Ctrl+C ukončí)…",
-                if w.uses_etw() { "ETW" } else { "snímkování, bez práv správce" }
+                match (w.uses_etw(), w.etw_has_cmdline()) {
+                    (true, true) => "ETW jádra",
+                    (true, false) => "ETW Kernel-Process",
+                    _ => "snímkování, bez práv správce",
+                }
             );
             w.verbose = true;
             let mut c = Collected::default();
