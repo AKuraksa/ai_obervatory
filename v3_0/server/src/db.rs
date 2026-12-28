@@ -1,0 +1,252 @@
+//! SQLite storage. One connection behind a mutex is plenty for ~300 agents
+//! reporting every 15 minutes (about one write transaction every 3 seconds).
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use proto::Report;
+
+pub const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS hosts (
+    hostname      TEXT PRIMARY KEY,
+    domain        TEXT NOT NULL DEFAULT '',
+    os            TEXT NOT NULL DEFAULT '',
+    agent_version TEXT NOT NULL DEFAULT '',
+    ip            TEXT NOT NULL DEFAULT '',
+    first_seen    INTEGER NOT NULL,
+    last_seen     INTEGER NOT NULL,
+    sessions      TEXT NOT NULL DEFAULT '[]',
+    profiles      TEXT NOT NULL DEFAULT '[]',
+    errors        TEXT NOT NULL DEFAULT '[]',
+    reports       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS installs (
+    hostname    TEXT NOT NULL,
+    tool        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    user        TEXT NOT NULL DEFAULT '',
+    version     TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT '',
+    sessions_7d INTEGER,
+    last_used   INTEGER,
+    first_seen  INTEGER NOT NULL,
+    PRIMARY KEY (hostname, tool, user, name)
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    hostname   TEXT NOT NULL,
+    user       TEXT NOT NULL DEFAULT '',
+    tool       TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    detail     TEXT NOT NULL,
+    severity   INTEGER NOT NULL,
+    title      TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (hostname, user, tool, code, detail)
+);
+
+CREATE TABLE IF NOT EXISTS mcp (
+    hostname     TEXT NOT NULL,
+    user         TEXT NOT NULL DEFAULT '',
+    client       TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    transport    TEXT NOT NULL,
+    command      TEXT NOT NULL,
+    args         TEXT NOT NULL,
+    url          TEXT NOT NULL,
+    env_keys     TEXT NOT NULL,
+    tags         TEXT NOT NULL,
+    auto_approve TEXT NOT NULL,
+    source       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_host ON mcp(hostname);
+
+CREATE TABLE IF NOT EXISTS usage (
+    hostname TEXT NOT NULL,
+    user     TEXT NOT NULL DEFAULT '',
+    tool     TEXT NOT NULL,
+    day      TEXT NOT NULL,
+    seconds  INTEGER NOT NULL,
+    PRIMARY KEY (hostname, user, tool, day)
+);
+
+CREATE TABLE IF NOT EXISTS activity (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    hostname TEXT NOT NULL,
+    user     TEXT NOT NULL DEFAULT '',
+    ts       INTEGER NOT NULL,
+    agent    TEXT NOT NULL,
+    process  TEXT NOT NULL,
+    cmdline  TEXT NOT NULL,
+    chain    TEXT NOT NULL,
+    tags     TEXT NOT NULL,
+    severity INTEGER NOT NULL,
+    count    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts);
+CREATE INDEX IF NOT EXISTS activity_host ON activity(hostname, ts);
+
+CREATE TABLE IF NOT EXISTS web (
+    hostname TEXT NOT NULL,
+    day      TEXT NOT NULL,
+    domain   TEXT NOT NULL,
+    service  TEXT NOT NULL,
+    samples  INTEGER NOT NULL,
+    PRIMARY KEY (hostname, day, domain)
+);
+"#;
+
+pub fn open(path: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+fn day_of(ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".into())
+}
+
+fn json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
+}
+
+pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let host = r.hostname.to_uppercase();
+    let today = day_of(now);
+
+    tx.execute(
+        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1)
+         ON CONFLICT(hostname) DO UPDATE SET domain=?2, os=?3, agent_version=?4, ip=?5, last_seen=?6,
+            sessions=?7, profiles=?8, errors=?9, reports=reports+1",
+        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors)],
+    )?;
+
+    // Inventory is a snapshot: keep first_seen for items that stay.
+    let mut first: std::collections::HashMap<(String, String, String), i64> = std::collections::HashMap::new();
+    {
+        let mut st = tx.prepare("SELECT tool, user, name, first_seen FROM installs WHERE hostname=?1")?;
+        let rows = st.query_map([&host], |row| Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?)))?;
+        for row in rows {
+            let (k, v) = row?;
+            first.insert(k, v);
+        }
+    }
+    tx.execute("DELETE FROM installs WHERE hostname=?1", [&host])?;
+    {
+        let mut st = tx.prepare(
+            "INSERT OR REPLACE INTO installs (hostname, tool, name, category, user, version, source, sessions_7d, last_used, first_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for i in &r.installs {
+            let user = i.user.clone().unwrap_or_default();
+            let fs = first.get(&(i.tool.clone(), user.clone(), i.name.clone())).copied().unwrap_or(now);
+            st.execute(params![host, i.tool, i.name, i.category, user, i.version.clone().unwrap_or_default(), i.source, i.sessions_7d, i.last_used, fs])?;
+        }
+    }
+
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1)
+             ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1",
+        )?;
+        for f in &r.findings {
+            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now])?;
+        }
+    }
+    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND last_seen<?2", params![host, now])?;
+
+    tx.execute("DELETE FROM mcp WHERE hostname=?1", [&host])?;
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO mcp (hostname, user, client, name, transport, command, args, url, env_keys, tags, auto_approve, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for m in &r.mcp_servers {
+            st.execute(params![
+                host,
+                m.user.clone().unwrap_or_default(),
+                m.client,
+                m.name,
+                m.transport,
+                m.command,
+                m.args.join(" "),
+                m.url,
+                m.env_keys.join(", "),
+                m.tags.join(", "),
+                m.auto_approve.join(", "),
+                m.source
+            ])?;
+        }
+    }
+
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO usage (hostname, user, tool, day, seconds) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(hostname, user, tool, day) DO UPDATE SET seconds = seconds + ?5",
+        )?;
+        for u in &r.usage {
+            st.execute(params![host, u.user.clone().unwrap_or_default(), u.tool, today, u.seconds as i64])?;
+        }
+    }
+
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO activity (hostname, user, ts, agent, process, cmdline, chain, tags, severity, count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for a in &r.activity {
+            // Clamp agent clocks that are far off.
+            let ts = if (a.ts - now).abs() > 7 * 86400 { now } else { a.ts };
+            st.execute(params![host, a.user.clone().unwrap_or_default(), ts, a.agent, a.process, a.cmdline, a.chain, a.tags.join(", "), a.severity.rank(), a.count])?;
+        }
+    }
+
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO web (hostname, day, domain, service, samples) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(hostname, day, domain) DO UPDATE SET samples = samples + ?5",
+        )?;
+        for w in &r.web {
+            st.execute(params![host, today, w.domain, w.service, w.samples])?;
+        }
+    }
+    tx.commit()
+}
+
+pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Result<()> {
+    let cutoff = now - retention_days * 86400;
+    let cutoff_day = day_of(cutoff);
+    conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
+    conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    Ok(())
+}
+
+pub fn host_exists(conn: &Connection, host: &str) -> bool {
+    conn.query_row("SELECT 1 FROM hosts WHERE hostname=?1", [host], |_| Ok(())).optional().ok().flatten().is_some()
+}
+
+pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "hosts"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
+    }
+    tx.commit()
+}

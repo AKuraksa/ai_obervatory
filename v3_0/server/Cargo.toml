@@ -1,0 +1,15 @@
+[package]
+name = "ao-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+chrono = "0.4.46"
+proto = { version = "3.0.0-alpha.1", path = "../proto", package = "ao-proto" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
