@@ -306,6 +306,8 @@ pub fn overview(c: &Connection, v: &View) -> String {
     }
     b.push_str("</div>");
 
+    b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
+
     // Tools by reach and time.
     b.push_str("<div class=\"grid2\"><div><h2>Nejrozšířenější nástroje</h2>");
     let mut reach = Vec::new();

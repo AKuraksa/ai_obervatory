@@ -74,7 +74,7 @@ pub struct View {
     since: i64,
     day: String,
     pub ou: String,
-    tool: String,
+    pub tool: String,
     state: String,
     controls: &'static str,
     min: i64,
@@ -297,6 +297,7 @@ const TOOLS: &str = "WITH RECURSIVE agents(name) AS (
 )
 SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
     UNION SELECT name FROM agents WHERE name IS NOT NULL UNION SELECT client FROM mcp
+    UNION SELECT DISTINCT tool FROM daily_summary
     UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web";
 
 fn option(out: &mut String, value: &str, label: &str, selected: bool) {
@@ -313,6 +314,11 @@ pub fn ou_select(c: &Connection, selected: &str, include_ad: bool) -> String {
         paths.insert(path);
     };
     if let Ok(mut st) = c.prepare("SELECT DISTINCT computer_ou FROM hosts WHERE computer_ou!=''") {
+        for path in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() {
+            add_path(path);
+        }
+    }
+    if let Ok(mut st) = c.prepare("SELECT DISTINCT ou FROM daily_summary WHERE ou!=''") {
         for path in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() {
             add_path(path);
         }

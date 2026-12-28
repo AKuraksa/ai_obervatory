@@ -125,6 +125,22 @@ pub fn bar_chart(title: &str, category: &str, unit: &str, data: &[(String, u64)]
     out
 }
 
+pub fn adoption(c: &rusqlite::Connection, now: i64, tool: &str, ou: &str) -> String {
+    let title = "Vývoj adopce AI za 90 dní";
+    let Ok(data) = crate::history::trend(c, now, tool, ou) else {
+        return crate::web::empty("Trend se nepodařilo načíst.");
+    };
+    if data.stations.is_empty() {
+        return format!("<h2>{title}</h2><p>Čekáme na první denní souhrn.</p>");
+    }
+    let chart = time_series(title, "Počet stanic a uživatelů", data.first,
+        &[("Stanice", &data.stations), ("Uživatelé", &data.users)]);
+    let note = if data.estimated {
+        " Část historie je odhad z dochovaného inventáře a doby běhu podle dnešní OU."
+    } else { "" };
+    format!(r#"<h2>{title}</h2><div class="chart">{chart}</div><p class="muted">Denní souhrny za dostupné dny. Graf zohledňuje nástroj a OU stanice.{note}</p>"#)
+}
+
 /// Each series starts on the same day and supplies one count per calendar day.
 /// A missing tail is left blank. Never infer zero counts from absent data.
 pub fn time_series(title: &str, unit: &str, first: NaiveDate, series: &[(&str, &[u64])]) -> String {

@@ -141,6 +141,13 @@ pub const MIGRATIONS: &[&str] = &[
      );
      INSERT INTO finding_states(hostname,user,code,detail,changed_at)
         SELECT hostname,user,code,detail,MIN(first_seen) FROM findings GROUP BY hostname,user,code,detail;",
+    "CREATE TABLE daily_summary (
+        day TEXT NOT NULL, tool TEXT NOT NULL, ou TEXT NOT NULL,
+        stations INTEGER NOT NULL, users INTEGER NOT NULL,
+        info INTEGER NOT NULL, low INTEGER NOT NULL, medium INTEGER NOT NULL, high INTEGER NOT NULL,
+        estimated INTEGER NOT NULL,
+        PRIMARY KEY(day,tool,ou)
+     ) WITHOUT ROWID;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.

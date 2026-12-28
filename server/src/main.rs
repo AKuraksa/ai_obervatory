@@ -14,6 +14,7 @@ mod db;
 mod web;
 mod filters;
 mod risks;
+mod history;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -357,7 +358,27 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let _ = db::cleanup(&*db.lock().await, now(), retention_days);
+    // Backfill before retention removes any available evidence.
+    {
+        let mut writer = db.lock().await;
+        if let Err(e) = history::refresh(&mut writer, now()) {
+            eprintln!("Výpočet historie při startu selhal: {e}");
+        }
+        let _ = db::cleanup(&writer, now(), retention_days);
+    }
+    {
+        let writer = db.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+                let mut c = writer.clone().lock_owned().await;
+                let result = tokio::task::spawn_blocking(move || history::refresh(&mut c, now())).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    eprintln!("Výpočet denního souhrnu selhal: {result:?}");
+                }
+            }
+        });
+    }
     let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
 
     // Hourly retention cleanup.
