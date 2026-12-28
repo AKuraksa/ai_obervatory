@@ -643,9 +643,13 @@ fn main() {
             }
         }
         "run" => {
-            let stop = AtomicBool::new(false);
+            if !console::install() {
+                log!("obsluhu Ctrl+C se nepodařilo nastavit, spool se při ukončení nemusí zapsat");
+            }
             win::lower_priority();
-            agent_loop(&stop, LoopOpts::service(true));
+            agent_loop(&console::STOP, LoopOpts::service(true));
+            console::DONE.store(true, Ordering::SeqCst);
+            log!("ukončeno, nedoručené události jsou ve spoolu");
             0
         }
         "version" | "--version" | "-V" => {
@@ -693,6 +697,101 @@ mod scan_text_tests {
         let t = scan_text(&Report { hostname: "HOME".into(), ..Default::default() });
         assert!(t.contains("mimo doménu nebo bez GPO"), "{t}");
         assert!(t.contains("OU uživatelů: -"), "{t}");
+    }
+}
+
+/// Ctrl+C, Ctrl+Break and closing the console window in `ao-agent run`: stop
+/// the loop like the service does, so undelivered events reach the spool.
+mod console {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub static STOP: AtomicBool = AtomicBool::new(false);
+    /// Set once the loop has returned and the spool is written.
+    pub static DONE: AtomicBool = AtomicBool::new(false);
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    /// Window closed, logoff, shutdown: Windows ends the process as soon as the
+    /// handler returns (after at most ~5 s), so the handler waits for the loop.
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    /// Below the system limit for close events, above the loop's stop budget.
+    pub const CLOSE_WAIT: Duration = Duration::from_millis(4500);
+
+    /// What the handler does for `event`; true means "handled".
+    pub fn handle(event: u32, stop: &AtomicBool, done: &AtomicBool, wait: Duration) -> bool {
+        match event {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                stop.store(true, Ordering::SeqCst);
+                true
+            }
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+                stop.store(true, Ordering::SeqCst);
+                let until = Instant::now() + wait;
+                while !done.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    unsafe extern "system" fn handler(event: u32) -> windows_sys::core::BOOL {
+        handle(event, &STOP, &DONE, CLOSE_WAIT) as windows_sys::core::BOOL
+    }
+
+    pub fn install() -> bool {
+        // SAFETY: registers a handler with static lifetime; called once at start.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1) != 0 }
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::console::{handle, CLOSE_WAIT};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ctrl_c_and_break_stop_without_waiting() {
+        for event in [0, 1] {
+            let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            let t = Instant::now();
+            assert!(handle(event, &stop, &done, CLOSE_WAIT));
+            assert!(stop.load(Ordering::SeqCst));
+            assert!(t.elapsed() < Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn close_waits_for_the_loop_but_not_forever() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, d) = (stop.clone(), done.clone());
+        // The "loop" notices the stop and finishes after 200 ms.
+        let worker = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            d.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        assert!(handle(2, &stop, &done, CLOSE_WAIT));
+        let took = t.elapsed();
+        worker.join().unwrap();
+        assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(2), "{took:?}");
+        // A loop that never finishes does not hold the handler past its limit.
+        let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let t = Instant::now();
+        assert!(handle(6, &stop, &done, Duration::from_millis(300)));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Other events are not ours.
+        assert!(!handle(99, &stop, &done, CLOSE_WAIT));
     }
 }
 
@@ -844,6 +943,27 @@ mod loop_tests {
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         assert!(!path.exists(), "nothing left, so stop must not write a spool");
+    }
+
+    #[test]
+    fn ctrl_c_during_delivery_writes_the_spool() {
+        let path = tmp_spool("ctrlc");
+        spool::save(&path, &synthetic("ping -n 1 127.0.0.1")).unwrap();
+        let (port, requests) = fake_server(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, d, o) = (stop.clone(), done.clone(), opts(path.clone(), port));
+        let runner = std::thread::spawn(move || {
+            agent_loop(&s, o);
+            d.store(true, Ordering::SeqCst);
+        });
+        requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
+        // Closing the console: the handler returns only after the loop is done.
+        assert!(console::handle(2, &stop, &done, console::CLOSE_WAIT));
+        assert!(done.load(Ordering::SeqCst), "handler returned before the spool was written");
+        runner.join().unwrap();
+        let kept = spool::load(&path);
+        assert_eq!(kept.unsent.expect("in-flight batch not spooled").activity[0].cmdline, "ping -n 1 127.0.0.1");
     }
 
     #[test]
