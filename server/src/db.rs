@@ -124,6 +124,32 @@ pub const MIGRATIONS: &[&str] = &[
         last_logon_date TEXT NOT NULL DEFAULT '',
         active INTEGER NOT NULL DEFAULT 1
     );",
+    "ALTER TABLE hosts ADD COLUMN computer_dn TEXT NOT NULL DEFAULT '';
+     ALTER TABLE hosts ADD COLUMN computer_ou TEXT NOT NULL DEFAULT '';
+     CREATE TABLE user_ous (
+        hostname TEXT NOT NULL, user TEXT NOT NULL, dn TEXT NOT NULL DEFAULT '',
+        ou TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL,
+        PRIMARY KEY (hostname, user)
+     );
+     CREATE INDEX user_ous_latest ON user_ous(user, last_seen DESC, hostname);",
+    "CREATE TABLE finding_states (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        hostname TEXT NOT NULL, user TEXT NOT NULL, code TEXT NOT NULL, detail TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'new' CHECK(state IN ('new','accepted','resolved')),
+        note TEXT NOT NULL DEFAULT '', changed_at INTEGER NOT NULL,
+        UNIQUE(hostname,user,code,detail)
+     );
+     INSERT INTO finding_states(hostname,user,code,detail,changed_at)
+        SELECT hostname,user,code,detail,MIN(first_seen) FROM findings GROUP BY hostname,user,code,detail;",
+    "CREATE TABLE daily_summary (
+        day TEXT NOT NULL, tool TEXT NOT NULL, ou TEXT NOT NULL,
+        stations INTEGER NOT NULL, users INTEGER NOT NULL,
+        info INTEGER NOT NULL, low INTEGER NOT NULL, medium INTEGER NOT NULL, high INTEGER NOT NULL,
+        estimated INTEGER NOT NULL,
+        PRIMARY KEY(day,tool,ou)
+     ) WITHOUT ROWID;",
+    "ALTER TABLE findings ADD COLUMN mitigated_by TEXT NOT NULL DEFAULT '';
+     ALTER TABLE findings ADD COLUMN raw_severity INTEGER;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -185,12 +211,22 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
     let host = r.hostname.to_uppercase();
 
     tx.execute(
-        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1)
+        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1, ?10, ?11)
          ON CONFLICT(hostname) DO UPDATE SET domain=?2, os=?3, agent_version=?4, ip=?5, last_seen=?6,
-            sessions=?7, profiles=?8, errors=?9, reports=reports+1",
-        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors)],
+            sessions=?7, profiles=?8, errors=?9, reports=reports+1, computer_dn=?10, computer_ou=?11",
+        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors),
+            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>()],
     )?;
+
+    tx.execute("DELETE FROM user_ous WHERE hostname=?1", [&host])?;
+    {
+        let mut st = tx.prepare("INSERT OR REPLACE INTO user_ous(hostname,user,dn,ou,last_seen) VALUES (?,?,?,?,?)")?;
+        for entry in r.user_ous.iter().take(200) {
+            st.execute(params![host, entry.user, entry.dn.chars().take(1024).collect::<String>(),
+                entry.ou.chars().take(512).collect::<String>(), now])?;
+        }
+    }
 
     // Inventory is a snapshot: keep first_seen for items that stay.
     let mut first: std::collections::HashMap<(String, String, String), i64> = std::collections::HashMap::new();
@@ -215,17 +251,32 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
         }
     }
 
+    // Replace the active set atomically, even for reports in the same second.
+    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [&host])?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1)
-             ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1",
+            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11)
+             ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1,
+                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity",
+        )?;
+        let mut state = tx.prepare(
+            "INSERT INTO finding_states(hostname,user,code,detail,changed_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(hostname,user,code,detail) DO UPDATE SET state='new',note='',changed_at=excluded.changed_at
+             WHERE finding_states.state='resolved'"
         )?;
         for f in &r.findings {
-            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now])?;
+            state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
+                f.mitigated_by, f.raw_severity.map(proto::Severity::rank)])?;
         }
     }
-    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND last_seen<?2", params![host, now])?;
+    // A decision is shared across tool names. Resolve once the entire key disappears.
+    tx.execute("UPDATE finding_states AS s SET state='resolved',changed_at=?2
+        WHERE s.hostname=?1 AND s.state='new' AND NOT EXISTS (
+            SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
+            AND f.code=s.code AND f.detail=s.detail AND f.active=1
+        )", params![host, now])?;
 
     // Reports without an id come from older agents and are always counted.
     let fresh = r.report_id.is_empty()
@@ -307,8 +358,12 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     let cutoff_day = day_of(cutoff);
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    conn.execute("DELETE FROM finding_states AS s WHERE NOT EXISTS (
+        SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user AND f.code=s.code AND f.detail=s.detail
+    )", [])?;
     // Ids are only needed while an agent may still resend; keep them as long as the data.
     conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
     Ok(())
@@ -320,8 +375,29 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     tx.commit()
+}
+
+pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64) -> rusqlite::Result<bool> {
+    let note = note.trim();
+    if !matches!(state, "new" | "accepted") || (state == "accepted" && note.is_empty())
+        || note.chars().count() > 2000 {
+        return Ok(false);
+    }
+    let code = c.query_row("SELECT code FROM finding_states s JOIN findings f USING(hostname,user,code,detail)
+        WHERE s.id=?1 AND f.active=1 AND f.mitigated_by=''", [id], |r| r.get::<_, String>(0)).optional()?;
+    if code.is_none_or(|key| proto::advice::finding(&key).is_some_and(|a| a.control)) {
+        return Ok(false);
+    }
+    Ok(c.execute("UPDATE finding_states SET state=?2,note=?3,changed_at=?4 WHERE id=?1",
+        params![id,state,note,now])? == 1)
+}
+
+// Share the catalog's definition of positive controls with SQL queries.
+pub fn controls() -> &'static str {
+    static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| a.control).map(|a| a.key).collect::<Vec<_>>()))
 }

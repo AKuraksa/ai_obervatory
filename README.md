@@ -101,7 +101,9 @@ Postup je vždy stejný: opravit, commitnout, na serveru stáhnout a sestavit. D
 bash build.sh update
 ```
 
-Nový agent je pak ke stažení v nástěnce (horní lišta na **Přehledu** a **Stanicích**: `ao-agent.exe`, `Install-AOAgent.ps1`). Na stránce Stanice uvidíte, které stanice ještě běží s jinou verzí.
+V nástěnce otevřete **Stanice → Stáhnout agenta**. Najdete tam číslo sestavení, `ao-agent.exe` a skripty pro instalaci i odinstalaci přes GPO.
+
+Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích otevře počítače, které se ohlásily za posledních 30 dní a uvedly odlišnou verzi nebo ji neuvedly. Porovnává se celý řetězec verze včetně buildu. Rozdíl sám o sobě neurčuje stáří. Pro starší hlášení změňte období ve filtru a klikněte na **Filtrovat**.
 
 - **Testovací stanice:** stáhněte `ao-agent.exe` z nástěnky a jako správce spusťte `.\ao-agent.exe install`. Služba se zastaví, exe se vymění a služba se znovu spustí. Konfigurace zůstane v registru.
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí.
@@ -112,19 +114,27 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 ## Nástěnka
 
-**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
 
-- **Filtry na všech stránkách:** období, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
+- **Filtry na všech stránkách:** období, OU stanice včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
+- Do počtů stanic a uživatelů s AI vstupují instalace AI nástrojů včetně rozšíření. Samotný VS Code je jen hostitel. V inventáři stanice zůstává, do adopce se nezapočítává. Totéž platí pro samostatné záznamy modelů.
+- Graf **Vývoj adopce AI za 90 dní** zohledňuje nástroj a OU stanice. K instalacím přidává i nástroje se zaznamenanou dobou běhu v daný den, a to u odhadů i měřených dnů. Každou stanici a uživatele započítá jen jednou. Dnešek se aktualizuje při startu serveru a potom každou hodinu. Souhrny se uchovávají podle `AO_RETENTION_DAYS`, výchozí hodnota je 180 dní.
+- Chybějící dny server odhaduje z prvního výskytu dochovaných instalací, doby běhu a časů nálezů podle současné OU. Odinstalované nástroje bez záznamu o běhu a někdejší zařazení do oddělení nelze zpětně určit. Uzavřené denní souhrny neobsahují jména a po smazání stanice se nepřepočítávají.
+- V **Rizicích** otevřete nález kliknutím na název. Detail ukáže vysvětlení, postup nápravy a případnou ukázku nastavení. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Jakmile nový nález v hlášení stanice chybí, server ho označí jako vyřešený a uloží čas tohoto hlášení. Při návratu se znovu otevře. Přijetí zůstane v platnosti i po dočasném zmizení.
+- Přehled počítá vysoká rizika jen u nových aktivních nálezů. Rizika zmírněná firemní politikou ukazuje zvlášť. V seznamu a detailu nálezu najdete původní závažnost a zdroj politiky. Po odstranění politiky rozhoduje nové hlášení agenta. Přijaté, zmírněné a vyřešené nálezy najdete filtrem stavu v Rizicích. Pro žádoucí nastavení zvolte **Vše včetně info**. **Katalog rizik** vysvětluje také štítky příkazů a MCP.
+- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových nálezů podle závažnosti, počty zmírněných nálezů podle kódu a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. V Chromu na 300 syntetických stanicích se report vešel na dvě strany.
 - **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
-- **Verze:** horní lišta nabízí ke stažení aktuálního agenta a ukazuje, kolik stanic běží s jinou verzí.
+- **Verze agenta** lze porovnat na Přehledu a ve Stanicích. Instalační soubory najdete ve Stanicích.
 - Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
+
+Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data stanice…**. Na potvrzovací stránce opište název stanice. Smazání je nevratné. Agent zůstane nainstalovaný a při dalším hlášení vznikne nový záznam.
 
 ## Omezení, o kterých je dobré vědět
 
 - **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code; agent ukazuje, kde je nasazená), AppLocker a firewall.
 - **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není.
 - **Bez práv SYSTEM/admin** (např. při ručním `scan`) agent vidí jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
-- **OU** agent posílá, nástěnka ji zatím nezobrazuje (je vidět v `ao-agent scan`).
+- **Oddělení/OU** ve Stanicích patří počítači, v Uživatelích se bere z nejnovějšího záznamu účtu napříč stanicemi. Celé DN najdete po najetí na OU a v CSV ve Stanicích. Export OU uživatelů zahrnuje i dřívější účty ze stavu GPO. Přítomnost účtu nedokládá používání AI.
 - Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
 - Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
 - **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
@@ -148,7 +158,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 91 testů prošlo (45 agent, 10 protokol, 36 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 137 testů prošlo (72 agent, 11 protokol, 54 server) |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

@@ -3,7 +3,7 @@ use crate::web::esc;
 use chrono::{Days, NaiveDate};
 use std::fmt::Write as _;
 
-const BLUE: &str = "#2f5bea";
+const BLUE: &str = "#2269a7";
 const COLORS: [&str; 6] = [BLUE, "#047857", "#b54708", "#7c3aed", "#be185d", "#0e7490"];
 
 pub enum Orientation {
@@ -123,6 +123,22 @@ pub fn bar_chart(title: &str, category: &str, unit: &str, data: &[(String, u64)]
     }
     out.push_str("</svg>");
     out
+}
+
+pub fn adoption(c: &rusqlite::Connection, now: i64, tool: &str, ou: &str) -> String {
+    let title = "Vývoj adopce AI za 90 dní";
+    let Ok(data) = crate::history::trend(c, now, tool, ou) else {
+        return crate::web::empty("Trend se nepodařilo načíst.");
+    };
+    if data.stations.is_empty() {
+        return format!("<h2>{title}</h2><p>Čekáme na první denní souhrn.</p>");
+    }
+    let chart = time_series(title, "Počet stanic a uživatelů", data.first,
+        &[("Stanice", &data.stations), ("Uživatelé", &data.users)]);
+    let note = if data.estimated {
+        " Část historie je odhad z dochovaného inventáře a doby běhu podle dnešní OU."
+    } else { "" };
+    format!(r#"<h2>{title}</h2><div class="chart">{chart}</div><p class="muted">Denní souhrny za dostupné dny. Graf zohledňuje nástroj a OU stanice.{note}</p>"#)
 }
 
 /// Each series starts on the same day and supplies one count per calendar day.
@@ -396,7 +412,8 @@ mod tests {
         )
         .unwrap();
         let html = crate::web::overview(&db, &view);
-        let s = &html[html.find("<svg ").unwrap()..html.find("</svg>").unwrap() + 6];
+        let chart = html.split_once(r#"<div class="chart">"#).unwrap().1;
+        let s = &chart[..chart.find("</svg>").unwrap() + 6];
         check_svg(s);
         assert_eq!(s.matches("<rect ").count(), 2);
         assert!(s.contains("<title>Nejrozšířenější nástroje</title>"));
