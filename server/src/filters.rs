@@ -11,7 +11,7 @@ pub type Query = HashMap<String, String>;
 const PERIODS: [(i64, &str); 5] = [
     (0, "Celé období"), (1, "24 hodin"), (7, "7 dní"), (30, "30 dní"), (90, "90 dní"),
 ];
-const PAGE_SIZE: i64 = 25;
+pub const PAGE_SIZE: i64 = 25;
 
 // Reuse the same filtered relations for summaries, counts, charts and details.
 // Inventory and MCP are snapshots as of the station's last report.
@@ -27,11 +27,6 @@ findings AS (
     SELECT * FROM main.findings WHERE active=1 AND last_seen>=?1 AND severity>=?4
       AND (?3='' OR tool=?3) AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
-activity AS (
-    SELECT * FROM main.activity WHERE ts>=?1 AND severity>=?4 AND (?3='' OR agent=?3)
-      AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5))
-        OR instr(lower(cmdline),lower(?5)) OR instr(lower(process),lower(?5)) OR instr(lower(chain),lower(?5)))
-),
 mcp AS (
     SELECT m.*, m.rowid AS seq FROM main.mcp m JOIN main.hosts h USING(hostname)
     WHERE h.last_seen>=?1 AND (?3='' OR client=?3)
@@ -46,11 +41,11 @@ web AS (
     SELECT * FROM main.web WHERE day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
 ),
 matches AS (
-    SELECT hostname,user,tool FROM findings UNION SELECT hostname,user,agent FROM activity
-    UNION SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1
-    UNION SELECT hostname,user,tool FROM usage WHERE ?4=0 OR ?10=1
-    UNION SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
-    UNION SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
+    SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
+    UNION ALL SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,user,tool FROM usage WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
 ),
 hosts AS (
     SELECT * FROM main.hosts h WHERE last_seen>=?1 AND (
@@ -59,7 +54,7 @@ hosts AS (
           OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
         OR hostname IN (SELECT hostname FROM matches)
     )
-)
+),
 ";
 
 pub struct View {
@@ -115,8 +110,40 @@ impl View {
         [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview]
     }
 
+    // Omit inactive predicates so SQLite can seek directly by host, user or agent.
+    // Only fixed SQL fragments go into the statement. All values stay bound.
+    fn filters(&self) -> String {
+        let mut sql = String::from(FILTERS);
+        sql.push_str("activity AS NOT MATERIALIZED (SELECT * FROM main.activity WHERE ts>=?1");
+        if self.min > 0 { sql.push_str(" AND severity>=?4"); }
+        if !self.tool.is_empty() { sql.push_str(" AND agent=?3"); }
+        if !self.host.is_empty() { sql.push_str(" AND hostname=?6"); }
+        if !self.account.is_empty() { sql.push_str(" AND user=?7"); }
+        if !self.id.is_empty() { sql.push_str(" AND agent=?8"); }
+        if !self.text.is_empty() {
+            sql.push_str(" AND (instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5))
+                OR instr(lower(cmdline),lower(?5)) OR instr(lower(process),lower(?5)) OR instr(lower(chain),lower(?5)))");
+        }
+        // The user list needs each station/account pair only once. Avoid sorting
+        // the entire event history together with the other sources.
+        sql.push_str("), matching_commands AS (");
+        sql.push_str(if self.path == "/users" {
+            "SELECT DISTINCT user,hostname,'' AS agent FROM activity WHERE user!='')"
+        } else {
+            "SELECT hostname,user,agent FROM activity)"
+        });
+        sql
+    }
+
+    pub fn first_activity_page(&self) -> bool {
+        let active = self.table.is_empty() || self.table == "activity";
+        (!active || (self.page == 1 && self.sort.is_empty()))
+            && self.host.is_empty() && self.account.is_empty() && self.id.is_empty()
+            && self.tool.is_empty() && self.text.is_empty() && self.days == 0
+    }
+
     pub fn count(&self, c: &Connection, sql: &'static str) -> i64 {
-        c.query_row(&format!("{FILTERS} {sql}"), self.bind(), |r| r.get(0)).unwrap_or(0)
+        c.query_row(&format!("{} {sql}", self.filters()), self.bind(), |r| r.get(0)).unwrap_or(0)
     }
 
     fn base(&self, min: i64) -> String {
@@ -164,7 +191,7 @@ impl View {
 
     // Only static expressions from the column definitions can enter ORDER BY.
     pub fn table(
-        &self, c: &Connection, id: &'static str, sql: &'static str,
+        &self, c: &Connection, id: &'static str, sql: &str,
         columns: &[(&'static str, &'static str, &'static str)], default: &'static str,
         empty: &str, mut render: impl FnMut(&Row, &mut String) -> rusqlite::Result<()>,
     ) -> String {
@@ -186,7 +213,7 @@ impl View {
             let _ = write!(head, r#"<th><a href="{base}&amp;sort={key}&amp;dir={next}#{id}">{label}{arrow}</a></th>"#);
         }
         let mut read = || -> rusqlite::Result<_> {
-            let mut st = c.prepare(&format!("{FILTERS} {sql} ORDER BY {order} LIMIT ?11 OFFSET ?12"))?;
+            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ?11 OFFSET ?12", self.filters()))?;
             let limit = PAGE_SIZE + 1;
             let offset = (page - 1) * PAGE_SIZE;
             let paging: [&dyn ToSql; 2] = [&limit, &offset];
@@ -221,8 +248,14 @@ impl View {
     }
 }
 
-const TOOLS: &str = "SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
-    UNION SELECT agent FROM activity UNION SELECT client FROM mcp UNION SELECT tool FROM usage UNION SELECT service FROM web";
+// Seek to the next distinct key instead of reading every event for each filter panel.
+const TOOLS: &str = "WITH RECURSIVE agents(name) AS (
+    SELECT MIN(agent) FROM activity
+    UNION ALL SELECT (SELECT MIN(agent) FROM activity WHERE agent>name) FROM agents WHERE name IS NOT NULL
+)
+SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
+    UNION SELECT name FROM agents WHERE name IS NOT NULL UNION SELECT client FROM mcp
+    UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web";
 
 fn option(out: &mut String, value: &str, label: &str, selected: bool) {
     let attr = if selected { " selected" } else { "" };

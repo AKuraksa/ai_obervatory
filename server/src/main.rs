@@ -15,7 +15,8 @@ mod filters;
 use filters::View;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -30,8 +31,11 @@ use rusqlite::Connection;
 
 use proto::{Ack, Report};
 
+type Database = Arc<Mutex<Connection>>;
+
 struct AppState {
-    db: Mutex<Connection>,
+    db: Database,
+    reader: Database,
     token: String,
     admin_user: String,
     admin_password: String,
@@ -90,9 +94,8 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
         return ack(StatusCode::BAD_REQUEST, false, "neplatný hostname");
     }
     let ip = addr.ip().to_string();
-    let st2 = st.clone();
+    let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let mut conn = st2.db.lock().map_err(|_| "db lock".to_string())?;
         db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
@@ -139,80 +142,90 @@ async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Respo
     }
 }
 
-fn page<F: FnOnce(&Connection) -> String>(st: &Shared, f: F) -> Response {
-    match st.db.lock() {
-        Ok(c) => Html(f(&c)).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "db lock").into_response(),
-    }
+// Queue readers asynchronously so waiting pages cannot exhaust the blocking pool.
+// A single deferred transaction keeps the whole page on one WAL snapshot.
+async fn read_dashboard(st: &Shared, render: impl FnOnce(&Connection) -> Response + Send + 'static) -> Response {
+    let mut reader = st.reader.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let Ok(tx) = reader.transaction() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        render(&tx)
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + 'static) -> Response {
+    read_dashboard(st, move |c| Html(render(c)).into_response()).await
 }
 
 async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, move |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now()))).await
 }
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::hosts(c, &View::new(c, &q, "/hosts", now()), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, move |c| web::with_banner(web::hosts(c, &View::new(c, &q, "/hosts", now()), available.as_deref()), &web::agent_banner(c, available.as_deref(), now()))).await
 }
 async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
-    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    let mut view = View::new(&c, &q, "/host", now());
-    view.host = h;
-    match web::host(&c, &view) {
-        Some(html) => Html(html).into_response(),
-        None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
-    }
+    read_dashboard(&st, move |c| {
+        let mut view = View::new(c, &q, "/host", now());
+        view.host = h;
+        match web::host(c, &view) {
+            Some(html) => Html(html).into_response(),
+            None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
+        }
+    }).await
 }
 async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>) -> Response {
-    if let Ok(mut c) = st.db.lock() {
-        if db::host_exists(&c, &h) {
-            let _ = db::delete_host(&mut c, &h);
+    let mut c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        if db::host_exists(&c, &h) && db::delete_host(&mut c, &h).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-    }
-    Redirect::to("/hosts").into_response()
+        Redirect::to("/hosts").into_response()
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 async fn p_users(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::users(c, &View::new(c, &q, "/users", now())))
+    page(&st, move |c| web::users(c, &View::new(c, &q, "/users", now()))).await
 }
 async fn p_user(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     if q.get("name").is_none_or(|name| name.is_empty()) {
         return Redirect::to("/users").into_response();
     }
-    page(&st, |c| web::user(c, &View::new(c, &q, "/user", now())))
+    page(&st, move |c| web::user(c, &View::new(c, &q, "/user", now()))).await
 }
 async fn p_tools(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::tools(c, &View::new(c, &q, "/tools", now())))
+    page(&st, move |c| web::tools(c, &View::new(c, &q, "/tools", now()))).await
 }
 async fn p_tool(State(st): State<Shared>, Path(id): Path<String>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| {
+    page(&st, move |c| {
         let mut view = View::new(c, &q, "/tool", now());
         view.id = id;
         web::tool(c, &view)
-    })
+    }).await
 }
 async fn p_findings(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::findings(c, &View::new(c, &q, "/findings", now())))
+    page(&st, move |c| web::findings(c, &View::new(c, &q, "/findings", now()))).await
 }
 async fn p_activity(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::activity(c, &View::new(c, &q, "/activity", now())))
+    page(&st, move |c| web::activity(c, &View::new(c, &q, "/activity", now()))).await
 }
 async fn p_mcp(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::mcp(c, &View::new(c, &q, "/mcp", now())))
+    page(&st, move |c| web::mcp(c, &View::new(c, &q, "/mcp", now()))).await
 }
 async fn p_web(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    page(&st, |c| web::web(c, &View::new(c, &q, "/web", now())))
+    page(&st, move |c| web::web(c, &View::new(c, &q, "/web", now()))).await
 }
 async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let kind = file.trim_end_matches(".csv").to_string();
-    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match web::export(&c, &kind) {
-        Some(csv) => (
-            [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
-            csv,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    read_dashboard(&st, move |c| {
+        match web::export(c, &kind) {
+            Some(csv) => (
+                [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
+                csv,
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }).await
 }
 
 async fn p_download(State(st): State<Shared>, Path(file): Path<String>) -> Response {
@@ -234,6 +247,20 @@ async fn health(State(st): State<Shared>) -> Response {
     Json(serde_json::json!({ "ok": true, "version": proto::version(), "agent": st.available_agent() })).into_response()
 }
 
+fn connections(path: &str) -> rusqlite::Result<(Database, Database)> {
+    let writer = db::open(path)?;
+    // An anonymous in-memory database exists only on its original connection.
+    let reader = match writer.path() {
+        Some(file) if !file.is_empty() => {
+            let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Some(Arc::new(Mutex::new(c)))
+        }
+        _ => None,
+    };
+    let writer = Arc::new(Mutex::new(writer));
+    Ok((writer.clone(), reader.unwrap_or(writer)))
+}
+
 #[tokio::main]
 async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
@@ -252,28 +279,31 @@ async fn main() {
         eprintln!("Nastavte AO_ADMIN_PASSWORD (nebo AO_NO_AUTH=1 pro test bez přihlášení).");
         std::process::exit(2);
     }
-    let conn = match db::open(&db_path) {
+    let (db, reader) = match connections(&db_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Nelze otevřít databázi {db_path}: {e}");
             std::process::exit(1);
         }
     };
-    let _ = db::cleanup(&conn, now(), retention_days);
-    let state: Shared = Arc::new(AppState { db: Mutex::new(conn), token, admin_user, admin_password, retention_days, agent_dir });
+    let _ = db::cleanup(&*db.lock().await, now(), retention_days);
+    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
 
     // Hourly retention cleanup.
     {
         let st = state.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            every.tick().await; // Startup already ran cleanup.
             loop {
                 every.tick().await;
-                if let Ok(c) = st.db.lock() {
-                    if let Err(e) = db::cleanup(&c, now(), st.retention_days) {
+                let c = st.db.clone().lock_owned().await;
+                let days = st.retention_days;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = db::cleanup(&c, now(), days) {
                         eprintln!("cleanup: {e}");
                     }
-                }
+                }).await;
             }
         });
     }
@@ -358,6 +388,46 @@ mod tests {
         View::new(c, &q, uri.path(), 1_800_000_000)
     }
 
+    #[test]
+    #[ignore = "manual timing on 360,000 synthetic commands"]
+    fn dashboard_benchmark() {
+        let path = std::env::temp_dir().join(format!("ao-bench-{}-{}.db", std::process::id(), now()));
+        let c = db::open(path.to_str().unwrap()).unwrap();
+        c.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<299)
+            INSERT INTO hosts(hostname, first_seen, last_seen)
+            SELECT printf('LAB%03d',i),1784448000,1800000000 FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<359999)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT printf('LAB%03d',i%300),printf('user%d',i%300),1800000000-i*43,
+                printf('agent%d',i/300%6),'demo.exe',printf('demo --item %d',i/300%53),
+                'agent > demo','',CASE WHEN i/300%10=0 THEN 3 ELSE 0 END,1 FROM n;
+        ").unwrap();
+        for path in ["/", "/hosts", "/users", "/host", "/activity", "/activity?days=7", "/activity?tool=agent2", "/activity?min=0"] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let mut v = filtered(&c, path);
+                let html = match path {
+                    "/" => web::overview(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    "/users" => web::users(&c, &v),
+                    "/host" => {
+                        v.host = "LAB001".into();
+                        web::host(&c, &v).unwrap()
+                    }
+                    _ => web::activity(&c, &v),
+                };
+                times.push(start.elapsed());
+                assert!(html.contains("<tr>") && !html.contains("Chyba dotazu"));
+            }
+            times.sort();
+            println!("{path} median {:?}", times[1]);
+        }
+        drop(c);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn fixture() -> Connection {
         let mut c = db::open(":memory:").unwrap();
         let mut r = sample(true);
@@ -434,6 +504,36 @@ mod tests {
         assert!(html.contains("×5"));
         assert!(web::activity(&c, &filtered(&c, "/activity?min=0")).contains("other-command"));
         assert!(!web::findings(&c, &filtered(&c, "/findings?min=2")).contains("/host/LAB-PC02"));
+    }
+
+    #[test]
+    fn recent_groups_include_older_counts_and_timestamp_ties() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<160)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT printf('LAB%03d',i),'alice',1000,'demo','test','demo','','',2,1 FROM n;
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            VALUES('LAB001','alice',50,'demo','test','demo','','',2,9);
+        ").unwrap();
+        let page = web::activity(&c, &filtered(&c, "/activity"));
+        assert!(page.contains("×10") && page.contains("page=2"));
+        // An explicit descending time sort runs the full grouping query.
+        let full = web::activity(&c, &filtered(&c, "/activity?sort=time&dir=desc"));
+        fn rows(html: &str) -> &str {
+            html.split_once("</th></tr>").unwrap().1.split_once("</table>").unwrap().0
+        }
+        assert_eq!(rows(&page), rows(&full));
+    }
+
+    #[test]
+    fn tool_panel_includes_agents_only_seen_in_old_commands() {
+        let c = fixture();
+        c.execute_batch("UPDATE activity SET agent='old-agent',ts=1 WHERE agent='demo'").unwrap();
+        let v = filtered(&c, "/activity?tool=old-agent");
+        assert!(v.panel(&c).contains("value=\"old-agent\" selected"));
+        let html = web::activity(&c, &v);
+        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
     }
 
     #[test]
@@ -681,15 +781,46 @@ mod migrations {
 mod downloads {
     use super::*;
 
-    fn state(dir: &std::path::Path) -> Shared {
+    fn state(dir: &std::path::Path, path: &str) -> Shared {
+        let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
-            db: Mutex::new(db::open(":memory:").unwrap()),
+            db, reader,
             token: "t".repeat(16),
             admin_user: "admin".into(),
             admin_password: String::new(),
             retention_days: 180,
             agent_dir: dir.to_path_buf(),
         })
+    }
+
+    #[tokio::test]
+    async fn report_commits_while_dashboard_keeps_its_snapshot() {
+        let path = std::env::temp_dir().join(format!("ao-snapshot-{}-{}.db", std::process::id(), now()));
+        let st = state(std::path::Path::new("."), path.to_str().unwrap());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let dashboard = st.clone();
+        let task = tokio::spawn(async move {
+            read_dashboard(&dashboard, move |c| {
+                assert!(!db::host_exists(c, "LAB01"));
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert!(!db::host_exists(c, "LAB01"));
+                StatusCode::OK.into_response()
+            }).await
+        });
+        ready.await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {}", st.token).parse().unwrap());
+        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), headers,
+            Bytes::from_static(br#"{"hostname":"LAB01"}"#));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        finish.send(()).unwrap();
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+        assert!(db::host_exists(&*st.reader.lock().await, "LAB01"));
+        drop(st);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -700,7 +831,7 @@ mod downloads {
         std::fs::write(dir.join("ao-agent.exe"), b"MZ-test").unwrap();
         std::fs::write(dir.join("ao-agent.version"), "3.0.0+abc\n").unwrap();
         std::fs::write(dir.join("server.env"), "AO_TOKEN=secret").unwrap();
-        let st = state(&dir);
+        let st = state(&dir, ":memory:");
         assert_eq!(st.available_agent().as_deref(), Some("3.0.0+abc"));
         let ok = p_download(State(st.clone()), Path("ao-agent.exe".into())).await;
         assert_eq!(ok.status(), StatusCode::OK);

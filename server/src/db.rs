@@ -1,5 +1,4 @@
-//! SQLite storage. One connection behind a mutex is plenty for ~300 agents
-//! reporting every 15 minutes (about one write transaction every 3 seconds).
+//! SQLite storage. One serialized writer and a separate WAL dashboard reader.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -119,10 +118,21 @@ CREATE TABLE IF NOT EXISTS reports (
 /// `"ALTER TABLE hosts ADD COLUMN ou TEXT NOT NULL DEFAULT '';"`.
 pub const MIGRATIONS: &[&str] = &[SCHEMA];
 
+// Optional access paths, independent of the schema version and safe on existing files.
+const DASHBOARD_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS activity_agent_ts ON activity(agent, ts);
+CREATE INDEX IF NOT EXISTS activity_user_host ON activity(user, hostname, ts);
+CREATE INDEX IF NOT EXISTS activity_risk ON activity(severity, ts, count);
+CREATE INDEX IF NOT EXISTS usage_tool_day ON usage(tool, day);
+CREATE INDEX IF NOT EXISTS usage_user_day ON usage(user, day);
+CREATE INDEX IF NOT EXISTS web_service_host ON web(service, hostname, day);
+";
+
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.execute_batch(PRAGMAS)?;
     migrate(&mut conn)?;
+    conn.execute_batch(DASHBOARD_INDEXES)?;
     Ok(conn)
 }
 

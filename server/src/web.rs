@@ -191,10 +191,20 @@ fn activity_table(c: &Connection, v: &View) -> String {
         ("tags", "Štítky", "7"),
         ("count", "Počet", "9"),
     ];
-    let sql = "SELECT MAX(ts),hostname,user,agent,chain,cmdline,tags,severity,SUM(count) FROM activity
-        WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR agent=?8)
-        GROUP BY hostname,user,agent,process,chain,cmdline,tags,severity";
-    v.table(c, "activity", sql, columns, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
+    let group = "GROUP BY hostname,user,agent,process,chain,cmdline,tags,severity";
+    let mut sql = String::from("SELECT MAX(ts),hostname,user,agent,chain,cmdline,tags,severity,SUM(count) FROM activity");
+    if v.first_activity_page() {
+        // The 26th group in a recent sample gives a lower bound including
+        // pagination lookahead. Include ties and fall back to all stations if
+        // the sample is too small. Count the full history on those stations.
+        let _ = write!(sql, " WHERE hostname IN (
+            SELECT hostname FROM activity WHERE ts >= COALESCE((
+                SELECT MAX(ts) FROM (SELECT * FROM activity ORDER BY ts DESC LIMIT 128)
+                {group} ORDER BY 1 DESC LIMIT 1 OFFSET {}
+            ), ?1))", crate::filters::PAGE_SIZE);
+    }
+    let _ = write!(sql, " {group}");
+    v.table(c, "activity", &sql, columns, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
         let (t, h, u, agent, chain, cmd, tg, s, n) = (
             r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
@@ -436,14 +446,13 @@ pub fn users(c: &Connection, v: &View) -> String {
         ("risk", "Rizika", "5"),
         ("seconds", "Běh", "7"),
     ];
-    let sql = "SELECT u.user,
-           (SELECT GROUP_CONCAT(DISTINCT hostname) FROM matches i WHERE i.user=u.user),
+    let sql = "SELECT u.user, u.hosts,
            (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.user=u.user AND category!='model'),
            (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.user=u.user AND category NOT IN ('model') LIMIT 8)),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND severity=3),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user)
-         FROM (SELECT DISTINCT user FROM matches WHERE user!='') u";
+         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname) AS hosts FROM matches WHERE user!='' GROUP BY user) u";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
             r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?,
