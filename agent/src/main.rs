@@ -3,6 +3,8 @@
 //! Send-only: the agent opens connections to the configured server and never
 //! accepts commands or configuration from it.
 
+#[cfg(test)]
+mod advice_check;
 mod catalog;
 mod config;
 mod configs;

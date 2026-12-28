@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod advice;
+
 pub const PROTOCOL: u32 = 1;
 
 /// Build identity set by build.sh / build.ps1 (`<commit>[-dirty].<UTC time>`), "dev" otherwise.

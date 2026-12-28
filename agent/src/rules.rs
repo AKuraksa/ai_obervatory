@@ -110,6 +110,12 @@ static COMMAND_RULES: &[Rule] = &[
     },
 ];
 
+/// Every tag `tag_command` can produce (for the advice coverage test).
+#[cfg(test)]
+pub fn command_rule_tags() -> Vec<&'static str> {
+    COMMAND_RULES.iter().map(|r| r.tag).collect()
+}
+
 /// Flags that switch an agent into "do anything without asking" mode.
 static DANGEROUS_FLAGS: &[(&str, &str)] = &[
     ("--dangerously-skip-permissions", "Claude Code spuštěn bez potvrzování"),
@@ -175,6 +181,12 @@ static MCP_RULES: &[(&str, &[&str])] = &[
     ("code-host", &["github", "gitlab", "bitbucket", "git"]),
     ("email", &["gmail", "outlook", "imap", "smtp", "mail"]),
 ];
+
+/// Tags from the MCP rule table; `tag_mcp` adds a few literal ones on top.
+#[cfg(test)]
+pub fn mcp_rule_tags() -> Vec<&'static str> {
+    MCP_RULES.iter().map(|(t, _)| *t).collect()
+}
 
 /// Capability tags for an MCP server from its name, command and arguments.
 pub fn tag_mcp(name: &str, command: &str, args: &[String], url: &str) -> Vec<String> {
