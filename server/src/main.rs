@@ -15,6 +15,7 @@ mod web;
 mod filters;
 mod risks;
 mod history;
+mod report;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -157,6 +158,13 @@ async fn read_dashboard(st: &Shared, render: impl FnOnce(&Connection) -> Respons
 
 async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + 'static) -> Response {
     read_dashboard(st, move |c| Html(render(c)).into_response()).await
+}
+
+async fn p_report(State(st): State<Shared>) -> Response {
+    read_dashboard(&st, |c| match report::page(c, now()) {
+        Ok(html) => Html(html).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }).await
 }
 
 async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
@@ -431,6 +439,7 @@ async fn main() {
 fn dashboard(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/", get(p_overview))
+        .route("/report", get(p_report))
         .route("/hosts", get(p_hosts))
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))

@@ -114,13 +114,14 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 ## Nástěnka
 
-**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
 
 - **Filtry na všech stránkách:** období, OU stanice včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
 - Graf **Vývoj adopce AI za 90 dní** ukazuje unikátní stanice a uživatele s AI nástroji bez modelů. Z filtrů používá jen nástroj a OU stanice. Server ukládá denní souhrn při startu a každých 24 hodin. Na nové instalaci s prázdnou databází se první bod objeví až po výpočtu s daty.
 - Chybějící dny server odhaduje z prvního výskytu dochovaných instalací, doby běhu a časů nálezů podle současné OU. Odinstalované nástroje bez záznamu o běhu a někdejší zařazení do oddělení nelze zpětně určit. Uzavřené denní souhrny neobsahují jména a po smazání stanice se nepřepočítávají.
 - V **Rizicích** otevřete nález kliknutím na název. Detail ukáže vysvětlení, postup nápravy a případnou ukázku nastavení. Riziko lze přijmout s poznámkou nebo označit za vyřešené. Ukládá se poslední stav, poznámka a čas. Při dalším hlášení téhož nálezu zůstane přijetí v platnosti, vyřešený nález se vrátí mezi nové.
 - Přehled počítá vysoká rizika jen u nových aktivních nálezů. Přijaté a vyřešené najdete filtrem stavu v Rizicích. Pro žádoucí nastavení zvolte **Vše včetně info**. **Katalog rizik** vysvětluje také štítky příkazů a MCP.
+- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových rizik podle závažnosti a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. V Chromu na 300 syntetických stanicích se report vešel na dvě strany.
 - **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
 - **Verze agenta** lze porovnat na Přehledu a ve Stanicích. Instalační soubory najdete ve Stanicích.
 - Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
@@ -156,7 +157,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 102 testů prošlo (45 agent, 10 protokol, 47 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 104 testů prošlo (45 agent, 10 protokol, 49 server) |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

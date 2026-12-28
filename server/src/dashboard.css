@@ -139,3 +139,38 @@ textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius
   #hosts td:nth-child(2) {min-width:176px}
   .results td,.results th {padding-inline:10px}
 }
+
+.report {max-width:820px; margin:auto; font-size:15px; line-height:1.4}
+.report section {background:white; padding:5%; margin-bottom:22px; border:1px solid var(--line)}
+.report .folio,.report .metrics {display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
+.report .folio {font-size:.86em; color:var(--accent); font-weight:650; border-bottom:2px solid; padding-bottom:8px; margin-bottom:18px}
+.report h1 {font-size:1.75em; margin:0 0 16px}
+.report h2 {font-size:1.2em; margin:18px 0 8px}
+.report h3 {font-size:1.12em; margin:5px 0}
+.report p {margin:8px 0}
+.report .metrics {border-block:1px solid var(--line); padding:12px 0; color:var(--muted)}
+.report .metrics>div {flex:1 1 95px}
+.report strong {display:block; font-size:2em; color:var(--accent); line-height:1.2}
+.report section+section strong {color:var(--ink)}
+.report section+section .metrics>div:first-child strong {color:var(--red)}
+.report table {font-size:.96em}
+.report td,.report th {padding:5px 8px; min-width:0; font-size:inherit}
+.report td:first-child {width:48%}
+.meter {display:inline-block; width:64%; margin-right:12px; background:#e9f1f3}
+.meter i {display:block; border-top:8px solid var(--accent)}
+.report .chart {padding:0; border:none; margin:0; box-shadow:none}
+.report .chart svg {max-width:530px}
+.report .muted {font-size:.91em}
+.report article {margin-top:18px; border-top:1px solid var(--line); padding-top:14px; break-inside:avoid}
+@media print {
+  @page {size:A4 portrait; margin:14mm 16mm}
+  body:has(.report),html:has(.report) {background:white; padding:0; print-color-adjust:exact}
+  body:has(.report) :is(header,footer,.skip,.print-tip) {display:none}
+  main:has(.report),.report section {margin:0; padding:0; border:none}
+  .report {font-size:10.5pt; max-width:none}
+  .report section+section {break-before:page}
+  .report .chart {overflow:visible}
+  .report .chart svg {min-width:0; max-width:130mm}
+  .report .meter {width:60%}
+  .report h2 {break-after:avoid}
+}

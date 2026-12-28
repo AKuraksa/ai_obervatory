@@ -108,6 +108,7 @@ pub fn layout(title: &str, active: &str, body: &str) -> String {
         ("/catalog", "Katalog rizik", "M4 3h16v18H4zM8 3v18M11 8h6M11 12h6"),
         ("/activity", "Příkazy agentů", "M2 4h20v16H2zM6 9l3 3-3 3M12 15h5"),
         ("/mcp", "MCP servery", "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1"),
+        ("/report", "Report pro vedení", "M5 2h10l4 4v16H5zM9 10h6M9 14h6M9 18h4"),
         ("/web", "Webové AI", "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20"),
     ];
     let mut n = String::new();
