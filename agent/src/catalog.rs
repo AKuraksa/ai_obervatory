@@ -51,13 +51,31 @@ pub static TOOLS: &[Tool] = &[
     tool!("copilot-cli", "GitHub Copilot CLI", "cli", un: [], prof: ["AppData\\Roaming\\npm\\node_modules\\@github\\copilot"], mach: [], appx: [], proc: [], Watch::All),
     tool!("opencode", "opencode", "cli", un: [], prof: ["AppData\\Roaming\\npm\\node_modules\\opencode-ai", ".opencode\\bin"], mach: [], appx: [], proc: ["opencode.exe"], Watch::All),
     tool!("qwen-code", "Qwen Code", "cli", un: [], prof: ["AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code"], mach: [], appx: [], proc: [], Watch::All),
+    // Goose (goose-docs.ai/docs/getting-started/installation, read 2026-12-28): desktop
+    // per-user in %LOCALAPPDATA%\\Programs\\Goose, config in %APPDATA%\\Block\\goose.
+    // goose.exe is resolved by path in `classify_process` (a database migration tool has the same name).
+    tool!("goose", "Goose", "cli", un: [], prof: ["AppData\\Local\\Programs\\Goose", "AppData\\Roaming\\Block\\goose"], mach: [], appx: [], proc: [], Watch::All),
+    // Crush (crush.charm.land/configuration, read 2026-12-28): config %USERPROFILE%\\.config\\crush,
+    // data %LOCALAPPDATA%\\crush.
+    tool!("crush", "Crush", "cli", un: [], prof: [".config\\crush", "AppData\\Local\\crush"], mach: [], appx: [], proc: ["crush.exe"], Watch::All),
+    // Kiro CLI, successor of the Amazon Q Developer CLI (kiro.dev/docs/cli and
+    // /docs/reference/settings, read 2026-12-28): standalone `kiro-cli` binary, ~/.kiro/settings/cli.json.
+    tool!("kiro-cli", "Kiro CLI", "cli", un: [], prof: [".kiro\\settings\\cli.json"], mach: [], appx: [], proc: ["kiro-cli.exe"], Watch::All),
     tool!("aider", "Aider", "cli", un: [], prof: [".local\\bin\\aider.exe", "pipx\\venvs\\aider-chat"], mach: [], appx: [], proc: ["aider.exe"], Watch::All),
     // AI editors
     tool!("cursor", "Cursor", "ide", un: ["cursor"], prof: ["AppData\\Local\\Programs\\cursor"], mach: [], appx: [], proc: ["cursor.exe"], Watch::Risky),
     tool!("windsurf", "Windsurf", "ide", un: ["windsurf"], prof: ["AppData\\Local\\Programs\\Windsurf"], mach: [], appx: [], proc: ["windsurf.exe"], Watch::Risky),
     tool!("kiro", "Kiro", "ide", un: ["kiro"], prof: ["AppData\\Local\\Programs\\Kiro"], mach: [], appx: [], proc: ["kiro.exe"], Watch::Risky),
     tool!("antigravity", "Google Antigravity", "ide", un: ["antigravity"], prof: ["AppData\\Local\\Programs\\Antigravity"], mach: [], appx: [], proc: ["antigravity.exe"], Watch::Risky),
+    // Zed (zed.dev/docs/windows and /docs/uninstall, read 2026-12-28): listed as "Zed" in
+    // installed apps, data in %APPDATA%\\Zed and %LOCALAPPDATA%\\Zed. The exe name zed.exe is not
+    // in the docs; verify in the VM.
+    tool!("zed", "Zed", "ide", un: ["zed"], prof: ["AppData\\Roaming\\Zed", "AppData\\Local\\Zed"], mach: [], appx: [], proc: ["zed.exe"], Watch::Risky),
     tool!("trae", "Trae", "ide", un: ["trae"], prof: ["AppData\\Local\\Programs\\Trae"], mach: [], appx: [], proc: ["trae.exe"], Watch::Risky),
+    // Warp (docs.warp.dev, read 2026-12-28): installer or `winget install Warp.Warp`, data in
+    // %LOCALAPPDATA%\\warp\\Warp. It is a terminal: what runs in it is mostly typed by the
+    // user, so descendants are not attributed to the agent. Exe name warp.exe is not in the docs.
+    tool!("warp", "Warp", "app", un: ["warp"], prof: ["AppData\\Local\\warp\\Warp"], mach: [], appx: [], proc: ["warp.exe"], Watch::No),
     // Local models
     tool!("ollama", "Ollama", "local-llm", un: ["ollama"], prof: ["AppData\\Local\\Programs\\Ollama"], mach: [], appx: [], proc: ["ollama.exe", "ollama app.exe"], Watch::No),
     tool!("lm-studio", "LM Studio", "local-llm", un: ["lm studio"], prof: ["AppData\\Local\\Programs\\LM Studio", "AppData\\Local\\Programs\\lm-studio"], mach: [], appx: [], proc: ["lm studio.exe"], Watch::All),
@@ -188,6 +206,10 @@ pub fn classify_process(name: &str, path: &str, cmdline: &str) -> Option<&'stati
             }
         }
         "node.exe" | "bun.exe" | "deno.exe" => classify_script(cmdline),
+        "goose.exe" => {
+            let goose_dir = path.contains("\\programs\\goose\\") || path.contains("\\goose\\goose.exe") || path.contains("\\.local\\bin\\goose.exe");
+            goose_dir.then_some("goose")
+        }
         "python.exe" | "python3.exe" | "pythonw.exe" => {
             if cmdline.contains("aider") {
                 Some("aider")
@@ -227,7 +249,7 @@ fn classify_script(cmdline: &str) -> Option<&'static str> {
 pub fn needs_details(name: &str) -> bool {
     matches!(
         name,
-        "claude.exe" | "codex.exe" | "chatgpt.exe" | "copilot.exe" | "node.exe" | "bun.exe" | "deno.exe" | "python.exe" | "python3.exe" | "pythonw.exe"
+        "claude.exe" | "codex.exe" | "chatgpt.exe" | "copilot.exe" | "goose.exe" | "node.exe" | "bun.exe" | "deno.exe" | "python.exe" | "python3.exe" | "pythonw.exe"
     )
 }
 
@@ -251,6 +273,44 @@ mod tests {
         assert_eq!(classify_process("chatgpt.exe", "", ""), Some("chatgpt-desktop"));
         assert_eq!(classify_process("codex.exe", "", ""), Some("codex-cli"));
         assert_eq!(classify_process("codex.exe", "c:\\users\\a\\appdata\\roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe", ""), Some("codex-cli"));
+    }
+
+    #[test]
+    fn new_tools_are_recognised_without_collisions() {
+        // Goose desktop and CLI, but not the database migration tool of the same name.
+        assert_eq!(classify_process("goose.exe", "c:\\users\\a\\appdata\\local\\programs\\goose\\goose.exe", ""), Some("goose"));
+        assert_eq!(classify_process("goose.exe", "c:\\users\\a\\.local\\bin\\goose.exe", ""), Some("goose"));
+        assert_eq!(classify_process("goose.exe", "c:\\users\\a\\goose\\goose.exe", ""), Some("goose"));
+        assert_eq!(classify_process("goose.exe", "c:\\users\\a\\go\\bin\\goose.exe", ""), None);
+        assert_eq!(classify_process("goose.exe", "", ""), None);
+        assert_eq!(classify_process("crush.exe", "", ""), Some("crush"));
+        assert_eq!(classify_process("kiro-cli.exe", "", ""), Some("kiro-cli"));
+        assert_eq!(classify_process("kiro.exe", "", ""), Some("kiro"));
+        assert_eq!(classify_process("zed.exe", "", ""), Some("zed"));
+        assert_eq!(classify_process("warp.exe", "", ""), Some("warp"));
+        // Cloudflare WARP is not Warp.
+        assert_eq!(classify_process("warp-svc.exe", "", ""), None);
+        assert_eq!(classify_process("cloudflare warp.exe", "", ""), None);
+        // Generic runtimes stay unclaimed.
+        for name in ["node.exe", "python.exe", "pwsh.exe", "cmd.exe", "git.exe", "docker.exe"] {
+            assert_eq!(classify_process(name, "", "node server.js"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn process_names_and_profile_paths_belong_to_one_tool() {
+        let mut names = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::new();
+        for t in TOOLS {
+            for p in t.processes {
+                assert!(names.insert(*p), "{p} is listed twice");
+                assert!(!needs_details(p) || matches!(*p, "chatgpt.exe" | "codex.exe"), "{p} is resolved by path, not by the list");
+            }
+            for p in t.profile_paths {
+                assert!(paths.insert(p.to_lowercase()), "{p} is listed twice");
+            }
+            assert!(proto::TOOL_NAMES.iter().any(|(id, _)| *id == t.id) || t.category == "host", "{} has no display name", t.id);
+        }
     }
 
     #[test]

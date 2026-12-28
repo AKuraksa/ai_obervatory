@@ -180,7 +180,7 @@ fn mcp_map(ctx: &mut Ctx, client: &str, map: Option<&Value>, source: &Path) {
         if cfg.get("trust").and_then(Value::as_bool) == Some(true) {
             auto.push("*".into());
         }
-        let disabled = cfg.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+        let disabled = cfg.get("disabled").and_then(Value::as_bool).unwrap_or(false) || cfg.get("enabled").and_then(Value::as_bool) == Some(false);
         let transport = if url.is_empty() { "stdio" } else { "http" };
         let tags = tag_mcp(name, &command, &args, &url);
         let sev = mcp_severity(&tags, !auto.is_empty());
@@ -386,21 +386,25 @@ fn codex_section(ctx: &mut Ctx, t: &toml::Table, label: &str, source: &Path) {
     }
 }
 
+fn load_toml(ctx: &mut Ctx, p: &Path) -> Option<toml::Table> {
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return None;
+    }
+    let raw = std::fs::read_to_string(p).ok()?;
+    match raw.trim_start_matches('\u{feff}').parse() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            let shown = ctx.display(p);
+            ctx.out.errors.push(format!("{shown}: {e}"));
+            None
+        }
+    }
+}
+
 fn scan_codex(ctx: &mut Ctx) {
     let p = ctx.home.join(".codex\\config.toml");
-    let Ok(meta) = std::fs::metadata(&p) else { return };
-    if meta.len() > MAX_FILE {
-        return;
-    }
-    let Ok(raw) = std::fs::read_to_string(&p) else { return };
-    let table: toml::Table = match raw.parse() {
-        Ok(t) => t,
-        Err(e) => {
-            let shown = ctx.display(&p);
-            ctx.out.errors.push(format!("{shown}: {e}"));
-            return;
-        }
-    };
+    let Some(table) = load_toml(ctx, &p) else { return };
     codex_section(ctx, &table, "", &p);
     if let Some(profiles) = table.get("profiles").and_then(|v| v.as_table()) {
         for (name, prof) in profiles {
@@ -449,6 +453,275 @@ fn scan_gemini(ctx: &mut Ctx) {
     mcp_map(ctx, "gemini-cli", v.get("mcpServers"), &p);
 }
 
+// ---------------------------------------------------------------- helpers for allow lists
+
+fn has_net_word(s: &str) -> bool {
+    let l = s.to_lowercase();
+    NET_WORDS.iter().any(|w| l.contains(w))
+}
+
+/// A command pattern (regex or glob) that matches any command.
+fn is_wildcard(p: &str) -> bool {
+    let t = p.trim().trim_start_matches('^').trim_end_matches('$').trim_matches('/');
+    matches!(t, "" | ".*" | ".+" | "*" | "**" | "(.*)" | ".*.*")
+}
+
+/// "High" when a pattern allows any command, "Medium" when one allows a network command.
+fn allow_list_severity<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Option<(Severity, Vec<String>)> {
+    let patterns: Vec<&str> = patterns.into_iter().collect();
+    let any: Vec<String> = patterns.iter().filter(|p| is_wildcard(p)).map(|p| p.to_string()).collect();
+    if !any.is_empty() {
+        return Some((Severity::High, any));
+    }
+    let net: Vec<String> = patterns.iter().filter(|p| has_net_word(p)).map(|p| p.to_string()).collect();
+    (!net.is_empty()).then_some((Severity::Medium, net))
+}
+
+// ---------------------------------------------------------------- Zed
+// zed.dev/docs/ai/tool-permissions and /docs/configuring-zed, read 2026-12-28:
+// `agent.tool_permissions.default` ("confirm" | "allow" | "deny"), per tool
+// `agent.tool_permissions.tools.<tool>.{default, always_allow: [{pattern}]}`,
+// before v0.224 `agent.always_allow_tool_actions`; MCP under `context_servers`.
+// The settings path %APPDATA%\Zed\settings.json is derived from the uninstall
+// page (configuration in the Zed folder under %APPDATA%) and the file name in
+// the settings docs; verify in the VM.
+
+fn scan_zed(ctx: &mut Ctx, roaming: &Path) {
+    let p = roaming.join("Zed\\settings.json");
+    let Some(v) = load(ctx, &p) else { return };
+    let agent = v.get("agent");
+    let perms = agent.and_then(|a| a.get("tool_permissions"));
+    if perms.and_then(|t| t.get("default")).and_then(Value::as_str) == Some("allow") {
+        ctx.finding("zed", Severity::High, "zed.allow-all-tools", "Zed: agent spouští všechny nástroje bez potvrzení", "agent.tool_permissions.default=allow".into(), &p);
+    } else if agent.and_then(|a| a.get("always_allow_tool_actions")).and_then(Value::as_bool) == Some(true) {
+        ctx.finding("zed", Severity::High, "zed.allow-all-tools", "Zed: agent spouští všechny nástroje bez potvrzení", "agent.always_allow_tool_actions=true".into(), &p);
+    }
+    if let Some(term) = perms.and_then(|t| t.get("tools")).and_then(|t| t.get("terminal")) {
+        if term.get("default").and_then(Value::as_str) == Some("allow") {
+            ctx.finding("zed", Severity::High, "zed.terminal-allow", "Zed: agent smí v terminálu spouštět příkazy bez potvrzení", "tools.terminal.default=allow".into(), &p);
+        } else {
+            let patterns: Vec<&str> = term.get("always_allow").and_then(Value::as_array).map(|a| a.iter().filter_map(|r| r.get("pattern").and_then(Value::as_str)).collect()).unwrap_or_default();
+            if let Some((sev, hits)) = allow_list_severity(patterns) {
+                ctx.finding("zed", sev, "zed.terminal-allow", "Zed: agent smí v terminálu spouštět příkazy bez potvrzení", format!("tools.terminal.always_allow: {}", hits.join(", ")), &p);
+            }
+        }
+    }
+    mcp_map(ctx, "zed", v.get("context_servers"), &p);
+}
+
+// ---------------------------------------------------------------- Warp
+// docs.warp.dev/agents/cli/configuration and /permissions-and-profiles, read
+// 2026-12-28: %LOCALAPPDATA%\warp\Warp\config\cli\settings.toml with
+// `[agents.execution_profiles.<name>]` keys `execute_commands`,
+// `mcp_permissions` ("agent_decides" | "always_ask" | "always_allow"),
+// `command_allowlist` (regexes), `command_denylist` (setting it replaces the
+// default list of risky commands). MCP: `.mcp.json` next to it, and for the
+// app `~/.warp/.mcp.json` (/agents/capabilities/mcp).
+
+fn scan_warp(ctx: &mut Ctx, home: &Path) {
+    let dir = home.join("AppData\\Local\\warp\\Warp\\config\\cli");
+    let p = dir.join("settings.toml");
+    if let Some(table) = load_toml(ctx, &p) {
+        let profiles = table.get("agents").and_then(|a| a.get("execution_profiles")).and_then(|e| e.as_table());
+        for (name, prof) in profiles.into_iter().flatten() {
+            let Some(prof) = prof.as_table() else { continue };
+            let label = format!("[agents.execution_profiles.{name}] ");
+            if prof.get("execute_commands").and_then(|v| v.as_str()) == Some("always_allow") {
+                ctx.finding("warp", Severity::High, "warp.allow-commands", "Warp: agent spouští příkazy bez potvrzení", format!("{label}execute_commands=always_allow"), &p);
+            } else {
+                let list: Vec<&str> = prof.get("command_allowlist").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                if let Some((sev, hits)) = allow_list_severity(list) {
+                    ctx.finding("warp", sev, "warp.allow-commands", "Warp: agent spouští příkazy bez potvrzení", format!("{label}command_allowlist: {}", hits.join(", ")), &p);
+                }
+            }
+            if prof.get("command_denylist").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty()) {
+                ctx.finding("warp", Severity::Medium, "warp.denylist-cleared", "Warp: vyprázdněn seznam zakázaných příkazů", format!("{label}command_denylist=[]"), &p);
+            }
+            if prof.get("mcp_permissions").and_then(|v| v.as_str()) == Some("always_allow") {
+                ctx.finding("warp", Severity::Medium, "warp.mcp-always-allow", "Warp: nástroje MCP bez potvrzení", format!("{label}mcp_permissions=always_allow"), &p);
+            }
+        }
+    }
+    for p in [dir.join(".mcp.json"), home.join(".warp\\.mcp.json")] {
+        if let Some(v) = load(ctx, &p) {
+            mcp_map(ctx, "warp", v.get("mcpServers"), &p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- opencode
+// opencode.ai/docs/config, /docs/permissions, /docs/mcp-servers, read
+// 2026-12-28: ~/.config/opencode/opencode.json(c). V2 `permissions` is a list
+// of {action, resource, effect}, the last matching rule wins; V1 `permission`
+// has `bash` as "allow"/"ask"/"deny" or a pattern map. MCP: V2 `mcp.servers`,
+// V1 `mcp`, local servers with `command` as an array.
+
+/// opencode MCP entries in the common `{command, args, url, disabled}` shape.
+fn opencode_mcp(mcp: Option<&Value>) -> Option<Value> {
+    let servers = mcp?.get("servers").or(mcp)?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (name, cfg) in servers {
+        let Some(obj) = cfg.as_object() else { continue };
+        if !obj.contains_key("type") && !obj.contains_key("command") && !obj.contains_key("url") {
+            continue;
+        }
+        let mut m = serde_json::Map::new();
+        if let Some(cmd) = obj.get("command").and_then(Value::as_array) {
+            let parts: Vec<Value> = cmd.clone();
+            if let Some(first) = parts.first() {
+                m.insert("command".into(), first.clone());
+                m.insert("args".into(), Value::Array(parts[1..].to_vec()));
+            }
+        }
+        for key in ["url", "environment", "env", "enabled"] {
+            if let Some(x) = obj.get(key) {
+                m.insert(if key == "environment" { "env".into() } else { key.into() }, x.clone());
+            }
+        }
+        out.insert(name.clone(), Value::Object(m));
+    }
+    Some(Value::Object(out))
+}
+
+fn scan_opencode(ctx: &mut Ctx, home: &Path) {
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let p = home.join(".config\\opencode").join(name);
+        let Some(v) = load(ctx, &p) else { continue };
+        let title = "opencode: příkazy shellu bez potvrzení";
+        // V2: the last rule for any shell command decides.
+        if let Some(rules) = v.get("permissions").and_then(Value::as_array) {
+            let any = |r: &&Value| {
+                let action = r.get("action").and_then(Value::as_str).unwrap_or("");
+                let resource = r.get("resource").and_then(Value::as_str).unwrap_or("*");
+                matches!(action, "shell" | "*") && is_wildcard(resource)
+            };
+            let last = rules.iter().filter(any).last().and_then(|r| r.get("effect")).and_then(Value::as_str);
+            if last == Some("allow") {
+                ctx.finding("opencode", Severity::High, "opencode.allow-shell", title, "permissions: shell * allow".into(), &p);
+            } else {
+                let net: Vec<&str> = rules
+                    .iter()
+                    .filter(|r| r.get("action").and_then(Value::as_str) == Some("shell") && r.get("effect").and_then(Value::as_str) == Some("allow"))
+                    .filter_map(|r| r.get("resource").and_then(Value::as_str))
+                    .filter(|r| has_net_word(r))
+                    .collect();
+                if !net.is_empty() {
+                    ctx.finding("opencode", Severity::Medium, "opencode.allow-shell", title, format!("permissions: shell allow {}", net.join(", ")), &p);
+                }
+            }
+        }
+        // V1.
+        match v.get("permission") {
+            Some(Value::String(s)) if s == "allow" => ctx.finding("opencode", Severity::High, "opencode.allow-shell", title, "permission=allow".into(), &p),
+            Some(Value::Object(perm)) => match perm.get("bash") {
+                Some(Value::String(s)) if s == "allow" => ctx.finding("opencode", Severity::High, "opencode.allow-shell", title, "permission.bash=allow".into(), &p),
+                Some(Value::Object(map)) => {
+                    let allowed: Vec<&str> = map.iter().filter(|(_, e)| e.as_str() == Some("allow")).map(|(k, _)| k.as_str()).collect();
+                    if let Some((sev, hits)) = allow_list_severity(allowed) {
+                        ctx.finding("opencode", sev, "opencode.allow-shell", title, format!("permission.bash: {} = allow", hits.join(", ")), &p);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(m) = opencode_mcp(v.get("mcp")) {
+            mcp_map(ctx, "opencode", Some(&m), &p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Goose
+// goose-docs.ai/docs/guides/config-files, read 2026-12-28: Windows
+// %APPDATA%\Block\goose\config\config.yaml, `GOOSE_MODE` is "auto" (default),
+// "approve" or "smart_approve". Only this top-level key is read; extensions
+// (MCP) need a YAML parser and are left out.
+
+fn goose_mode(yaml: &str) -> Option<String> {
+    yaml.lines()
+        .filter(|l| !l.starts_with([' ', '\t', '#']))
+        .find_map(|l| l.strip_prefix("GOOSE_MODE:"))
+        .map(|v| v.split('#').next().unwrap_or("").trim().trim_matches(['"', '\'']).to_string())
+}
+
+fn scan_goose(ctx: &mut Ctx, roaming: &Path) {
+    let p = roaming.join("Block\\goose\\config\\config.yaml");
+    let Ok(meta) = std::fs::metadata(&p) else { return };
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(&p) else { return };
+    let detail = match goose_mode(&raw) {
+        Some(m) if m == "auto" => "GOOSE_MODE=auto".to_string(),
+        Some(_) => return,
+        None => "GOOSE_MODE nenastaven (výchozí auto)".to_string(),
+    };
+    ctx.finding("goose", Severity::High, "goose.auto-mode", "Goose: režim auto (nástroje a příkazy bez potvrzení)", detail, &p);
+}
+
+// ---------------------------------------------------------------- Crush
+// crush.charm.land/configuration and the README, read 2026-12-28: Windows
+// %USERPROFILE%\.config\crush\crushrc (`permissions allow <tools>`) or the
+// legacy crush.json (`permissions.allowed_tools`, `mcp` map).
+
+fn scan_crush(ctx: &mut Ctx, home: &Path) {
+    let dir = home.join(".config\\crush");
+    let title = "Crush: shell (bash) povolen bez potvrzení";
+    let p = dir.join("crushrc");
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let allowed = raw.lines().filter_map(|l| l.trim().strip_prefix("permissions allow ")).flat_map(str::split_whitespace).any(|t| t == "bash");
+        if allowed {
+            ctx.finding("crush", Severity::High, "crush.allow-bash", title, "permissions allow bash".into(), &p);
+        }
+    }
+    let p = dir.join("crush.json");
+    if let Some(v) = load(ctx, &p) {
+        if strings(v.get("permissions").and_then(|x| x.get("allowed_tools"))).iter().any(|t| t == "bash") {
+            ctx.finding("crush", Severity::High, "crush.allow-bash", title, "permissions.allowed_tools: bash".into(), &p);
+        }
+        mcp_map(ctx, "crush", v.get("mcp"), &p);
+    }
+}
+
+// ---------------------------------------------------------------- GitHub Copilot CLI
+// docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/configure-copilot-cli,
+// read 2026-12-28: $HOME\.copilot\config.json, `trustedFolders` array.
+
+fn scan_copilot_cli(ctx: &mut Ctx, home: &Path) {
+    let p = home.join(".copilot\\config.json");
+    let Some(v) = load(ctx, &p) else { return };
+    for dir in strings(v.get("trustedFolders")) {
+        if is_broad_path(&dir) {
+            ctx.finding("copilot-cli", Severity::Medium, "copilot.trusted-broad", "Copilot CLI: důvěřuje celému disku nebo profilu", dir, &p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Devin Desktop (Windsurf) and Cline CLI
+// docs.devin.ai/cli/extensibility/mcp/configuration and /desktop/devin-local/customizations,
+// read 2026-12-28: %APPDATA%\devin\mcp_config.json (`mcpServers`), older
+// versions `mcpServers` in %APPDATA%\devin\config.json, user hooks under
+// `hooks` there. docs.cline.bot/getting-started/config: the Cline CLI keeps
+// MCP servers in ~/.cline/data/settings/cline_mcp_settings.json.
+
+fn scan_devin_and_cline(ctx: &mut Ctx, home: &Path, roaming: &Path) {
+    let p = roaming.join("devin\\mcp_config.json");
+    if let Some(v) = load(ctx, &p) {
+        mcp_map(ctx, "windsurf", v.get("mcpServers"), &p);
+    }
+    let p = roaming.join("devin\\config.json");
+    if let Some(v) = load(ctx, &p) {
+        mcp_map(ctx, "windsurf", v.get("mcpServers"), &p);
+        if v.get("hooks").is_some_and(|h| h.as_object().is_some_and(|m| !m.is_empty())) {
+            ctx.finding("windsurf", Severity::Low, "devin.hooks", "Devin Desktop: nastaveny hooky (spouští příkazy automaticky)", "hooks".into(), &p);
+        }
+    }
+    let p = home.join(".cline\\data\\settings\\cline_mcp_settings.json");
+    if let Some(v) = load(ctx, &p) {
+        mcp_map(ctx, "ext-cline", v.get("mcpServers"), &p);
+    }
+}
+
 // ---------------------------------------------------------------- VS Code family
 
 fn scan_editor_settings(ctx: &mut Ctx, editor: &str, user_dir: &Path) {
@@ -472,6 +745,11 @@ fn scan_editor_settings(ctx: &mut Ctx, editor: &str, user_dir: &Path) {
                         "Agent v editoru má bez ptaní povolené síťové příkazy", format!("{key}: {}", allowed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")), &p);
                 }
             }
+        }
+        // Roo Code (docs.roocode.com, archived 2026-05-15 snapshot): prefix list of auto-approved commands.
+        let roo = strings(v.get("roo-cline.allowedCommands"));
+        if let Some((sev, hits)) = allow_list_severity(roo.iter().map(String::as_str)) {
+            ctx.finding("ext-roo", sev, "roo.allowed-commands", "Roo Code: příkazy schválené předem", format!("roo-cline.allowedCommands: {}", hits.join(", ")), &p);
         }
         if v.get("cursor.composer.yoloMode").and_then(Value::as_bool) == Some(true) {
             ctx.finding(editor, Severity::High, "cursor.yolo", "Cursor: YOLO režim (příkazy bez potvrzení)", "yoloMode=true".into(), &p);
@@ -525,6 +803,8 @@ fn policy_findings(out: &mut ConfigScan, policies: &Policies) {
                 "Codex: pravidla vytvořil běžný uživatel, ne správce", n.detail.clone(), src),
             Note::CodexInvalid => ctx.finding(n.tool, Severity::Medium, "codex.requirements-invalid",
                 "Codex: firemní pravidla nejdou přečíst", n.detail.clone(), src),
+            Note::DockerModelRunnerDisabled => ctx.finding(n.tool, Severity::Info, "docker.model-runner-disabled",
+                "Docker Model Runner zakázán politikou Docker Desktop", n.detail.clone(), src),
         }
     }
     // The managed document can itself be risky (e.g. defaultMode=bypassPermissions).
@@ -543,6 +823,13 @@ pub fn scan_with(profiles: &[Profile], policies: &Policies) -> ConfigScan {
         scan_codex(&mut ctx);
         scan_gemini(&mut ctx);
         let roaming = prof.dir.join("AppData\\Roaming");
+        scan_zed(&mut ctx, &roaming);
+        scan_warp(&mut ctx, &prof.dir);
+        scan_opencode(&mut ctx, &prof.dir);
+        scan_goose(&mut ctx, &roaming);
+        scan_crush(&mut ctx, &prof.dir);
+        scan_copilot_cli(&mut ctx, &prof.dir);
+        scan_devin_and_cline(&mut ctx, &prof.dir, &roaming);
         for (dir, editor) in [("Code", "vscode"), ("Code - Insiders", "vscode"), ("Cursor", "cursor"), ("Windsurf", "windsurf"), ("Kiro", "kiro"), ("Antigravity", "antigravity")] {
             let user_dir = roaming.join(dir).join("User");
             if user_dir.is_dir() {
@@ -764,6 +1051,147 @@ mod tests {
         let scan = scan_with(&[profile(&home)], &policy::read_from(&src));
         assert!(!by_code(&scan, "codex.yolo").is_mitigated());
         assert!(scan.findings.iter().any(|f| f.code == "codex.requirements-user-owned" && f.severity == Severity::Low));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn put(d: &Path, rel: &str, text: &str) {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn found(scan: &ConfigScan) -> Vec<(String, Severity)> {
+        let mut v: Vec<(String, Severity)> = scan.findings.iter().map(|f| (f.code.clone(), f.severity)).collect();
+        v.sort();
+        v
+    }
+
+    fn has(scan: &ConfigScan, code: &str, sev: Severity) -> bool {
+        scan.findings.iter().any(|f| f.code == code && f.severity == sev)
+    }
+
+    #[test]
+    fn zed_agent_permissions() {
+        let d = tmp("zed");
+        put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{
+            // Zed settings are JSONC
+            "agent": {"tool_permissions": {"default": "allow", "tools": {"terminal": {"always_allow": [{"pattern": "^ping\\s"}]}}}},
+            "context_servers": {"shell": {"command": "npx", "args": ["-y", "mcp-shell"]}, "off": {"command": "npx", "args": ["kali-mcp"], "enabled": false}},
+        }"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(has(&scan, "zed.allow-all-tools", Severity::High), "{:?}", found(&scan));
+        assert!(has(&scan, "zed.terminal-allow", Severity::Medium), "{:?}", found(&scan));
+        assert_eq!(scan.mcp.iter().filter(|m| m.client == "zed").count(), 2);
+        assert!(!scan.findings.iter().any(|f| f.detail.contains("kali")), "disabled server is not a finding");
+        // The setting from before v0.224 and a wildcard terminal pattern.
+        put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{"agent": {"always_allow_tool_actions": true, "tool_permissions": {"tools": {"terminal": {"always_allow": [{"pattern": ".*"}]}}}}}"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(has(&scan, "zed.allow-all-tools", Severity::High) && has(&scan, "zed.terminal-allow", Severity::High), "{:?}", found(&scan));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn warp_execution_profiles() {
+        let d = tmp("warp");
+        put(&d, "AppData\\Local\\warp\\Warp\\config\\cli\\settings.toml", "[agents.execution_profiles.default]\nexecute_commands = \"agent_decides\"\ncommand_allowlist = ['cargo (build|check|test)(\\s.*)?', 'nmap .*']\ncommand_denylist = []\nmcp_permissions = \"always_allow\"\n\n[agents.execution_profiles.fast]\nexecute_commands = \"always_allow\"\n");
+        put(&d, "AppData\\Local\\warp\\Warp\\config\\cli\\.mcp.json", r#"{"mcpServers": {"ssh": {"command": "ssh-mcp"}}}"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(has(&scan, "warp.allow-commands", Severity::Medium), "{:?}", found(&scan));
+        assert!(has(&scan, "warp.allow-commands", Severity::High), "{:?}", found(&scan));
+        assert!(has(&scan, "warp.denylist-cleared", Severity::Medium) && has(&scan, "warp.mcp-always-allow", Severity::Medium));
+        assert!(scan.mcp.iter().any(|m| m.client == "warp" && m.name == "ssh"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opencode_permissions_v1_and_v2() {
+        let d = tmp("opencode");
+        put(&d, ".config\\opencode\\opencode.json", r#"{"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}, {"action": "shell", "resource": "*", "effect": "allow"}],
+            "mcp": {"servers": {"pg": {"type": "local", "command": ["npx", "-y", "@modelcontextprotocol/server-postgres"]}}}}"#);
+        put(&d, ".config\\opencode\\opencode.jsonc", "{\n // V1\n \"permission\": {\"bash\": {\"git status\": \"allow\", \"curl *\": \"allow\"}},\n \"mcp\": {\"fs\": {\"type\": \"local\", \"command\": [\"mcp-fs\", \"C:\\\\\"]}}\n}");
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(has(&scan, "opencode.allow-shell", Severity::High), "{:?}", found(&scan));
+        assert!(has(&scan, "opencode.allow-shell", Severity::Medium), "{:?}", found(&scan));
+        let pg = scan.mcp.iter().find(|m| m.name == "pg").unwrap();
+        assert_eq!((pg.client.as_str(), pg.command.as_str()), ("opencode", "npx"));
+        assert!(pg.tags.contains(&"database".to_string()));
+        assert!(scan.mcp.iter().any(|m| m.name == "fs"));
+        // The last rule wins: a later "ask" undoes an earlier "allow".
+        put(&d, ".config\\opencode\\opencode.json", r#"{"permissions": [{"action": "*", "resource": "*", "effect": "allow"}, {"action": "shell", "resource": "*", "effect": "ask"}]}"#);
+        std::fs::remove_file(d.join(".config\\opencode\\opencode.jsonc")).unwrap();
+        assert!(scan_with(&[profile(&d)], &Policies::default()).findings.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn goose_mode() {
+        let d = tmp("goose");
+        let rel = "AppData\\Roaming\\Block\\goose\\config\\config.yaml";
+        put(&d, rel, "GOOSE_PROVIDER: openai\nextensions:\n  dev:\n    GOOSE_MODE: approve\n");
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert_eq!(scan.findings[0].detail, "GOOSE_MODE nenastaven (výchozí auto)");
+        put(&d, rel, "GOOSE_MODE: \"auto\" # default\n");
+        assert!(has(&scan_with(&[profile(&d)], &Policies::default()), "goose.auto-mode", Severity::High));
+        put(&d, rel, "GOOSE_MODE: smart_approve\n");
+        assert!(scan_with(&[profile(&d)], &Policies::default()).findings.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn crush_and_copilot_cli() {
+        let d = tmp("crush");
+        put(&d, ".config\\crush\\crushrc", "# crush\npermissions allow view edit bash\n");
+        put(&d, ".config\\crush\\crush.json", r#"{"permissions": {"allowed_tools": ["view", "bash"]}, "mcp": {"kali": {"type": "stdio", "command": "docker", "args": ["run", "kali-mcp"]}}}"#);
+        put(&d, ".copilot\\config.json", r#"{"trustedFolders": ["C:\\", "C:\\Users\\alice\\src\\app"]}"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert_eq!(scan.findings.iter().filter(|f| f.code == "crush.allow-bash").count(), 2, "{:?}", found(&scan));
+        assert!(scan.findings.iter().any(|f| f.code == "mcp.risky-server" && f.tool == "crush"));
+        let trusted: Vec<&str> = scan.findings.iter().filter(|f| f.code == "copilot.trusted-broad").map(|f| f.detail.as_str()).collect();
+        assert_eq!(trusted, vec!["C:\\"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devin_cline_cli_and_roo() {
+        let d = tmp("devin");
+        put(&d, "AppData\\Roaming\\devin\\mcp_config.json", r#"{"mcpServers": {"github": {"command": "npx", "args": ["@modelcontextprotocol/server-github"]}}}"#);
+        put(&d, "AppData\\Roaming\\devin\\config.json", r#"{"hooks": {"PreToolUse": [{"matcher": "exec"}]}}"#);
+        put(&d, ".cline\\data\\settings\\cline_mcp_settings.json", r#"{"mcpServers": {"term": {"command": "mcp-terminal", "autoApprove": ["run"]}}}"#);
+        put(&d, "AppData\\Roaming\\Code\\User\\settings.json", r#"{"roo-cline.allowedCommands": ["git", "npm run", "*"]}"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(scan.mcp.iter().any(|m| m.client == "windsurf" && m.name == "github"));
+        assert!(has(&scan, "devin.hooks", Severity::Low));
+        assert!(scan.mcp.iter().any(|m| m.client == "ext-cline" && m.auto_approve == vec!["run".to_string()]));
+        let roo = scan.findings.iter().find(|f| f.code == "roo.allowed-commands").unwrap();
+        assert_eq!((roo.severity, roo.tool.as_str(), roo.detail.as_str()), (Severity::High, "ext-roo", "roo-cline.allowedCommands: *"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn safe_settings_of_new_tools_report_nothing() {
+        let d = tmp("newsafe");
+        put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{"agent": {"tool_permissions": {"default": "confirm", "tools": {"terminal": {"always_allow": [{"pattern": "^cargo\\s+test"}], "always_confirm": [{"pattern": "sudo\\s/"}]}}}}, "theme": "One Dark"}"#);
+        put(&d, "AppData\\Local\\warp\\Warp\\config\\cli\\settings.toml", "[agents.execution_profiles.default]\nexecute_commands = \"agent_decides\"\napply_code_diffs = \"always_ask\"\ncommand_allowlist = ['cargo (build|check|test)(\\s.*)?']\n");
+        put(&d, ".config\\opencode\\opencode.json", r#"{"permissions": [{"action": "shell", "resource": "git push *", "effect": "deny"}, {"action": "shell", "resource": "git status", "effect": "allow"}]}"#);
+        put(&d, "AppData\\Roaming\\Block\\goose\\config\\config.yaml", "GOOSE_MODE: approve\n");
+        put(&d, ".config\\crush\\crushrc", "permissions allow view ls grep\n");
+        put(&d, ".copilot\\config.json", r#"{"trustedFolders": ["C:\\Users\\alice\\src\\app"]}"#);
+        put(&d, "AppData\\Roaming\\Code\\User\\settings.json", r#"{"roo-cline.allowedCommands": ["git", "npm run", "echo"]}"#);
+        put(&d, "AppData\\Roaming\\devin\\config.json", r#"{"theme": "dark"}"#);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        assert!(scan.findings.is_empty(), "{:?}", found(&scan));
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn docker_policy_is_a_control() {
+        let root = policy::tests::tmp("cfg-docker");
+        let src = policy::tests::sources(&root, None);
+        policy::tests::write(&src.docker_admin, r#"{"enableInference": {"locked": true, "value": false}}"#);
+        let scan = scan_with(&[], &policy::read_from(&src));
+        let f = scan.findings.iter().find(|f| f.code == "docker.model-runner-disabled").unwrap();
+        assert_eq!((f.severity, f.user.as_deref(), f.tool.as_str()), (Severity::Info, None, "docker-model-runner"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

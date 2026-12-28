@@ -126,6 +126,12 @@ static DANGEROUS_FLAGS: &[(&str, &str)] = &[
     ("--sandbox danger-full-access", "Codex spuštěn s plným přístupem"),
     ("--full-auto", "Codex spuštěn v plně automatickém režimu"),
     ("--allow-all-tools", "Copilot CLI spuštěn se všemi nástroji"),
+    // Copilot CLI: tools, paths and URLs (docs.github.com, read 2026-12-28).
+    ("--allow-all", "Copilot CLI spuštěn se všemi oprávněními"),
+    // Kiro CLI (kiro.dev/docs/permissions, read 2026-12-28).
+    ("--trust-all-tools", "Kiro CLI spuštěn s důvěrou ke všem nástrojům"),
+    // Warp agent CLI and Cline CLI; `--auto-approve false` is handled below.
+    ("--auto-approve", "Agent spuštěn s automatickým schvalováním"),
 ];
 
 fn is_word_char(c: char) -> bool {
@@ -166,7 +172,16 @@ pub fn tag_command(process: &str, cmdline: &str) -> (Vec<String>, Severity) {
 /// Dangerous launch flags of an AI agent's own command line.
 pub fn dangerous_flags(cmdline: &str) -> Option<&'static str> {
     let lower = cmdline.to_lowercase().replace('=', " ");
-    DANGEROUS_FLAGS.iter().find(|(flag, _)| lower.contains(flag)).map(|(_, title)| *title)
+    DANGEROUS_FLAGS
+        .iter()
+        .find(|(flag, _)| {
+            lower.match_indices(flag).any(|(at, _)| {
+                let rest = &lower[at + flag.len()..];
+                // Whole flags only, and an explicit "false" turns the option off.
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) && !rest.trim_start().starts_with("false")
+            })
+        })
+        .map(|(_, title)| *title)
 }
 
 static MCP_RULES: &[(&str, &[&str])] = &[
@@ -394,6 +409,14 @@ mod tests {
         assert!(dangerous_flags("claude --dangerously-skip-permissions").is_some());
         assert!(dangerous_flags("codex --sandbox=danger-full-access").is_some());
         assert!(dangerous_flags("claude -p hello").is_none());
+        assert_eq!(dangerous_flags("copilot --allow-all"), Some("Copilot CLI spuštěn se všemi oprávněními"));
+        assert_eq!(dangerous_flags("copilot --allow-all-tools -p x"), Some("Copilot CLI spuštěn se všemi nástroji"));
+        assert!(dangerous_flags("kiro-cli chat --trust-all-tools").is_some());
+        assert!(dangerous_flags("warp --auto-approve").is_some());
+        assert!(dangerous_flags("cline --auto-approve true \"fix\"").is_some());
+        assert!(dangerous_flags("cline --auto-approve false \"fix\"").is_none());
+        assert!(dangerous_flags("cline --auto-approve=false").is_none());
+        assert!(dangerous_flags("tool --allow-allowlist").is_none());
     }
 
     #[test]
