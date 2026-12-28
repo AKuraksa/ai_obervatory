@@ -11,6 +11,8 @@
 pub mod charts;
 mod db;
 mod web;
+mod filters;
+use filters::View;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -25,7 +27,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use rusqlite::Connection;
-use serde::Deserialize;
 
 use proto::{Ack, Report};
 
@@ -145,27 +146,19 @@ fn page<F: FnOnce(&Connection) -> String>(st: &Shared, f: F) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-struct MinQ {
-    min: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct NameQ {
-    name: Option<String>,
-}
-
-async fn p_overview(State(st): State<Shared>) -> Response {
+async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::overview(c, now()), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now())))
 }
-async fn p_hosts(State(st): State<Shared>) -> Response {
+async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::hosts(c, now(), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, |c| web::with_banner(web::hosts(c, &View::new(c, &q, "/hosts", now()), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
 }
-async fn p_host(State(st): State<Shared>, Path(h): Path<String>) -> Response {
+async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
     let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match web::host(&c, &h, now()) {
+    let mut view = View::new(&c, &q, "/host", now());
+    view.host = h;
+    match web::host(&c, &view) {
         Some(html) => Html(html).into_response(),
         None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
     }
@@ -178,30 +171,36 @@ async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>) -> Respo
     }
     Redirect::to("/hosts").into_response()
 }
-async fn p_users(State(st): State<Shared>) -> Response {
-    page(&st, web::users)
+async fn p_users(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::users(c, &View::new(c, &q, "/users", now())))
 }
-async fn p_user(State(st): State<Shared>, Query(q): Query<NameQ>) -> Response {
-    let name = q.name.unwrap_or_default();
-    page(&st, |c| web::user(c, &name))
+async fn p_user(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    if q.get("name").is_none_or(|name| name.is_empty()) {
+        return Redirect::to("/users").into_response();
+    }
+    page(&st, |c| web::user(c, &View::new(c, &q, "/user", now())))
 }
-async fn p_tools(State(st): State<Shared>) -> Response {
-    page(&st, web::tools)
+async fn p_tools(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::tools(c, &View::new(c, &q, "/tools", now())))
 }
-async fn p_tool(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    page(&st, |c| web::tool(c, &id))
+async fn p_tool(State(st): State<Shared>, Path(id): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| {
+        let mut view = View::new(c, &q, "/tool", now());
+        view.id = id;
+        web::tool(c, &view)
+    })
 }
-async fn p_findings(State(st): State<Shared>, Query(q): Query<MinQ>) -> Response {
-    page(&st, |c| web::findings(c, q.min.unwrap_or(1)))
+async fn p_findings(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::findings(c, &View::new(c, &q, "/findings", now())))
 }
-async fn p_activity(State(st): State<Shared>, Query(q): Query<MinQ>) -> Response {
-    page(&st, |c| web::activity(c, q.min.unwrap_or(1)))
+async fn p_activity(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::activity(c, &View::new(c, &q, "/activity", now())))
 }
-async fn p_mcp(State(st): State<Shared>) -> Response {
-    page(&st, web::mcp)
+async fn p_mcp(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::mcp(c, &View::new(c, &q, "/mcp", now())))
 }
-async fn p_web(State(st): State<Shared>) -> Response {
-    page(&st, web::web)
+async fn p_web(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, |c| web::web(c, &View::new(c, &q, "/web", now())))
 }
 async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let kind = file.trim_end_matches(".csv").to_string();
@@ -353,18 +352,172 @@ mod tests {
         }
     }
 
+    fn filtered(c: &Connection, url: &str) -> View {
+        let uri = url.parse::<axum::http::Uri>().unwrap();
+        let Query(q) = Query::<filters::Query>::try_from_uri(&uri).unwrap();
+        View::new(c, &q, uri.path(), 1_800_000_000)
+    }
+
+    fn fixture() -> Connection {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        r.activity[0].ts = 1_800_000_000;
+        r.activity[0].count = 3;
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        r.hostname = "LAB-PC02".into();
+        r.activity[0].ts -= 2 * 86400;
+        r.activity[0].agent = "demo".into();
+        r.activity[0].user = Some("Bob".into());
+        r.activity[0].cmdline = "other-command".into();
+        r.activity[0].severity = Severity::Medium;
+        r.installs[0].tool = "demo".into();
+        r.findings[0].severity = Severity::Low;
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000 - 2 * 86400).unwrap();
+        c
+    }
+
+    #[test]
+    fn periods_cover_events_snapshots_and_calendar_days() {
+        let c = fixture();
+        for path in ["/activity", "/findings", "/web", "/mcp", "/hosts"] {
+            for days in [1, 7] {
+                let v = filtered(&c, &format!("{path}?days={days}"));
+                let html = match path {
+                    "/findings" => web::findings(&c, &v),
+                    "/web" => web::web(&c, &v),
+                    "/mcp" => web::mcp(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    _ => web::activity(&c, &v),
+                };
+                assert!(html.contains("/host/LAB-PC01"), "{path}");
+                assert_eq!(html.contains("/host/LAB-PC02"), days == 7, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_search_by_host_user_and_command() {
+        let c = fixture();
+        for q in ["lab-pc01", "LAB%5CalicE", "NMAP+-sn"] {
+            let html = web::activity(&c, &filtered(&c, &format!("/activity?q={q}")));
+            assert!(html.contains("/host/LAB-PC01"));
+            assert!(!html.contains("/host/LAB-PC02"));
+        }
+        for q in ["%25", "%27+OR+1%3D1", "%3Cscript%3E"] {
+            let html = web::activity(&c, &filtered(&c, &format!("/activity?q={q}")));
+            assert!(html.contains("Žádné záznamy.") && !html.contains("<script>"));
+        }
+        assert!(web::mcp(&c, &filtered(&c, "/mcp?q=npx")).contains("nmap&lt;"));
+    }
+
+    #[test]
+    fn tool_filter_and_user_detail_preserve_context() {
+        let c = fixture();
+        let html = web::activity(&c, &filtered(&c, "/activity?tool=demo"));
+        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
+        let html = web::tools(&c, &filtered(&c, "/tools?tool=demo"));
+        assert!(html.contains("/tool/demo") && !html.contains("/tool/claude-code"));
+        let html = web::user(&c, &filtered(&c, "/user?name=LAB%5Calice&q=PC01"));
+        assert!(html.contains("&amp;name=LAB%5Calice") && html.contains("name=\"name\""));
+        assert!(!html.contains("Chyba dotazu") && !html.contains("other-command"));
+    }
+
+    #[test]
+    fn severity_defaults_and_grouped_counts() {
+        let c = fixture();
+        c.execute_batch("UPDATE activity SET severity=0 WHERE agent='demo';
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT hostname,user,ts-60,agent,process,cmdline,chain,tags,severity,2 FROM activity").unwrap();
+        let html = web::activity(&c, &filtered(&c, "/activity"));
+        assert!(html.contains("zobrazit i info") && !html.contains("other-command"));
+        assert_eq!(html.matches("nmap -sn").count(), 1);
+        assert!(html.contains("×5"));
+        assert!(web::activity(&c, &filtered(&c, "/activity?min=0")).contains("other-command"));
+        assert!(!web::findings(&c, &filtered(&c, "/findings?min=2")).contains("/host/LAB-PC02"));
+    }
+
+    #[test]
+    fn invalid_values_keep_safe_defaults() {
+        let c = fixture();
+        let expected = web::activity(&c, &filtered(&c, "/activity"));
+        for query in ["min=-1", "min=999", "min=x", "days=-7", "days=2", "tool=missing",
+                      "sort=ts%3BDROP+TABLE+activity&dir=no", "page=0", "page=18446744073709551616", "q=%00"] {
+            let actual = web::activity(&c, &filtered(&c, &format!("/activity?{query}")));
+            assert!(actual == expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn sort_before_paging_and_keep_filters() {
+        let mut c = db::open(":memory:").unwrap();
+        for n in 0..27 {
+            let mut r = sample(false);
+            r.hostname = format!("LAB-{n:02}");
+            db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        }
+        let url = "/activity?min=2&tool=claude-code&q=LAB-&sort=host&dir=desc";
+        let html = web::activity(&c, &filtered(&c, url));
+        assert!(html.find("/host/LAB-26").unwrap() < html.find("/host/LAB-02").unwrap());
+        assert!(!html.contains("/host/LAB-01"));
+        assert!(html.contains("q=LAB-&amp;table=activity&amp;sort=host&amp;dir=desc&amp;page=2"));
+        let next = web::activity(&c, &filtered(&c, &format!("{url}&page=2")));
+        assert!(next.contains("/host/LAB-01") && !next.contains("/host/LAB-02"));
+        assert_eq!(next.matches("/host/LAB-").count(), 2);
+    }
+
+    #[test]
+    fn every_dashboard_header_sorts_without_losing_detail_scope() {
+        let c = fixture();
+        for path in ["/", "/hosts", "/users", "/tools", "/findings", "/activity", "/web", "/mcp", "/host", "/user", "/tool"] {
+            let render = |url: &str| {
+                let mut v = filtered(&c, url);
+                match path {
+                    "/" => web::overview(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    "/users" => web::users(&c, &v),
+                    "/tools" => web::tools(&c, &v),
+                    "/findings" => web::findings(&c, &v),
+                    "/activity" => web::activity(&c, &v),
+                    "/web" => web::web(&c, &v),
+                    "/mcp" => web::mcp(&c, &v),
+                    "/host" => {
+                        v.host = "LAB-PC01".into();
+                        web::host(&c, &v).unwrap()
+                    }
+                    "/user" => web::user(&c, &v),
+                    _ => {
+                        v.id = "claude-code".into();
+                        web::tool(&c, &v)
+                    }
+                }
+            };
+            let html = render(&format!("{path}?name=LAB%5Calice"));
+            assert!(html.contains("class=\"filters\"") && html.contains("<th><a"), "{path}");
+            for link in html.split("<th><a href=\"").skip(1) {
+                let query = link.split('#').next().unwrap().replace("&amp;", "&");
+                let sorted = render(&format!("{path}{query}"));
+                assert!(sorted.contains(" ↑") && !sorted.contains("Chyba dotazu"), "{path}{query}");
+                if matches!(path, "/host" | "/user" | "/tool") {
+                    assert!(!sorted.contains("other-command"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn ingest_and_render() {
         let mut c = db::open(":memory:").unwrap();
         let t = now();
         db::ingest(&mut c, &sample(true), "10.0.0.5", t).unwrap();
-        let overview = web::overview(&c, t);
+        let mut view = View::new(&c, &Default::default(), "/", t);
+        let overview = web::overview(&c, &view);
         assert!(overview.contains("defaultMode=bypassPermissions"));
         assert!(overview.contains("nmap -sn 10.0.0.0/24"));
-        let host = web::host(&c, "LAB-PC01", t).unwrap();
+        view.host = "LAB-PC01".into();
+        let host = web::host(&c, &view).unwrap();
         assert!(host.contains("nmap&lt;script&gt;"), "MCP name must be escaped");
         assert!(!host.contains("nmap<script>"));
-        assert!(web::users(&c).contains("LAB%5Calice"));
+        assert!(web::users(&c, &view).contains("LAB%5Calice"));
         assert!(web::export(&c, "findings").unwrap().contains("claude.bypass-permissions"));
 
         // A later report without the finding marks it resolved and adds usage.
@@ -568,7 +721,7 @@ mod downloads {
         }
         assert!(web::agent_banner(&c, Some("3.0.0+new"), t).contains("2 stanic má jinou verzi"));
         assert!(web::agent_banner(&c, None, t).contains("není"));
-        let page = web::with_banner(web::hosts(&c, t, Some("3.0.0+new")), "<p>B</p>");
+        let page = web::with_banner(web::hosts(&c, &View::new(&c, &Default::default(), "/hosts", t), Some("3.0.0+new")), "<p>B</p>");
         assert!(page.contains("<main><p>B</p>"));
         assert_eq!(page.matches("jiná verze").count(), 2);
     }

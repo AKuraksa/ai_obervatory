@@ -386,7 +386,8 @@ mod tests {
     #[test]
     fn overview_counts_distinct_hosts_and_retains_tool_links() {
         let db = crate::db::open(":memory:").unwrap();
-        assert!(crate::web::overview(&db, 1_800_000_000).contains("Nainstalujte agenta"));
+        let view = crate::filters::View::new(&db, &Default::default(), "/", 1_800_000_000);
+        assert!(crate::web::overview(&db, &view).contains("Nainstalujte agenta"));
         db.execute_batch(
             "INSERT INTO installs (hostname,tool,name,category,user,first_seen) VALUES
             ('PC1','a','A & B','cli','test1',1),('PC1','a','A & B','cli','test2',1),
@@ -394,7 +395,7 @@ mod tests {
             ('PC2','m','Excluded','model','test1',1)",
         )
         .unwrap();
-        let html = crate::web::overview(&db, 1_800_000_000);
+        let html = crate::web::overview(&db, &view);
         let s = &html[html.find("<svg ").unwrap()..html.find("</svg>").unwrap() + 6];
         check_svg(s);
         assert_eq!(s.matches("<rect ").count(), 2);
