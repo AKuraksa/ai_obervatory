@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS web (
     samples  INTEGER NOT NULL,
     PRIMARY KEY (hostname, day, domain)
 );
+
+-- Event batches already counted, so a resent batch is not added twice.
+CREATE TABLE IF NOT EXISTS reports (
+    hostname    TEXT NOT NULL,
+    report_id   TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (hostname, report_id)
+);
 "#;
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
@@ -123,10 +131,12 @@ fn json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
 
-pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<()> {
+/// Store a report. Returns false when its event batch was already counted
+/// (same `report_id` from the same host): the station state is still updated,
+/// the events are not added again.
+pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let host = r.hostname.to_uppercase();
-    let today = day_of(now);
 
     tx.execute(
         "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports)
@@ -171,6 +181,13 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
     }
     tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND last_seen<?2", params![host, now])?;
 
+    // Reports without an id come from older agents and are always counted.
+    let fresh = r.report_id.is_empty()
+        || tx.execute(
+            "INSERT OR IGNORE INTO reports (hostname, report_id, received_at) VALUES (?1, ?2, ?3)",
+            params![host, r.report_id, now],
+        )? == 1;
+
     tx.execute("DELETE FROM mcp WHERE hostname=?1", [&host])?;
     {
         let mut st = tx.prepare(
@@ -195,6 +212,16 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
         }
     }
 
+    if fresh {
+        add_events(&tx, &host, r, now)?;
+    }
+    tx.commit()?;
+    Ok(fresh)
+}
+
+/// Event sections: usage, activity and web are added to what is stored.
+fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> rusqlite::Result<()> {
+    let today = day_of(now);
     {
         let mut st = tx.prepare(
             "INSERT INTO usage (hostname, user, tool, day, seconds) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -226,7 +253,7 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
             st.execute(params![host, today, w.domain, w.service, w.samples])?;
         }
     }
-    tx.commit()
+    Ok(())
 }
 
 pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Result<()> {
@@ -236,6 +263,8 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    // Ids are only needed while an agent may still resend; keep them as long as the data.
+    conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
     Ok(())
 }
 

@@ -28,7 +28,7 @@ use proto::{Activity, Report, Session, Usage, WebHit, PROTOCOL};
 
 use config::Config;
 use procwatch::{Collected, Watcher};
-use spool::Pending;
+use spool::{Pending, Spool};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(2);
@@ -69,6 +69,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         activity,
         web,
         errors,
+        report_id: String::new(),
     }
 }
 
@@ -135,7 +136,7 @@ struct Delivered {
 
 struct InFlight {
     rx: Receiver<Result<Delivered, String>>,
-    pending: Pending,
+    batch: Pending,
 }
 
 /// Events gathered since the last delivery, owned by the main loop.
@@ -143,17 +144,21 @@ struct State {
     collected: Arc<Mutex<Collected>>,
     web: HashMap<String, WebHit>,
     since: i64,
+    /// A batch that was sent but not confirmed. It is resent unchanged, with
+    /// its id, before any newer events, so the server can drop a duplicate.
+    unsent: Option<Pending>,
 }
 
 impl State {
-    /// Take everything for a delivery; the next window starts now.
+    /// Take the current events; the next window starts now.
     fn take(&mut self) -> Pending {
         let (usage, activity, dropped) = lock(&self.collected).map(|mut c| c.drain()).unwrap_or_default();
-        let since = std::mem::replace(&mut self.since, now());
-        Pending { format: 0, since, dropped, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
+        let until = now();
+        let since = std::mem::replace(&mut self.since, until);
+        Pending { id: String::new(), since, until, dropped, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
     }
 
-    /// Put back events that were not delivered.
+    /// Put back current events (never a batch that already went out).
     fn give_back(&mut self, p: Pending) {
         if p.since > 0 {
             self.since = self.since.min(p.since);
@@ -166,12 +171,24 @@ impl State {
         }
     }
 
-    /// Write the current state to the spool without consuming it.
+    /// The batch for the next delivery: the unconfirmed one first, otherwise
+    /// the current events under a new id.
+    fn next_batch(&mut self) -> Pending {
+        if let Some(u) = &self.unsent {
+            return u.clone();
+        }
+        let mut p = self.take();
+        p.id = spool::new_id();
+        p
+    }
+
+    /// Write both batches to the spool without consuming them; removes the file when empty.
     fn persist(&mut self, path: &std::path::Path) {
-        let p = self.take();
-        let result = spool::save(path, &p);
-        let n = p.activity.len();
-        self.give_back(p);
+        let current = self.take();
+        let s = Spool { format: 0, unsent: self.unsent.clone(), current };
+        let result = spool::save(path, &s);
+        let n = s.current.activity.len() + s.unsent.as_ref().map_or(0, |u| u.activity.len());
+        self.give_back(s.current);
         match result {
             Ok(()) => {
                 if n > 0 {
@@ -201,14 +218,16 @@ fn lock(m: &Mutex<Collected>) -> Option<std::sync::MutexGuard<'_, Collected>> {
 /// undelivered events go to the spool.
 pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     let collected = Arc::new(Mutex::new(Collected::default()));
-    let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now() };
+    let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now(), unsent: None };
 
     let saved = spool::load(&opts.spool);
-    // A spool file exists until a delivery succeeds.
+    // A spool file exists until everything is delivered.
     let mut spooled = !saved.is_empty();
     if spooled {
-        log!("načten spool: {} událostí, {} záznamů o používání", saved.activity.len(), saved.usage.len());
-        state.give_back(saved);
+        let unsent = saved.unsent.as_ref().map_or(0, |u| u.activity.len());
+        log!("načten spool: {} událostí, z toho {unsent} v nepotvrzené dávce", saved.current.activity.len() + unsent);
+        state.unsent = saved.unsent.filter(|u| !u.is_empty());
+        state.give_back(saved.current);
     }
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -251,14 +270,15 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         }
         if inflight.is_none() && Instant::now() >= next_report {
             let cfg = (opts.config)();
-            let pending = state.take();
-            let period = (now() - pending.since).max(0) as u64;
+            let batch = state.next_batch();
+            let period = (batch.until - batch.since).max(0) as u64;
             let (tx, rx) = channel();
-            let (job, build) = (pending.clone(), opts.build);
+            let (job, build) = (batch.clone(), opts.build);
             // Scan and delivery run aside, so a slow disk or a hanging server never delays a stop.
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let report = build(&job, period);
+                let mut report = build(&job, period);
+                report.report_id = job.id.clone();
                 let scan_ms = started.elapsed().as_millis();
                 let result = send(&cfg, &report).map(|()| Delivered {
                     installs: report.installs.len(),
@@ -268,7 +288,7 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                 });
                 let _ = tx.send(result);
             });
-            inflight = Some(InFlight { rx, pending });
+            inflight = Some(InFlight { rx, batch });
         }
         if let Some(f) = &inflight {
             let result = match f.rx.try_recv() {
@@ -282,16 +302,20 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                 match result {
                     Ok(d) => {
                         log!("report odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
-                        if spooled {
-                            let _ = spool::remove(&opts.spool);
-                            spooled = false;
-                        }
                         failures = 0;
-                        next_report = Instant::now() + Duration::from_secs(interval);
+                        let was_retry = state.unsent.take().is_some();
+                        if spooled {
+                            state.persist(&opts.spool);
+                            spooled = opts.spool.exists();
+                        }
+                        // After a backlog, deliver the newer events soon instead of waiting a whole interval.
+                        let wait = if was_retry { Duration::from_secs(5) } else { Duration::from_secs(interval) };
+                        next_report = Instant::now() + wait;
                     }
                     Err(e) => {
                         log!("odeslání selhalo: {e}");
-                        state.give_back(f.pending);
+                        // The server may have stored it anyway: keep the batch intact, with its id.
+                        state.unsent = Some(f.batch);
                         // Keep the backlog on disk in case the station loses power.
                         state.persist(&opts.spool);
                         spooled = true;
@@ -310,15 +334,17 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     watcher_stop.store(true, Ordering::Relaxed);
     if let Some(f) = inflight.take() {
         match f.rx.recv_timeout(STOP_WAIT_SEND) {
-            Ok(Ok(_)) => log!("report odeslán během zastavování"),
+            Ok(Ok(_)) => {
+                log!("report odeslán během zastavování");
+                state.unsent = None;
+            }
             Ok(Err(e)) => {
                 log!("odeslání selhalo: {e}");
-                state.give_back(f.pending);
+                state.unsent = Some(f.batch);
             }
             Err(_) => {
-                // Unknown outcome; keep the events. The server may count them twice.
-                log!("odeslání nedokončeno, události ukládám do spoolu");
-                state.give_back(f.pending);
+                log!("odeslání nedokončeno, dávku ukládám do spoolu");
+                state.unsent = Some(f.batch);
             }
         }
     }
@@ -487,9 +513,11 @@ mod loop_tests {
         }
     }
 
-    fn synthetic(cmd: &str) -> Pending {
-        Pending {
+    /// A spool with synthetic current events, as left by an earlier run.
+    fn synthetic(cmd: &str) -> Spool {
+        let current = Pending {
             since: now() - 600,
+            until: now(),
             usage: vec![Usage { tool: "claude-code".into(), user: Some("TEST\\alice".into()), seconds: 90 }],
             activity: vec![Activity {
                 ts: now() - 300,
@@ -503,7 +531,18 @@ mod loop_tests {
                 count: 1,
             }],
             ..Default::default()
-        }
+        };
+        Spool { current, ..Default::default() }
+    }
+
+    fn body(req: &str) -> Report {
+        serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
+    fn start(path: &std::path::Path, port: u16) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, o) = (stop.clone(), opts(path.to_path_buf(), port));
+        (stop, std::thread::spawn(move || agent_loop(&s, o)))
     }
 
     /// Reads one request and either answers `{"ok":true}` or never answers.
@@ -547,43 +586,34 @@ mod loop_tests {
     }
 
     #[test]
-    fn stop_during_hanging_delivery_is_fast_and_keeps_events() {
+    fn unconfirmed_batch_survives_restart_and_keeps_its_id() {
         let path = tmp_spool("hang");
         spool::save(&path, &synthetic("arp -a")).unwrap();
+
+        // 1. The server takes the request and never answers; the service is stopped meanwhile.
         let (port, requests) = fake_server(false);
-        let stop = Arc::new(AtomicBool::new(false));
-        let runner = {
-            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
-            std::thread::spawn(move || agent_loop(&stop, opts))
-        };
-        // The delivery is in flight once the server has the whole request.
-        let req = requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
-        assert!(req.contains("arp -a"));
+        let (stop, runner) = start(&path, port);
+        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing"));
+        assert_eq!(first.activity[0].cmdline, "arp -a");
+        assert_eq!(first.report_id.len(), 32);
         let asked = Instant::now();
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         let took = asked.elapsed();
         assert!(took < Duration::from_secs(5), "stop took {took:?}");
         let kept = spool::load(&path);
-        assert_eq!(kept.activity.len(), 1);
-        assert_eq!(kept.activity[0].cmdline, "arp -a");
-        assert_eq!(kept.usage[0].seconds, 90);
-    }
+        let unsent = kept.unsent.as_ref().expect("in-flight batch not spooled");
+        assert_eq!(unsent.id, first.report_id);
+        assert_eq!(unsent.activity[0].cmdline, "arp -a");
+        assert_eq!(unsent.usage[0].seconds, 90);
+        assert!(kept.current.is_empty(), "batch must not be merged into newer events");
 
-    #[test]
-    fn spool_is_delivered_after_restart_and_removed() {
-        let path = tmp_spool("deliver");
-        spool::save(&path, &synthetic("ping -n 1 127.0.0.1")).unwrap();
+        // 2. After a restart the same batch goes out again under the same id, then the spool is gone.
         let (port, requests) = fake_server(true);
-        let stop = Arc::new(AtomicBool::new(false));
-        let runner = {
-            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
-            std::thread::spawn(move || agent_loop(&stop, opts))
-        };
-        let req = requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
-        assert!(req.contains("ping -n 1 127.0.0.1"));
-        assert!(req.contains("Bearer test-token"));
-        // Give the loop a moment to see the answer.
+        let (stop, runner) = start(&path, port);
+        let again = body(&requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing"));
+        assert_eq!(again.report_id, first.report_id);
+        assert_eq!(again.activity[0].cmdline, "arp -a");
         let until = Instant::now() + Duration::from_secs(5);
         while path.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
@@ -595,21 +625,20 @@ mod loop_tests {
     }
 
     #[test]
-    fn failed_delivery_writes_spool() {
+    fn refused_delivery_keeps_batch_once() {
         // Nothing listens on this port: the connection is refused at once.
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let path = tmp_spool("refused");
         spool::save(&path, &synthetic("whoami /all")).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let runner = {
-            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
-            std::thread::spawn(move || agent_loop(&stop, opts))
-        };
+        let (stop, runner) = start(&path, port);
         std::thread::sleep(Duration::from_secs(2));
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         let kept = spool::load(&path);
-        assert_eq!(kept.activity.len(), 1, "events lost after a failed delivery");
-        assert_eq!(kept.usage[0].seconds, 90, "usage counted twice or lost");
+        let unsent = kept.unsent.expect("failed batch not kept");
+        assert_eq!(unsent.id.len(), 32);
+        assert_eq!(unsent.activity.len(), 1, "events lost after a failed delivery");
+        assert_eq!(unsent.usage[0].seconds, 90);
+        assert!(kept.current.usage.is_empty(), "usage counted twice");
     }
 }

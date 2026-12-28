@@ -75,6 +75,10 @@ pub struct Report {
     pub activity: Vec<Activity>,
     pub web: Vec<WebHit>,
     pub errors: Vec<String>,
+    /// Random id of the event batch (`usage`, `activity`, `web`). A batch whose
+    /// delivery was not confirmed is resent unchanged with the same id, and the
+    /// server adds its events only once. Empty from older agents.
+    pub report_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

@@ -70,16 +70,21 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut conn = st2.db.lock().map_err(|_| "db lock".to_string())?;
-        db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|_| report)
+        db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
     match res {
-        Ok(Ok(r)) => {
+        Ok(Ok((r, true))) => {
             println!(
                 "report {} ({}): {} nástrojů, {} nálezů, {} událostí",
                 r.hostname, addr.ip(), r.installs.len(), r.findings.len(), r.activity.len()
             );
             ack(StatusCode::OK, true, "přijato")
+        }
+        Ok(Ok((r, false))) => {
+            // The agent resent a batch whose first delivery arrived; confirm it so the agent drops it.
+            println!("report {} ({}): opakovaná dávka {}, události už jsou uložené", r.hostname, addr.ip(), r.report_id);
+            ack(StatusCode::OK, true, "přijato, dávka už byla uložena")
         }
         Ok(Err(e)) => {
             eprintln!("ingest {}: {e}", addr.ip());
@@ -325,6 +330,69 @@ mod tests {
         assert_eq!(secs, 1200);
         let acts: i64 = c.query_row("SELECT COUNT(*) FROM activity", [], |r| r.get(0)).unwrap();
         assert_eq!(acts, 2);
+    }
+
+    #[test]
+    fn resent_batch_is_counted_once() {
+        let mut c = db::open(":memory:").unwrap();
+        let t = now();
+        let mut r = sample(true);
+        r.report_id = "0123456789abcdef0123456789abcdef".into();
+        assert!(db::ingest(&mut c, &r, "10.0.0.5", t).unwrap());
+        // Same batch again, e.g. the agent stopped before it saw the answer; the finding is gone meanwhile.
+        r.findings.clear();
+        assert!(!db::ingest(&mut c, &r, "10.0.0.5", t + 60).unwrap());
+        let count = |c: &rusqlite::Connection, sql: &str| -> i64 { c.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count(&c, "SELECT SUM(seconds) FROM usage"), 600);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM activity"), 1);
+        assert_eq!(count(&c, "SELECT SUM(samples) FROM web"), 3);
+        // Station state still follows the latest report.
+        assert_eq!(count(&c, "SELECT last_seen FROM hosts"), t + 60);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM findings WHERE active=1"), 0);
+
+        // A new batch, another host with the same id, and old agents without an id all count.
+        r.report_id = "fedcba9876543210fedcba9876543210".into();
+        assert!(db::ingest(&mut c, &r, "10.0.0.5", t + 120).unwrap());
+        let mut other = sample(false);
+        other.hostname = "LAB-PC02".into();
+        other.report_id = "fedcba9876543210fedcba9876543210".into();
+        assert!(db::ingest(&mut c, &other, "10.0.0.6", t + 120).unwrap());
+        r.report_id.clear();
+        assert!(db::ingest(&mut c, &r, "10.0.0.5", t + 180).unwrap());
+        assert!(db::ingest(&mut c, &r, "10.0.0.5", t + 240).unwrap());
+        assert_eq!(count(&c, "SELECT SUM(seconds) FROM usage"), 600 * 5);
+    }
+
+    #[test]
+    fn report_ids_expire_with_retention() {
+        let mut c = db::open(":memory:").unwrap();
+        let t = now();
+        let mut r = sample(false);
+        r.report_id = "0123456789abcdef0123456789abcdef".into();
+        db::ingest(&mut c, &r, "10.0.0.5", t - 200 * 86400).unwrap();
+        r.report_id = "fedcba9876543210fedcba9876543210".into();
+        db::ingest(&mut c, &r, "10.0.0.5", t).unwrap();
+        db::cleanup(&c, t + 86400, 180).unwrap();
+        let ids: i64 = c.query_row("SELECT COUNT(*) FROM reports", [], |row| row.get(0)).unwrap();
+        assert_eq!(ids, 1, "only the id older than retention is removed");
+    }
+
+    #[test]
+    fn schema_upgrades_existing_database() {
+        // A database created by the previous server version has no reports table.
+        let path = std::env::temp_dir().join(format!("ao-test-upgrade-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut c = db::open(path.to_str().unwrap()).unwrap();
+            db::ingest(&mut c, &sample(false), "10.0.0.5", now()).unwrap();
+            c.execute("DROP TABLE reports", []).unwrap();
+        }
+        let mut c = db::open(path.to_str().unwrap()).unwrap();
+        let mut r = sample(false);
+        r.report_id = "0123456789abcdef0123456789abcdef".into();
+        assert!(db::ingest(&mut c, &r, "10.0.0.5", now()).unwrap());
+        drop(c);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
