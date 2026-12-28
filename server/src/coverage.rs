@@ -8,7 +8,7 @@ use crate::web::{ago, enc, esc, layout, ts};
 
 pub const MAX_UPLOAD: usize = 2 * 1024 * 1024;
 const DAY: i64 = 86400;
-const EXPORT: &str = r#"Get-ADComputer -Filter * -Properties LastLogonDate | Select-Object Name, DistinguishedName, LastLogonDate | Export-Csv -Path .\pocitace.csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'"#;
+const EXPORT: &str = r#"Get-ADComputer -Filter 'Enabled -eq $true -and OperatingSystem -like "Windows 1*"' -Properties LastLogonDate | Select-Object Name, DistinguishedName, LastLogonDate | Export-Csv -Path .\pocitace.csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'"#;
 
 type Input<T> = Result<T, &'static str>;
 
