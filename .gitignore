@@ -1,13 +1,10 @@
-# Allow project sources, packaging scripts and project documentation.
+# Allow project sources, packaging scripts and the README.
+# Notes and instructions for AI developers stay local (see the end of this file).
 *
 !/.gitignore
 !/.gitattributes
 !/LICENSE
 !/README.md
-!/AGENTS.md
-!/CLAUDE.md
-!/docs/
-!/docs/*.md
 !/Cargo.toml
 !/Cargo.lock
 !/build.sh
@@ -27,3 +24,12 @@
 !/deploy/debian/*.service
 !/deploy/gpo/*.ps1
 !/deploy/*/README.md
+
+# Local only, never published: AI developer rules, project brief, status log, prompts.
+/AGENTS.md
+/CLAUDE.md
+/docs/
+**/AGENTS.md
+**/CLAUDE.md
+/.claude/
+/.codex/

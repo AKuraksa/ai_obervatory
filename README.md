@@ -2,7 +2,7 @@
 
 Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s jakými oprávněními**. Hlavním cílem je odhalit nebezpečné nastavení AI agentů, třeba když uživatel povolí agentovi spouštět příkazy bez ptaní, připojí MCP server se shellem nebo agent začne skenovat síť.
 
-- **Agent pro Windows** (`ao-agent.exe`, 1,2 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
+- **Agent pro Windows** (`ao-agent.exe`, 1,3 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
 - **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP API, databázi SQLite a českou webovou nástěnku.
 
 > Jde o výzkumný prototyp. Spojení je zatím **nešifrované HTTP** se sdíleným tokenem. TLS, podpisy a řízení přístupu přijdou v další fázi.
@@ -18,9 +18,10 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 | Intenzita používání | počet relací za 7 dní podle souborů s historií (obsah se nečte), doba běhu aplikací podle uživatele | „Claude Code: 14 relací, naposledy včera“ |
 | **Riziková nastavení** | čtení konfigurací (viz níže) | `defaultMode=bypassPermissions`, `sandbox_mode=danger-full-access` |
 | **MCP servery** | konfigurace Claude Desktop/Code, Codex, Gemini, VS Code, Cursor, Windsurf, Cline, Roo, LM Studio | `nmap-mcp` se štítkem *network-scan*, `filesystem` na `C:\` |
-| **Příkazy spuštěné AI agentem** | ETW (start každého procesu), záložně snímky procesů | `claude.exe > powershell.exe > Test-NetConnection 10.0.0.5 -Port 445` |
+| **Příkazy spuštěné AI agentem** | ETW jádra (start každého procesu včetně příkazového řádku, i u procesů běžících milisekundy), záložně snímky procesů | `codex.exe > codex-command-runner.exe > pwsh.exe > arp.exe` |
 | Webové AI | DNS cache stanice (vzorek každých 5 min) | chatgpt.com, claude.ai, gemini.google.com… |
 | Kdo | přihlášení uživatelé (relace), vlastník profilu | `FIRMA\novak` na `PC-UCETNI-03` |
+| Oddělení (OU) | stav skupinových politik v registru stanice, bez dotazů do AD | stanice `Firma/Praha/IT`, uživatel `Firma/Účetnictví` |
 
 ### Riziková nastavení, která agent hlásí
 
@@ -33,9 +34,9 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
 - **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované PowerShell příkazy, stahování.
 
-U editorů (VS Code, Cursor) se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládá vše.
+U editorů (VS Code, Cursor) se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládají všechny příkazy spuštěné přes shell agenta. Vlastní pomocné procesy aplikací (runtime, MCP servery, kontroly verzí) se ukládají jen tehdy, když jsou rizikové.
 
-Ze souborů se neposílají žádné hodnoty proměnných prostředí. Argumenty MCP serverů, které vypadají jako tokeny nebo hesla, se maskují (`***`).
+Ze souborů se neposílají žádné hodnoty proměnných prostředí. Tokeny a hesla v argumentech MCP serverů i v zachycených příkazových řádcích se maskují (`***`): přepínače jako `--token`, dvojice `API_KEY=…`, hlavička `Authorization: Bearer …`, dlouhé klíče a přihlašovací údaje v URL.
 
 ## Instalace
 
@@ -109,17 +110,21 @@ Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u neco
 
 Databáze se při spuštění nového serveru sama převede na nové schéma (číslované migrace). Starší server novější databázi odmítne otevřít, místo aby ji poškodil.
 
-Postup ověření ve VM je v [docs/TEST-VM.md](docs/TEST-VM.md).
-
 ## Nástěnka
 
-**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Uživatelé** · **Nástroje** · **Rizika** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+
+- **Filtry na všech stránkách:** období, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
+- **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
+- **Verze:** horní lišta nabízí ke stažení aktuálního agenta a ukazuje, kolik stanic běží s jinou verzí.
+- Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
 
 ## Omezení, o kterých je dobré vědět
 
 - **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code; agent ukazuje, kde je nasazená), AppLocker a firewall.
 - **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není.
 - **Bez práv SYSTEM/admin** (např. při ručním `scan`) agent vidí jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
+- **OU** agent posílá, nástěnka ji zatím nezobrazuje (je vidět v `ao-agent scan`).
 - Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
 - Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
 - **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
@@ -143,12 +148,12 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, DNS, ukládání a vykreslení na serveru, ochrana CSV, kompatibilita protokolu) | 47 testů prošlo (28 agent, 19 server), včetně migrací databáze a stahování agenta |
-| Sken reálné stanice bez admin práv (0,7 s, nalezeny Claude Code, Codex, rozšíření, webové AI) | ověřeno |
-| Zachycení příkazů spuštěných Claude Code snímkováním (`ping`, `Test-NetConnection`) a odeslání na server | ověřeno |
-| Spotřeba agenta (10,5 MB RAM, ~0,5 % jednoho jádra) | změřeno |
-| ETW pod SYSTEM, instalace služby, GPO skript, instalace serveru na Debianu | **zatím neověřeno, otestujte ve VM** |
-
-## Pro vývojáře a AI nástroje
-
-Zadání a myšlenka projektu: [docs/ZADANI.md](docs/ZADANI.md) · stav práce: [docs/STATUS.md](docs/STATUS.md) · pravidla pro Codex a Claude: [AGENTS.md](AGENTS.md) a [CLAUDE.md](CLAUDE.md) · hotové prompty: [docs/PROMPTY.md](docs/PROMPTY.md)
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 91 testů prošlo (45 agent, 10 protokol, 36 server) |
+| Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
+| Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
+| ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |
+| ETW jádra s příkazovým řádkem i u velmi krátkých příkazů | běží ve VM (`ao-agent status`), zachycené příkazy zatím nezkontrolovány |
+| Neodeslané události přežijí restart služby a odešlou se znovu se stejným ID | ověřeno ve VM, že server je započítá jen jednou, ověřují testy |
+| OU stanice a uživatele | ověřeno ručním `scan` na stanici v doméně, jako služba zatím ne |
+| Výkon nástěnky na 300 stanicích | změřeno na syntetických datech |
+| Nasazení a aktualizace přes GPO (naplánovaná úloha), druhá stanice, účinek doporučených politik Claude Code a Codexu | **zatím neověřeno** |
