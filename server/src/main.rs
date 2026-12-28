@@ -26,7 +26,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use base64::Engine;
 use rusqlite::Connection;
 
@@ -159,7 +159,11 @@ async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + '
 
 async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, move |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now()))).await
+    page(&st, move |c| {
+        let mut v = View::new(c, &q, "/", now());
+        v.available_agent = available;
+        web::overview(c, &v)
+    }).await
 }
 async fn p_coverage(State(st): State<Shared>) -> Response {
     read_dashboard(&st, |c| match coverage::page(c, now()) {
@@ -192,7 +196,11 @@ async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: B
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, move |c| web::with_banner(web::hosts(c, &View::new(c, &q, "/hosts", now()), available.as_deref()), &web::agent_banner(c, available.as_deref(), now()))).await
+    page(&st, move |c| {
+        let mut v = View::new(c, &q, "/hosts", now());
+        v.available_agent = available;
+        web::hosts(c, &v)
+    }).await
 }
 async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
     read_dashboard(&st, move |c| {
@@ -204,7 +212,19 @@ async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query
         }
     }).await
 }
-async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>) -> Response {
+async fn p_host_confirm(State(st): State<Shared>, Path(h): Path<String>) -> Response {
+    read_dashboard(&st, move |c| {
+        if db::host_exists(c, &h) {
+            Html(web::confirm_delete(&h, false)).into_response()
+        } else {
+            (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response()
+        }
+    }).await
+}
+async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
+    if !valid_hostname(&h) || form.get("confirm").map(|s| s.trim()) != Some(h.as_str()) {
+        return (StatusCode::BAD_REQUEST, Html(web::confirm_delete(&h, true))).into_response();
+    }
     let mut c = st.db.clone().lock_owned().await;
     tokio::task::spawn_blocking(move || {
         if db::host_exists(&c, &h) && db::delete_host(&mut c, &h).is_err() {
@@ -373,7 +393,7 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))
         .route("/host/{h}", get(p_host))
-        .route("/host/{h}/delete", post(p_host_delete))
+        .route("/host/{h}/delete", get(p_host_confirm).post(p_host_delete))
         .route("/users", get(p_users))
         .route("/user", get(p_user))
         .route("/tools", get(p_tools))
@@ -444,7 +464,7 @@ mod tests {
                 let mut v = filtered(&c, path);
                 let html = match path {
                     "/" => web::overview(&c, &v),
-                    "/hosts" => web::hosts(&c, &v, None),
+                    "/hosts" => web::hosts(&c, &v),
                     "/users" => web::users(&c, &v),
                     "/host" => {
                         v.host = "LAB001".into();
@@ -490,7 +510,7 @@ mod tests {
                     "/findings" => web::findings(&c, &v),
                     "/web" => web::web(&c, &v),
                     "/mcp" => web::mcp(&c, &v),
-                    "/hosts" => web::hosts(&c, &v, None),
+                    "/hosts" => web::hosts(&c, &v),
                     _ => web::activity(&c, &v),
                 };
                 assert!(html.contains("/host/LAB-PC01"), "{path}");
@@ -607,7 +627,7 @@ mod tests {
                 let mut v = filtered(&c, url);
                 match path {
                     "/" => web::overview(&c, &v),
-                    "/hosts" => web::hosts(&c, &v, None),
+                    "/hosts" => web::hosts(&c, &v),
                     "/users" => web::users(&c, &v),
                     "/tools" => web::tools(&c, &v),
                     "/findings" => web::findings(&c, &v),
@@ -877,17 +897,85 @@ mod downloads {
     }
 
     #[test]
-    fn banner_counts_other_versions() {
+    fn version_notice_links_to_exact_recent_hosts() {
         let mut c = db::open(":memory:").unwrap();
         let t = 1_800_000_000;
-        for (h, v) in [("PC-1", "3.0.0+new"), ("PC-2", "3.0.0+old"), ("PC-3", "3.0.0+old")] {
-            let r = proto::Report { hostname: h.into(), agent_version: v.into(), ..Default::default() };
-            db::ingest(&mut c, &r, "10.0.0.1", t).unwrap();
+        for (host, version, age) in [
+            ("CURRENT", "new", 0), ("OTHER", "<old>", 30 * 86400),
+            ("UNKNOWN", "", 0), ("STALE", "old", 30 * 86400 + 1),
+        ] {
+            let r = Report { hostname: host.into(), agent_version: version.into(), ..Default::default() };
+            db::ingest(&mut c, &r, "127.0.0.1", t - age).unwrap();
         }
-        assert!(web::agent_banner(&c, Some("3.0.0+new"), t).contains("2 stanic má jinou verzi"));
-        assert!(web::agent_banner(&c, None, t).contains("není"));
-        let page = web::with_banner(web::hosts(&c, &View::new(&c, &Default::default(), "/hosts", t), Some("3.0.0+new")), "<p>B</p>");
-        assert!(page.contains("<main><p>B</p>"));
-        assert_eq!(page.matches("jiná verze").count(), 2);
+        let mut v = View::new(&c, &Default::default(), "/", t);
+        v.available_agent = Some("new".into());
+        let html = web::overview(&c, &v);
+        assert!(html.contains(r#"href="/hosts?days=30&amp;agent=other"><strong>2</strong>"#));
+        assert!(!html.contains("/download/"));
+        let query = filters::Query::from([("agent".into(), "other".into()), ("days".into(), "30".into())]);
+        let mut v = View::new(&c, &query, "/hosts", t);
+        let unavailable = web::hosts(&c, &v);
+        assert!(unavailable.contains("nelze porovnat") && !unavailable.contains("/host/"));
+        v.available_agent = Some("new".into());
+        let html = web::hosts(&c, &v);
+        assert!(html.contains("/host/OTHER") && html.contains("/host/UNKNOWN"));
+        assert!(!html.contains("/host/CURRENT") && !html.contains("/host/STALE"));
+        assert!(html.contains("&lt;old&gt;") && html.contains("Neuvedena"));
+        assert_eq!(html.matches("/download/").count(), 3);
+        assert!(html.contains(r#"value="other" selected"#));
+        assert!(html.contains("agent=other&amp;table=hosts&amp;sort=version"));
+    }
+
+    #[test]
+    fn version_filter_survives_search_sorting_and_pagination() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<26)
+            INSERT INTO hosts(hostname,agent_version,first_seen,last_seen)
+            SELECT printf('LAB%02d',i),'old',1,1 FROM n;
+            INSERT INTO hosts(hostname,agent_version,first_seen,last_seen) VALUES ('LAB00','new',1,1),('OTHER','old',1,1)").unwrap();
+        let render = |page: &str| {
+            let query = filters::Query::from([
+                ("agent".into(), "other".into()), ("q".into(), "LAB".into()), ("sort".into(), "host".into()),
+                ("dir".into(), "desc".into()), ("page".into(), page.into()),
+            ]);
+            let mut v = View::new(&c, &query, "/hosts", 10);
+            v.available_agent = Some("new".into());
+            web::hosts(&c, &v)
+        };
+        let first = render("1");
+        assert!(first.contains("q=LAB&amp;agent=other&amp;table=hosts&amp;sort=host&amp;dir=desc&amp;page=2"));
+        let next = render("2");
+        assert_eq!(next.matches("/host/").count(), 1);
+        assert!(next.contains("/host/LAB01"));
+    }
+
+    #[tokio::test]
+    async fn delete_requires_matching_confirmation_and_only_removes_target() {
+        let st = state(std::path::Path::new("."), ":memory:");
+        {
+            let mut c = st.db.lock().await;
+            for h in ["LAB01", "LAB02"] {
+                let r = Report { hostname: h.into(), ..Default::default() };
+                db::ingest(&mut c, &r, "127.0.0.1", now()).unwrap();
+            }
+            let mut v = View::new(&c, &Default::default(), "/host", now());
+            v.host = "LAB01".into();
+            let html = web::host(&c, &v).unwrap();
+            assert!(html.contains(r#"href="/host/LAB01/delete""#) && !html.contains("method=\"post\""));
+        }
+        let path = || Path("LAB01".to_string());
+        assert_eq!(p_host_confirm(State(st.clone()), path()).await.status(), StatusCode::OK);
+        let html = web::confirm_delete("LAB01", false);
+        assert!(html.contains(r#"href="/host/LAB01">Zrušit"#) && html.contains("nelze vrátit"));
+        for name in [None, Some("LAB02"), Some("LAB01")] {
+            let form = name.map(|n| ("confirm".into(), n.to_string())).into_iter().collect();
+            let result = p_host_delete(State(st.clone()), path(), Form(form)).await;
+            let ok = name == Some("LAB01");
+            assert_eq!(result.status(), if ok { StatusCode::SEE_OTHER } else { StatusCode::BAD_REQUEST });
+            let c = st.db.lock().await;
+            assert_eq!(db::host_exists(&c, "LAB01"), !ok);
+            assert!(db::host_exists(&c, "LAB02"));
+        }
+        assert_eq!(p_host_confirm(State(st), path()).await.status(), StatusCode::NOT_FOUND);
     }
 }

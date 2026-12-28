@@ -177,7 +177,7 @@ pub fn page(c: &Connection, now: i64) -> rusqlite::Result<String> {
     let mut b = String::from("<h1>Pokrytí</h1><div class=\"kpis\">");
     for (number, label, class) in [
         (stale.len().to_string(), "Bez hlášení déle než 24 h", ""),
-        (week.to_string(), "Z toho déle než 7 dní", "high"),
+        (week.to_string(), "Z toho déle než 7 dní", if week > 0 { "high" } else { "" }),
         (pct, "Pokrytí počítačů z AD", ""),
     ] {
         let _ = write!(b, r#"<div class="kpi {class}"><div class="v">{number}</div><div class="l">{label}</div></div>"#);
@@ -186,7 +186,7 @@ pub fn page(c: &Connection, now: i64) -> rusqlite::Result<String> {
     if stale.is_empty() {
         b.push_str(r#"<div class="empty">Žádná stanice s opožděným hlášením.</div>"#);
     } else {
-        b.push_str("<table><tr><th>Stanice</th><th>Bez hlášení</th><th>Poslední hlášení</th><th>Verze agenta</th></tr>");
+        b.push_str("<div class=\"results\"><table><tr><th>Stanice</th><th>Bez hlášení</th><th>Poslední hlášení</th><th>Verze agenta</th></tr>");
         for (host, last, version) in stale {
             let badge = if last < now - 7 * DAY {
                 r#"<span class="b high">Déle než 7 dní</span>"#
@@ -196,7 +196,7 @@ pub fn page(c: &Connection, now: i64) -> rusqlite::Result<String> {
             let _ = write!(b, r#"<tr><td><a href="/host/{}">{}</a></td><td>{badge}</td><td>{} ({})</td><td>{}</td></tr>"#,
                 enc(&host), esc(&host), ts(last), ago(last, now), esc(&version));
         }
-        b.push_str("</table>");
+        b.push_str("</table></div>");
     }
 
     b.push_str("<h2>Počítače z Active Directory</h2>");
@@ -207,11 +207,11 @@ pub fn page(c: &Connection, now: i64) -> rusqlite::Result<String> {
         if missing.is_empty() {
             b.push_str("<p>Všechny počítače ze seznamu už poslaly hlášení.</p>");
         } else {
-            b.push_str("<table><tr><th>Stanice</th><th>DistinguishedName</th><th>Poslední přihlášení v AD</th></tr>");
+            b.push_str("<div class=\"results\"><table><tr><th>Stanice</th><th>DistinguishedName</th><th>Poslední přihlášení v AD</th></tr>");
             for (host, dn, logon) in missing {
                 let _ = write!(b, r#"<tr><td>{}</td><td class="mono">{}</td><td>{}</td></tr>"#, esc(&host), esc(&dn), esc(&logon));
             }
-            b.push_str("</table>");
+            b.push_str("</table></div>");
         }
     }
     b.push_str(r#"<h2>Import seznamu z AD</h2><div class="banner">

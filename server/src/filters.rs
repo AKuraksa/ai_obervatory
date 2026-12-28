@@ -48,7 +48,7 @@ matches AS (
     UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
 ),
 hosts AS (
-    SELECT * FROM main.hosts h WHERE last_seen>=?1 AND (
+    SELECT * FROM main.hosts h WHERE last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
         (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
           OR EXISTS (SELECT 1 FROM json_each(sessions) WHERE instr(lower(value->>'user'),lower(?5)))
           OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
@@ -62,6 +62,8 @@ pub struct View {
     pub host: String,
     pub account: String,
     pub id: String,
+    pub available_agent: Option<String>,
+    pub other_agent: bool,
     days: i64,
     since: i64,
     day: String,
@@ -93,6 +95,8 @@ impl View {
         ).unwrap_or(false);
         let text = get("q");
         Self {
+            available_agent: None,
+            other_agent: path == "/hosts" && get("agent") == "other",
             now, days, since, day, overview: path == "/", path: path.into(), host: String::new(), id: String::new(),
             account: if path == "/user" { query.get("name").cloned().unwrap_or_default() } else { String::new() },
             tool: if known { tool.into() } else { String::new() },
@@ -105,9 +109,11 @@ impl View {
         }
     }
 
-    // ?1–?5 are common filters, ?6–?8 constrain detail tables, ?9–?10 are for KPIs.
-    fn bind(&self) -> [&dyn ToSql; 10] {
-        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview]
+    // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
+    // ?11 excludes the offered build when listing stations with a different version.
+    fn bind(&self) -> [&dyn ToSql; 11] {
+        let exclude: &dyn ToSql = if self.other_agent { &self.available_agent } else { &rusqlite::types::Null };
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -148,6 +154,9 @@ impl View {
 
     fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
+        if self.other_agent {
+            s.push_str("&amp;agent=other");
+        }
         if self.path == "/user" {
             let _ = write!(s, "&amp;name={}", enc(&self.account));
         }
@@ -179,13 +188,19 @@ impl View {
             }
             s.push_str("</select></label>");
         }
-        let _ = write!(s, r#"<label>Hledat<input type="search" name="q" value="{}" placeholder="Stanice, uživatel, příkaz"></label><button>Filtrovat</button><a href="{reset}">Zrušit filtry</a>"#, esc(&self.text));
+        if self.path == "/hosts" && self.available_agent.is_some() {
+            s.push_str(r#"<label>Verze agenta<select name="agent">"#);
+            option(&mut s, "", "Všechny", !self.other_agent);
+            option(&mut s, "other", "Jiná verze", self.other_agent);
+            s.push_str("</select></label>");
+        }
+        let _ = write!(s, r#"<label class="search">Hledat<input type="search" name="q" value="{}" placeholder="Stanice, uživatel, příkaz"></label><button>Filtrovat</button><a href="{reset}">Zrušit filtry</a>"#, esc(&self.text));
         if self.path == "/activity" {
             let (min, label) = if self.min == 0 { (2, "jen od střední") } else { (0, "zobrazit i info") };
             let _ = write!(s, r#"<a href="{}">{label}</a>"#, self.base(min));
         }
         s.push_str("</form>");
-        s.push_str(r#"<p class="muted">U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Závažnost se vztahuje na rizika a příkazy.</p>"#);
+        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Závažnost se vztahuje na rizika a příkazy.</details>"#);
         s
     }
 
@@ -213,7 +228,7 @@ impl View {
             let _ = write!(head, r#"<th><a href="{base}&amp;sort={key}&amp;dir={next}#{id}">{label}{arrow}</a></th>"#);
         }
         let mut read = || -> rusqlite::Result<_> {
-            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ?11 OFFSET ?12", self.filters()))?;
+            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ?12 OFFSET ?13", self.filters()))?;
             let limit = PAGE_SIZE + 1;
             let offset = (page - 1) * PAGE_SIZE;
             let paging: [&dyn ToSql; 2] = [&limit, &offset];

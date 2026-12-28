@@ -3,7 +3,7 @@ use crate::web::esc;
 use chrono::{Days, NaiveDate};
 use std::fmt::Write as _;
 
-const BLUE: &str = "#2f5bea";
+const BLUE: &str = "#2269a7";
 const COLORS: [&str; 6] = [BLUE, "#047857", "#b54708", "#7c3aed", "#be185d", "#0e7490"];
 
 pub enum Orientation {
@@ -396,7 +396,8 @@ mod tests {
         )
         .unwrap();
         let html = crate::web::overview(&db, &view);
-        let s = &html[html.find("<svg ").unwrap()..html.find("</svg>").unwrap() + 6];
+        let chart = html.split_once(r#"<div class="chart">"#).unwrap().1;
+        let s = &chart[..chart.find("</svg>").unwrap() + 6];
         check_svg(s);
         assert_eq!(s.matches("<rect ").count(), 2);
         assert!(s.contains("<title>Nejrozšířenější nástroje</title>"));

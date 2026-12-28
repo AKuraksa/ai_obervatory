@@ -101,7 +101,9 @@ Postup je vždy stejný: opravit, commitnout, na serveru stáhnout a sestavit. D
 bash build.sh update
 ```
 
-Nový agent je pak ke stažení v nástěnce (horní lišta na **Přehledu** a **Stanicích**: `ao-agent.exe`, `Install-AOAgent.ps1`). Na stránce Stanice uvidíte, které stanice ještě běží s jinou verzí.
+V nástěnce otevřete **Stanice → Stáhnout agenta**. Najdete tam číslo sestavení, `ao-agent.exe` a skripty pro instalaci i odinstalaci přes GPO.
+
+Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích otevře počítače, které se ohlásily za posledních 30 dní a uvedly odlišnou verzi nebo ji neuvedly. Porovnává se celý řetězec verze včetně buildu. Rozdíl sám o sobě neurčuje stáří. Pro starší hlášení změňte období ve filtru a klikněte na **Filtrovat**.
 
 - **Testovací stanice:** stáhněte `ao-agent.exe` z nástěnky a jako správce spusťte `.\ao-agent.exe install`. Služba se zastaví, exe se vymění a služba se znovu spustí. Konfigurace zůstane v registru.
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí.
@@ -116,8 +118,10 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 - **Filtry na všech stránkách:** období, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
 - **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
-- **Verze:** horní lišta nabízí ke stažení aktuálního agenta a ukazuje, kolik stanic běží s jinou verzí.
+- **Verze agenta** lze porovnat na Přehledu a ve Stanicích. Instalační soubory najdete ve Stanicích.
 - Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
+
+Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data stanice…**. Na potvrzovací stránce opište název stanice. Smazání je nevratné. Agent zůstane nainstalovaný a při dalším hlášení vznikne nový záznam.
 
 ## Omezení, o kterých je dobré vědět
 
