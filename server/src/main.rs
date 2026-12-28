@@ -9,6 +9,7 @@
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
 
 pub mod charts;
+mod coverage;
 mod db;
 mod web;
 
@@ -159,6 +160,33 @@ async fn p_overview(State(st): State<Shared>) -> Response {
     let available = st.available_agent();
     page(&st, |c| web::with_banner(web::overview(c, now()), &web::agent_banner(c, available.as_deref(), now())))
 }
+async fn p_coverage(State(st): State<Shared>) -> Response {
+    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    match coverage::page(&c, now()) {
+        Ok(html) => Html(html).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Pokrytí nelze načíst.").into_response(),
+    }
+}
+
+async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    if headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let computers = match coverage::file(kind, &body).and_then(coverage::parse) {
+        Ok(list) => list,
+        Err(message) => {
+            let b = format!(r#"<h1>Import se nezdařil</h1><p>{}</p><a href="/coverage">Zpět na pokrytí</a>"#, web::esc(message));
+            return (StatusCode::BAD_REQUEST, Html(web::layout("Chyba importu", "/coverage", &b))).into_response();
+        }
+    };
+    let Ok(mut c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    match coverage::import(&mut c, computers) {
+        Ok(()) => Redirect::to("/coverage").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Seznam se nepodařilo uložit.").into_response(),
+    }
+}
+
 async fn p_hosts(State(st): State<Shared>) -> Response {
     let available = st.available_agent();
     page(&st, |c| web::with_banner(web::hosts(c, now(), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
@@ -279,27 +307,10 @@ async fn main() {
         });
     }
 
-    let dashboard = Router::new()
-        .route("/", get(p_overview))
-        .route("/hosts", get(p_hosts))
-        .route("/host/{h}", get(p_host))
-        .route("/host/{h}/delete", post(p_host_delete))
-        .route("/users", get(p_users))
-        .route("/user", get(p_user))
-        .route("/tools", get(p_tools))
-        .route("/tool/{id}", get(p_tool))
-        .route("/findings", get(p_findings))
-        .route("/activity", get(p_activity))
-        .route("/mcp", get(p_mcp))
-        .route("/web", get(p_web))
-        .route("/export/{file}", get(p_export))
-        .route("/download/{file}", get(p_download))
-        .route_layer(middleware::from_fn_with_state(state.clone(), basic_auth));
-
     let app = Router::new()
         .route("/api/v1/report", post(ingest))
         .route("/health", get(health))
-        .merge(dashboard)
+        .merge(dashboard(state.clone()))
         .layer(DefaultBodyLimit::max(16 << 20))
         .with_state(state);
 
@@ -322,6 +333,27 @@ async fn main() {
     if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await {
         eprintln!("server: {e}");
     }
+}
+
+fn dashboard(state: Shared) -> Router<Shared> {
+    Router::new()
+        .route("/", get(p_overview))
+        .route("/hosts", get(p_hosts))
+        .route("/coverage", get(p_coverage))
+        .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))
+        .route("/host/{h}", get(p_host))
+        .route("/host/{h}/delete", post(p_host_delete))
+        .route("/users", get(p_users))
+        .route("/user", get(p_user))
+        .route("/tools", get(p_tools))
+        .route("/tool/{id}", get(p_tool))
+        .route("/findings", get(p_findings))
+        .route("/activity", get(p_activity))
+        .route("/mcp", get(p_mcp))
+        .route("/web", get(p_web))
+        .route("/export/{file}", get(p_export))
+        .route("/download/{file}", get(p_download))
+        .route_layer(middleware::from_fn_with_state(state, basic_auth))
 }
 
 #[cfg(test)]

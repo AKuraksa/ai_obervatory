@@ -117,7 +117,15 @@ CREATE TABLE IF NOT EXISTS reports (
 /// Ordered schema migrations; entry N brings the database to `user_version` N+1.
 /// Never edit an entry that was released, append a new one instead, e.g.
 /// `"ALTER TABLE hosts ADD COLUMN ou TEXT NOT NULL DEFAULT '';"`.
-pub const MIGRATIONS: &[&str] = &[SCHEMA];
+pub const MIGRATIONS: &[&str] = &[
+    SCHEMA,
+    "CREATE TABLE IF NOT EXISTS ad_computers (
+        hostname TEXT PRIMARY KEY COLLATE NOCASE,
+        distinguished_name TEXT NOT NULL DEFAULT '',
+        last_logon_date TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1
+    );",
+];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;

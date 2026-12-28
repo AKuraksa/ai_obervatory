@@ -12,7 +12,8 @@ pub const CSS: &str = r#"
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--muted:#667085;--line:#e4e7ec;--accent:#2f5bea;
 --high:#c4320a;--high-bg:#fef3f2;--med:#b54708;--med-bg:#fffaeb;--low:#175cd3;--low-bg:#eff8ff;--ok:#067647;--ok-bg:#ecfdf3}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-header{background:#111827;color:#fff;padding:0 24px;display:flex;align-items:center;gap:28px;height:52px}
+header{background:#111827;color:#fff;padding:10px 24px;display:flex;align-items:center;gap:8px 28px;min-height:52px;flex-wrap:wrap}
+header nav a{white-space:nowrap;line-height:2}
 header b{font-size:15px;letter-spacing:.2px}header nav a{color:#cbd5e1;text-decoration:none;margin-right:18px;font-size:13.5px}
 header nav a.on,header nav a:hover{color:#fff}
 main{padding:22px 24px;max-width:1500px;margin:0 auto}
@@ -128,7 +129,7 @@ fn tool_link(id: &str, name: &str) -> String {
 }
 
 pub fn layout(title: &str, active: &str, body: &str) -> String {
-    let nav = [("/", "Přehled"), ("/hosts", "Stanice"), ("/users", "Uživatelé"), ("/tools", "Nástroje"), ("/findings", "Rizika"), ("/activity", "Příkazy agentů"), ("/mcp", "MCP servery"), ("/web", "Webové AI")];
+    let nav = [("/", "Přehled"), ("/hosts", "Stanice"), ("/coverage", "Pokrytí"), ("/users", "Uživatelé"), ("/tools", "Nástroje"), ("/findings", "Rizika"), ("/activity", "Příkazy agentů"), ("/mcp", "MCP servery"), ("/web", "Webové AI")];
     let mut n = String::new();
     for (href, label) in nav {
         let on = if href == active { " class=\"on\"" } else { "" };
