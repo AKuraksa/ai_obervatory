@@ -328,11 +328,13 @@ mod tests {
     #[tokio::test]
     async fn dashboard_requires_login_and_accepts_a_browser_file_upload() {
         use std::io::{Read, Write};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use base64::Engine;
 
+        let (db, reader) = crate::connections(":memory:").unwrap();
         let state = Arc::new(crate::AppState {
-            db: Mutex::new(db::open(":memory:").unwrap()),
+            db,
+            reader,
             token: "test-token-1234567890".into(),
             admin_user: "admin".into(),
             admin_password: "test".into(),

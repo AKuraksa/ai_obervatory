@@ -162,11 +162,11 @@ async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -
     page(&st, move |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now()))).await
 }
 async fn p_coverage(State(st): State<Shared>) -> Response {
-    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match coverage::page(&c, now()) {
+    read_dashboard(&st, |c| match coverage::page(c, now()) {
         Ok(html) => Html(html).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Pokrytí nelze načíst.").into_response(),
-    }
+    })
+    .await
 }
 
 async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
@@ -181,11 +181,13 @@ async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: B
             return (StatusCode::BAD_REQUEST, Html(web::layout("Chyba importu", "/coverage", &b))).into_response();
         }
     };
-    let Ok(mut c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match coverage::import(&mut c, computers) {
+    let mut c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || match coverage::import(&mut c, computers) {
         Ok(()) => Redirect::to("/coverage").into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Seznam se nepodařilo uložit.").into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
