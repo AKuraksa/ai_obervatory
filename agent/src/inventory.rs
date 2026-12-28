@@ -320,6 +320,7 @@ fn ollama_host_finding(host: &str, user: Option<String>, source: &str, findings:
             title: "Ollama naslouchá na celé síti (bez autentizace)".into(),
             detail: format!("OLLAMA_HOST={host}"),
             source: source.into(),
+            ..Default::default()
         });
     }
 }
