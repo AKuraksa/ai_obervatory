@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
@@ -11,7 +11,7 @@ use windows_service::service::{
     ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
     ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
@@ -42,32 +42,46 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_handler = stop.clone();
+    // The handler needs the status handle that registering it returns.
+    let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let handle_cb = handle.clone();
     let handler = move |event| match event {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             stop_handler.store(true, Ordering::SeqCst);
+            if let Some(h) = handle_cb.get() {
+                let _ = h.set_service_status(status_of(ServiceState::StopPending));
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let status = service_control_handler::register(NAME, handler)?;
-    let mut st = ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    };
-    status.set_service_status(st.clone())?;
+    let _ = handle.set(status);
+    status.set_service_status(status_of(ServiceState::Running))?;
     log!("service started, version {}", env!("CARGO_PKG_VERSION"));
-    crate::agent_loop(&stop, false);
-    st.current_state = ServiceState::Stopped;
-    st.controls_accepted = ServiceControlAccept::empty();
-    status.set_service_status(st)?;
+    crate::win::lower_priority();
+    crate::agent_loop(&stop, crate::LoopOpts::service(false));
+    status.set_service_status(status_of(ServiceState::Stopped))?;
     log!("service stopped");
     Ok(())
+}
+
+fn status_of(state: ServiceState) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: if state == ServiceState::Running {
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+        } else {
+            ServiceControlAccept::empty()
+        },
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: if state == ServiceState::StopPending { 1 } else { 0 },
+        // The agent loop returns within its stop budget (3 s).
+        wait_hint: if state == ServiceState::StopPending { Duration::from_secs(5) } else { Duration::default() },
+        process_id: None,
+    }
 }
 
 fn wait_state(svc: &windows_service::service::Service, want: ServiceState, secs: u64) -> bool {
@@ -110,18 +124,20 @@ pub fn install(cfg: &Config) -> Result<String, String> {
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP | ServiceAccess::CHANGE_CONFIG;
     let existing = manager.open_service(NAME, access).ok();
 
-    let up_to_date = existing.is_some() && (me == target || same_file(&me, &target));
-    if up_to_date {
-        let svc = existing.unwrap();
-        let running = svc.query_status().map(|s| s.current_state == ServiceState::Running).unwrap_or(false);
-        if running && changed_cfg {
-            let _ = svc.stop();
-            wait_state(&svc, ServiceState::Stopped, 20);
+    let same_binary = me == target || same_file(&me, &target);
+    let state = existing.as_ref().and_then(|svc| svc.query_status().ok()).map(|s| s.current_state);
+    match plan(existing.is_some(), same_binary, state) {
+        Plan::KeepRunning => {
+            // The agent reads its settings before every report, so a changed configuration needs no restart.
+            return Ok(if changed_cfg { "aktuální verze, konfigurace uložena (projeví se při dalším hlášení)".into() } else { "aktuální verze, beze změny".into() });
         }
-        if !running || changed_cfg {
+        Plan::Start => {
+            let svc = existing.unwrap();
+            wait_state(&svc, ServiceState::Stopped, 10);
             svc.start::<&str>(&[]).map_err(|e| format!("start služby: {e}"))?;
+            return Ok("aktuální verze, služba spuštěna".into());
         }
-        return Ok(if changed_cfg { "aktuální verze, konfigurace aktualizována".into() } else { "aktuální verze, beze změny".into() });
+        Plan::Upgrade | Plan::Create => {}
     }
 
     if let Some(svc) = &existing {
@@ -182,6 +198,29 @@ pub fn install(cfg: &Config) -> Result<String, String> {
     Ok(format!("nainstalováno do {}", target.display()))
 }
 
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Same binary, service running or starting: touch nothing.
+    KeepRunning,
+    /// Same binary, service not running: start it.
+    Start,
+    /// Different binary: stop, replace, start.
+    Upgrade,
+    Create,
+}
+
+/// What `install` does. Group Policy runs it at every boot, so the common case must change nothing.
+fn plan(exists: bool, same_binary: bool, state: Option<ServiceState>) -> Plan {
+    match (exists, same_binary) {
+        (false, _) => Plan::Create,
+        (true, false) => Plan::Upgrade,
+        (true, true) => match state {
+            Some(ServiceState::Running | ServiceState::StartPending | ServiceState::ContinuePending) => Plan::KeepRunning,
+            _ => Plan::Start,
+        },
+    }
+}
+
 pub fn uninstall(purge: bool) -> Result<String, String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| format!("správce služeb: {e}"))?;
@@ -214,5 +253,30 @@ pub fn status() -> String {
             Err(e) => format!("chyba: {e}"),
         },
         Err(_) => "nenainstalována".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reinstall_of_same_binary_leaves_running_service_alone() {
+        assert_eq!(plan(true, true, Some(ServiceState::Running)), Plan::KeepRunning);
+        assert_eq!(plan(true, true, Some(ServiceState::StartPending)), Plan::KeepRunning);
+    }
+
+    #[test]
+    fn stopped_service_is_started_without_copying() {
+        assert_eq!(plan(true, true, Some(ServiceState::Stopped)), Plan::Start);
+        assert_eq!(plan(true, true, Some(ServiceState::StopPending)), Plan::Start);
+        assert_eq!(plan(true, true, None), Plan::Start);
+    }
+
+    #[test]
+    fn new_binary_upgrades_missing_service_is_created() {
+        assert_eq!(plan(true, false, Some(ServiceState::Running)), Plan::Upgrade);
+        assert_eq!(plan(false, false, None), Plan::Create);
+        assert_eq!(plan(false, true, None), Plan::Create);
     }
 }

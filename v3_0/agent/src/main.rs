@@ -14,10 +14,13 @@ mod log;
 mod procwatch;
 mod rules;
 mod service;
+mod spool;
 mod win;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +28,7 @@ use proto::{Activity, Report, Session, Usage, WebHit, PROTOCOL};
 
 use config::Config;
 use procwatch::{Collected, Watcher};
+use spool::Pending;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(2);
@@ -73,7 +77,11 @@ pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
         return Err("není nastaven server (ServerUrl)".into());
     }
     let url = format!("{}/api/v1/report", cfg.server.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).redirects(0).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirects(0)
+        .build();
     match agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token)).send_json(report) {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, resp)) => {
@@ -84,15 +92,131 @@ pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
     }
 }
 
-/// Main loop shared by the service and the `run` command.
-pub fn agent_loop(stop: &AtomicBool, verbose: bool) {
-    win::lower_priority();
+/// How long a stop may wait for a delivery already in flight.
+const STOP_WAIT_SEND: Duration = Duration::from_secs(2);
+/// Total time from a stop request to the spool being written.
+const STOP_BUDGET: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(200);
+
+/// Settings of the main loop. `service()` gives the production values; tests
+/// replace the report builder and configuration and turn off the sensors.
+pub struct LoopOpts {
+    pub verbose: bool,
+    pub first_report: Duration,
+    pub spool: PathBuf,
+    /// Process watcher and DNS sampling.
+    pub sensors: bool,
+    pub config: Box<dyn Fn() -> Config + Send>,
+    pub build: fn(&Pending, u64) -> Report,
+}
+
+impl LoopOpts {
+    pub fn service(verbose: bool) -> Self {
+        // Spread 300 stations over the first minutes after boot.
+        let first_report = if verbose {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(20 + (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 100) as u64)
+        };
+        LoopOpts { verbose, first_report, spool: spool::default_path(), sensors: true, config: Box::new(Config::load), build: full_report }
+    }
+}
+
+fn full_report(p: &Pending, period: u64) -> Report {
+    build_report(p.usage.clone(), p.activity.clone(), p.web.clone(), period, p.dropped)
+}
+
+struct Delivered {
+    installs: usize,
+    findings: usize,
+    activity: usize,
+    scan_ms: u128,
+}
+
+struct InFlight {
+    rx: Receiver<Result<Delivered, String>>,
+    pending: Pending,
+}
+
+/// Events gathered since the last delivery, owned by the main loop.
+struct State {
+    collected: Arc<Mutex<Collected>>,
+    web: HashMap<String, WebHit>,
+    since: i64,
+}
+
+impl State {
+    /// Take everything for a delivery; the next window starts now.
+    fn take(&mut self) -> Pending {
+        let (usage, activity, dropped) = lock(&self.collected).map(|mut c| c.drain()).unwrap_or_default();
+        let since = std::mem::replace(&mut self.since, now());
+        Pending { format: 0, since, dropped, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
+    }
+
+    /// Put back events that were not delivered.
+    fn give_back(&mut self, p: Pending) {
+        if p.since > 0 {
+            self.since = self.since.min(p.since);
+        }
+        for w in p.web {
+            self.web.entry(w.domain.clone()).and_modify(|e| e.samples += w.samples).or_insert(w);
+        }
+        if let Some(mut c) = lock(&self.collected) {
+            c.restore(p.usage, p.activity, p.dropped);
+        }
+    }
+
+    /// Write the current state to the spool without consuming it.
+    fn persist(&mut self, path: &std::path::Path) {
+        let p = self.take();
+        let result = spool::save(path, &p);
+        let n = p.activity.len();
+        self.give_back(p);
+        match result {
+            Ok(()) => {
+                if n > 0 {
+                    log!("spool uložen: {n} událostí");
+                }
+            }
+            Err(e) => log!("zápis spoolu {} selhal: {e}", path.display()),
+        }
+    }
+}
+
+/// Lock without blocking forever: a stuck watcher must not hold up a stop.
+fn lock(m: &Mutex<Collected>) -> Option<std::sync::MutexGuard<'_, Collected>> {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Main loop shared by the service and the `run` command. Returns within
+/// `STOP_BUDGET` of `stop` being set, also while a delivery is in flight;
+/// undelivered events go to the spool.
+pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     let collected = Arc::new(Mutex::new(Collected::default()));
+    let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now() };
+
+    let saved = spool::load(&opts.spool);
+    // A spool file exists until a delivery succeeds.
+    let mut spooled = !saved.is_empty();
+    if spooled {
+        log!("načten spool: {} událostí, {} záznamů o používání", saved.activity.len(), saved.usage.len());
+        state.give_back(saved);
+    }
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
-    let watcher = {
+    let (watcher_done_tx, watcher_done) = channel::<()>();
+    if opts.sensors {
         let collected = collected.clone();
         let stop = watcher_stop.clone();
+        let verbose = opts.verbose;
         std::thread::spawn(move || {
             let mut w = Watcher::new();
             w.verbose = verbose;
@@ -103,59 +227,106 @@ pub fn agent_loop(stop: &AtomicBool, verbose: bool) {
                 if let Ok(mut c) = collected.lock() {
                     w.tick(&mut c, dt);
                 }
-                std::thread::sleep(TICK);
+                let next = Instant::now() + TICK;
+                while Instant::now() < next && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
-        })
-    };
-
-    let mut web: HashMap<String, WebHit> = HashMap::new();
-    // Spread 300 stations over the first minutes after boot.
-    let jitter = if verbose {
-        Duration::from_secs(15)
+            drop(w);
+            let _ = watcher_done_tx.send(());
+        });
     } else {
-        Duration::from_secs(20 + (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 100) as u64)
-    };
-    let mut next_report = Instant::now() + jitter;
+        drop(watcher_done_tx);
+    }
+
+    let mut next_report = Instant::now() + opts.first_report;
     let mut next_dns = Instant::now() + Duration::from_secs(10);
-    let mut window_start = Instant::now();
     let mut failures = 0u32;
+    let mut inflight: Option<InFlight> = None;
 
     while !stop.load(Ordering::SeqCst) {
-        if Instant::now() >= next_dns {
-            dns::sample(&mut web);
+        if opts.sensors && Instant::now() >= next_dns {
+            dns::sample(&mut state.web);
             next_dns = Instant::now() + DNS_EVERY;
         }
-        if Instant::now() >= next_report {
-            let cfg = Config::load();
-            let (usage, activity, dropped) = collected.lock().map(|mut c| c.drain()).unwrap_or_default();
-            let web_list: Vec<WebHit> = web.values().cloned().collect();
-            let period = window_start.elapsed().as_secs();
-            let started = Instant::now();
-            let report = build_report(usage, activity, web_list, period, dropped);
-            let scan_ms = started.elapsed().as_millis();
-            match send(&cfg, &report) {
-                Ok(()) => {
-                    log!("report odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", report.installs.len(), report.findings.len(), report.activity.len(), scan_ms);
-                    web.clear();
-                    window_start = Instant::now();
-                    failures = 0;
-                    next_report = Instant::now() + Duration::from_secs(cfg.interval_min * 60);
-                }
-                Err(e) => {
-                    log!("odeslání selhalo: {e}");
-                    if let Ok(mut c) = collected.lock() {
-                        c.restore(report.usage, report.activity);
+        if inflight.is_none() && Instant::now() >= next_report {
+            let cfg = (opts.config)();
+            let pending = state.take();
+            let period = (now() - pending.since).max(0) as u64;
+            let (tx, rx) = channel();
+            let (job, build) = (pending.clone(), opts.build);
+            // Scan and delivery run aside, so a slow disk or a hanging server never delays a stop.
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let report = build(&job, period);
+                let scan_ms = started.elapsed().as_millis();
+                let result = send(&cfg, &report).map(|()| Delivered {
+                    installs: report.installs.len(),
+                    findings: report.findings.len(),
+                    activity: report.activity.len(),
+                    scan_ms,
+                });
+                let _ = tx.send(result);
+            });
+            inflight = Some(InFlight { rx, pending });
+        }
+        if let Some(f) = &inflight {
+            let result = match f.rx.try_recv() {
+                Err(TryRecvError::Empty) => None,
+                Ok(r) => Some(r),
+                Err(TryRecvError::Disconnected) => Some(Err("vlákno odesílání skončilo chybou".into())),
+            };
+            if let Some(result) = result {
+                let f = inflight.take().unwrap();
+                let interval = (opts.config)().interval_min * 60;
+                match result {
+                    Ok(d) => {
+                        log!("report odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
+                        if spooled {
+                            let _ = spool::remove(&opts.spool);
+                            spooled = false;
+                        }
+                        failures = 0;
+                        next_report = Instant::now() + Duration::from_secs(interval);
                     }
-                    failures += 1;
-                    let backoff = (60u64 << failures.min(5)).min(cfg.interval_min * 60);
-                    next_report = Instant::now() + Duration::from_secs(backoff);
+                    Err(e) => {
+                        log!("odeslání selhalo: {e}");
+                        state.give_back(f.pending);
+                        // Keep the backlog on disk in case the station loses power.
+                        state.persist(&opts.spool);
+                        spooled = true;
+                        failures += 1;
+                        let backoff = (60u64 << failures.min(5)).min(interval);
+                        next_report = Instant::now() + Duration::from_secs(backoff);
+                    }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(POLL);
     }
+
+    // Stop: bounded waits only, then spool whatever was not delivered.
+    let deadline = Instant::now() + STOP_BUDGET;
     watcher_stop.store(true, Ordering::Relaxed);
-    let _ = watcher.join();
+    if let Some(f) = inflight.take() {
+        match f.rx.recv_timeout(STOP_WAIT_SEND) {
+            Ok(Ok(_)) => log!("report odeslán během zastavování"),
+            Ok(Err(e)) => {
+                log!("odeslání selhalo: {e}");
+                state.give_back(f.pending);
+            }
+            Err(_) => {
+                // Unknown outcome; keep the events. The server may count them twice.
+                log!("odeslání nedokončeno, události ukládám do spoolu");
+                state.give_back(f.pending);
+            }
+        }
+    }
+    if watcher_done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() && opts.sensors {
+        log!("sledování procesů se nezastavilo včas");
+    }
+    // Writes the backlog, or removes the spool when everything was delivered.
+    state.persist(&opts.spool);
 }
 
 fn usage_text() -> &'static str {
@@ -261,7 +432,8 @@ fn main() {
         }
         "run" => {
             let stop = AtomicBool::new(false);
-            agent_loop(&stop, true);
+            win::lower_priority();
+            agent_loop(&stop, LoopOpts::service(true));
             0
         }
         "version" | "--version" | "-V" => {
@@ -274,4 +446,170 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use proto::Severity;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::Sender;
+
+    fn tmp_spool(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ao-test-loop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("spool.json")
+    }
+
+    /// Report with the pending events only, no scan of the real station.
+    fn events_only(p: &Pending, period: u64) -> Report {
+        Report {
+            protocol: PROTOCOL,
+            hostname: "TEST-PC".into(),
+            period_seconds: period,
+            usage: p.usage.clone(),
+            activity: p.activity.clone(),
+            web: p.web.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn opts(spool: PathBuf, port: u16) -> LoopOpts {
+        LoopOpts {
+            verbose: false,
+            first_report: Duration::ZERO,
+            spool,
+            sensors: false,
+            config: Box::new(move || Config { server: format!("http://127.0.0.1:{port}"), token: "test-token".into(), interval_min: 15 }),
+            build: events_only,
+        }
+    }
+
+    fn synthetic(cmd: &str) -> Pending {
+        Pending {
+            since: now() - 600,
+            usage: vec![Usage { tool: "claude-code".into(), user: Some("TEST\\alice".into()), seconds: 90 }],
+            activity: vec![Activity {
+                ts: now() - 300,
+                user: Some("TEST\\alice".into()),
+                agent: "claude-code".into(),
+                process: "arp.exe".into(),
+                cmdline: cmd.into(),
+                chain: "claude.exe > arp.exe".into(),
+                tags: vec!["network-scan".into()],
+                severity: Severity::High,
+                count: 1,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Reads one request and either answers `{"ok":true}` or never answers.
+    fn fake_server(answer: bool) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx): (Sender<String>, _) = channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { return };
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                if answer {
+                    let body = r#"{"ok":true}"#;
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                } else {
+                    // Hold the connection open without answering.
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn stop_during_hanging_delivery_is_fast_and_keeps_events() {
+        let path = tmp_spool("hang");
+        spool::save(&path, &synthetic("arp -a")).unwrap();
+        let (port, requests) = fake_server(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
+            std::thread::spawn(move || agent_loop(&stop, opts))
+        };
+        // The delivery is in flight once the server has the whole request.
+        let req = requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
+        assert!(req.contains("arp -a"));
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(5), "stop took {took:?}");
+        let kept = spool::load(&path);
+        assert_eq!(kept.activity.len(), 1);
+        assert_eq!(kept.activity[0].cmdline, "arp -a");
+        assert_eq!(kept.usage[0].seconds, 90);
+    }
+
+    #[test]
+    fn spool_is_delivered_after_restart_and_removed() {
+        let path = tmp_spool("deliver");
+        spool::save(&path, &synthetic("ping -n 1 127.0.0.1")).unwrap();
+        let (port, requests) = fake_server(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
+            std::thread::spawn(move || agent_loop(&stop, opts))
+        };
+        let req = requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
+        assert!(req.contains("ping -n 1 127.0.0.1"));
+        assert!(req.contains("Bearer test-token"));
+        // Give the loop a moment to see the answer.
+        let until = Instant::now() + Duration::from_secs(5);
+        while path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!path.exists(), "spool not removed after delivery");
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert!(!path.exists(), "nothing left, so stop must not write a spool");
+    }
+
+    #[test]
+    fn failed_delivery_writes_spool() {
+        // Nothing listens on this port: the connection is refused at once.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let path = tmp_spool("refused");
+        spool::save(&path, &synthetic("whoami /all")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (stop, opts) = (stop.clone(), opts(path.clone(), port));
+            std::thread::spawn(move || agent_loop(&stop, opts))
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        let kept = spool::load(&path);
+        assert_eq!(kept.activity.len(), 1, "events lost after a failed delivery");
+        assert_eq!(kept.usage[0].seconds, 90, "usage counted twice or lost");
+    }
 }

@@ -47,7 +47,8 @@ impl Collected {
     }
 
     /// Put back data that could not be delivered.
-    pub fn restore(&mut self, usage: Vec<Usage>, activity: Vec<Activity>) {
+    pub fn restore(&mut self, usage: Vec<Usage>, activity: Vec<Activity>, dropped: u64) {
+        self.dropped += dropped;
         for u in usage {
             *self.usage.entry((u.tool, u.user)).or_default() += u.seconds;
         }

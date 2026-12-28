@@ -327,3 +327,64 @@ pub fn is_elevated_or_system() -> bool {
     std::env::var("USERNAME").map(|u| u.ends_with('$')).unwrap_or(false)
         || std::fs::read_dir("C:\\Windows\\System32\\config\\systemprofile").is_ok()
 }
+
+/// True when `path` is owned by SYSTEM, the Administrators group or the account
+/// this process runs as. Ordinary users cannot assign any of these as owner of a
+/// file they create, so a trusted owner means the agent (or an admin) wrote it.
+pub fn owner_trusted(path: &std::path::Path) -> bool {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 || owner.is_null() {
+            return false;
+        }
+        let mut trusted = IsWellKnownSid(owner, WinLocalSystemSid) != 0 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+        if !trusted {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+                // TOKEN_USER plus the SID it points to; 256 bytes is plenty.
+                let mut buf = [0u64; 32];
+                let mut len = 0u32;
+                if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len) != 0 {
+                    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                    trusted = EqualSid(owner, user.User.Sid) != 0;
+                }
+                CloseHandle(token);
+            }
+        }
+        LocalFree(sd as _);
+        trusted
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    #[test]
+    fn own_file_is_trusted_system_file_is_not() {
+        let p = std::env::temp_dir().join(format!("ao-test-owner-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        assert!(super::owner_trusted(&p));
+        let _ = std::fs::remove_file(&p);
+        // Owned by TrustedInstaller on every Windows 10/11 installation.
+        assert!(!super::owner_trusted(std::path::Path::new("C:\\Windows\\System32\\notepad.exe")));
+        assert!(!super::owner_trusted(std::path::Path::new("C:\\definitely\\missing\\file")));
+    }
+}
