@@ -90,6 +90,107 @@ pub struct Report {
     /// delivery was not confirmed is resent unchanged with the same id, and the
     /// server adds its events only once. Empty from older agents.
     pub report_id: String,
+    /// Distinguished name of the computer account as Group Policy last saw it,
+    /// e.g. "CN=PC01,OU=IT,OU=Praha,OU=Firma,DC=firma,DC=local". Read from the
+    /// local GPO state in the registry, no LDAP. Empty outside a domain, without
+    /// applied GPO and from older agents.
+    pub computer_dn: String,
+    /// Readable OU path of `computer_dn` from the domain root down, without the
+    /// object itself and without DC parts, e.g. "Firma/Praha/IT".
+    pub computer_ou: String,
+    /// OU of every user account with Group Policy state on this station.
+    /// Empty outside a domain and from older agents.
+    pub user_ous: Vec<UserOu>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct UserOu {
+    /// "DOMAIN\user" as elsewhere in the report; the SID when it cannot be resolved.
+    pub user: String,
+    /// Distinguished name of the user account, e.g. "CN=Jan Novák,OU=IT,DC=firma,DC=local".
+    pub dn: String,
+    /// Readable OU path, e.g. "Firma/Praha/IT".
+    pub ou: String,
+}
+
+/// Readable OU path from a distinguished name: the object's own RDN and the
+/// DC parts are dropped, the rest is unescaped (RFC 4514) and joined from the
+/// domain root down with "/". "CN=PC01,OU=IT,OU=Praha,DC=firma,DC=local" gives
+/// "Praha/IT"; a default container such as "CN=Computers" gives "Computers".
+/// Empty or malformed input gives an empty path.
+pub fn ou_path(dn: &str) -> String {
+    let rdns = split_dn(dn);
+    let mut parts: Vec<String> = rdns
+        .iter()
+        .skip(1)
+        .filter_map(|rdn| {
+            let (attr, value) = rdn.split_once('=')?;
+            let attr = attr.trim();
+            if attr.eq_ignore_ascii_case("DC") {
+                return None;
+            }
+            let value = unescape_dn_value(value.trim());
+            (!value.is_empty()).then_some(value)
+        })
+        .collect();
+    parts.reverse();
+    parts.join("/")
+}
+
+/// Split a DN at unescaped commas (or semicolons), keeping escapes for `unescape_dn_value`.
+fn split_dn(dn: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = dn.chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ',' | ';' if !quoted => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Undo RFC 4514 escaping: `\,` and friends, `\C3\A1` hex pairs (UTF-8 bytes), quotes.
+fn unescape_dn_value(v: &str) -> String {
+    let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+    let mut bytes = Vec::with_capacity(v.len());
+    let mut chars = v.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let Some(a) = chars.next() else { break };
+        let hex = a.to_digit(16).and_then(|hi| chars.peek().and_then(|b| b.to_digit(16)).map(|lo| (hi * 16 + lo) as u8));
+        match hex {
+            Some(b) => {
+                chars.next();
+                bytes.push(b);
+            }
+            None => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(a.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -237,4 +338,68 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
 
 pub fn tool_name(id: &str) -> &str {
     TOOL_NAMES.iter().find(|(k, _)| *k == id).map(|(_, v)| *v).unwrap_or(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ou_path_from_computer_dn() {
+        assert_eq!(ou_path("CN=PC01,OU=IT,OU=Praha,OU=Firma,DC=firma,DC=local"), "Firma/Praha/IT");
+        // Lowercase attributes and spaces after commas are accepted.
+        assert_eq!(ou_path("cn=PC01, ou=IT, dc=firma, dc=local"), "IT");
+    }
+
+    #[test]
+    fn ou_path_with_escaped_comma() {
+        assert_eq!(ou_path(r"CN=Novák\, Jan,OU=Vývoj\, test,OU=Firma,DC=firma,DC=local"), "Firma/Vývoj, test");
+        assert_eq!(ou_path(r"CN=X,OU=A\+B \#1,DC=f,DC=l"), "A+B #1");
+        assert_eq!(ou_path(r#"CN=X,OU="Praha, Brno",DC=f,DC=l"#), "Praha, Brno");
+    }
+
+    #[test]
+    fn ou_path_with_diacritics() {
+        assert_eq!(ou_path("CN=Jiří Čermák,OU=Účetnictví,OU=Žďár nad Sázavou,DC=firma,DC=cz"), "Žďár nad Sázavou/Účetnictví");
+        // The same name with UTF-8 bytes escaped as hex pairs.
+        assert_eq!(ou_path(r"CN=X,OU=\C3\9A\C4\8Detnictv\C3\AD,DC=firma,DC=cz"), "Účetnictví");
+    }
+
+    #[test]
+    fn ou_path_without_ou() {
+        // Default containers are named, the object itself and the domain are not.
+        assert_eq!(ou_path("CN=PC01,CN=Computers,DC=firma,DC=local"), "Computers");
+        assert_eq!(ou_path("CN=Jan Novák,CN=Users,DC=firma,DC=local"), "Users");
+        assert_eq!(ou_path("CN=PC01,DC=firma,DC=local"), "");
+        assert_eq!(ou_path(""), "");
+        assert_eq!(ou_path("   "), "");
+        assert_eq!(ou_path("garbage without equals"), "");
+    }
+
+    #[test]
+    fn old_report_without_ad_fields_loads() {
+        let old = r#"{"protocol":1,"agent_version":"3.0.0-alpha.1+dev","hostname":"LAB01","domain":"firma.local",
+            "installs":[{"tool":"demo","name":"Demo"}],"report_id":"abc"}"#;
+        let r: Report = serde_json::from_str(old).unwrap();
+        assert_eq!(r.hostname, "LAB01");
+        assert_eq!(r.installs.len(), 1);
+        assert!(r.computer_dn.is_empty() && r.computer_ou.is_empty() && r.user_ous.is_empty());
+    }
+
+    #[test]
+    fn ad_fields_roundtrip() {
+        let r = Report {
+            hostname: "LAB01".into(),
+            computer_dn: "CN=LAB01,OU=IT,DC=firma,DC=local".into(),
+            computer_ou: "IT".into(),
+            user_ous: vec![UserOu { user: "FIRMA\\jan".into(), dn: "CN=Jan,OU=IT,DC=firma,DC=local".into(), ou: "IT".into() }],
+            ..Default::default()
+        };
+        let back: Report = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.computer_ou, "IT");
+        assert_eq!(back.user_ous, r.user_ous);
+        // A user entry with missing fields still loads.
+        let partial: Report = serde_json::from_str(r#"{"user_ous":[{"user":"FIRMA\\jan"}]}"#).unwrap();
+        assert_eq!(partial.user_ous[0].ou, "");
+    }
 }
