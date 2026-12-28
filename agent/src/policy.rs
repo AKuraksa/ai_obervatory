@@ -18,6 +18,11 @@
 //!   `%ProgramData%\OpenAI\Codex\requirements.toml` with
 //!   `allowed_approval_policies` and `allowed_sandbox_modes` (arrays of
 //!   strings). A user value outside the lists falls back to an allowed one.
+//! - Docker Desktop (docs.docker.com/enterprise/security/hardened-desktop/settings-management/configure-json-file,
+//!   read 2026-12-28): `C:\ProgramData\DockerDesktop\admin-settings.json`,
+//!   `"enableInference": {"locked": true, "value": false}` turns Docker Model
+//!   Runner off for good. Where the user's own Model Runner switch is stored
+//!   is not documented, so only the policy is read.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +42,8 @@ pub struct Sources {
     pub claude_legacy_dir: PathBuf,
     /// `C:\ProgramData\OpenAI\Codex\requirements.toml`.
     pub codex_requirements: PathBuf,
+    /// `C:\ProgramData\DockerDesktop\admin-settings.json`.
+    pub docker_admin: PathBuf,
     /// Whether a file's owner is SYSTEM or Administrators (`win::owner_trusted`).
     pub trusted: fn(&Path) -> bool,
 }
@@ -49,6 +56,7 @@ impl Sources {
             claude_dir: PathBuf::from("C:\\Program Files\\ClaudeCode"),
             claude_legacy_dir: Path::new(&program_data).join("ClaudeCode"),
             codex_requirements: Path::new(&program_data).join("OpenAI\\Codex\\requirements.toml"),
+            docker_admin: Path::new(&program_data).join("DockerDesktop\\admin-settings.json"),
             trusted: crate::win::owner_trusted,
         }
     }
@@ -205,6 +213,8 @@ pub enum Note {
     CodexUserOwned,
     /// Codex requirements that do not parse.
     CodexInvalid,
+    /// Docker Desktop admin settings lock Model Runner off.
+    DockerModelRunnerDisabled,
 }
 
 #[derive(Debug, Default)]
@@ -378,6 +388,17 @@ pub fn read_from(src: &Sources) -> Policies {
             }
         }
     }
+    if let Some(text) = read_file(&src.docker_admin) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            let inference = v.get("enableInference");
+            let locked = inference.and_then(|i| i.get("locked")).and_then(Value::as_bool) == Some(true);
+            let off = inference.and_then(|i| i.get("value")).and_then(Value::as_bool) == Some(false);
+            if locked && off {
+                let shown = src.docker_admin.display().to_string();
+                notes.push(PolicyNote { tool: "docker-model-runner", kind: Note::DockerModelRunnerDisabled, detail: "enableInference: locked=true, value=false".into(), source: shown });
+            }
+        }
+    }
     Policies { claude, codex, notes }
 }
 
@@ -406,6 +427,7 @@ pub mod tests {
             claude_dir: root.join("Program Files\\ClaudeCode"),
             claude_legacy_dir: root.join("ProgramData\\ClaudeCode"),
             codex_requirements: root.join("ProgramData\\OpenAI\\Codex\\requirements.toml"),
+            docker_admin: root.join("ProgramData\\DockerDesktop\\admin-settings.json"),
             trusted: yes,
         }
     }
@@ -526,6 +548,20 @@ pub mod tests {
         assert!(r.approval_allowed("never") && r.sandbox_allowed("danger-full-access"));
         write(&src.codex_requirements, "allowed_sandbox_modes = [");
         assert_eq!(kinds(&read_from(&src)), vec![Note::CodexInvalid]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn docker_model_runner_policy() {
+        let d = tmp("docker");
+        let src = sources(&d, None);
+        // Unlocked or enabled is no control.
+        write(&src.docker_admin, r#"{"configurationFileVersion":2,"enableInference":{"locked":false,"value":false}}"#);
+        assert!(read_from(&src).notes.is_empty());
+        write(&src.docker_admin, r#"{"enableInference":{"locked":true,"value":true}}"#);
+        assert!(read_from(&src).notes.is_empty());
+        write(&src.docker_admin, r#"{"configurationFileVersion":2,"enableInference":{"locked":true,"value":false}}"#);
+        assert_eq!(kinds(&read_from(&src)), vec![Note::DockerModelRunnerDisabled]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

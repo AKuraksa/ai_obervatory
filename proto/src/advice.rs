@@ -302,6 +302,125 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
 allowed_approval_policies = ["untrusted", "on-request"]
 allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
     ),
+    // ------------------------------------------------------------ Další agenti (WP-10b)
+    risk(
+        "zed.allow-all-tools",
+        "Zed: agent bez potvrzování",
+        "V editoru Zed je `agent.tool_permissions.default` nastaveno na `allow` (u starších verzí `agent.always_allow_tool_actions: true`). \
+         Agent pak bez dotazu spouští příkazy v terminálu, mění soubory a volá nástroje MCP. Zed blokuje jen několik zjevně ničivých příkazů.",
+        "V `%APPDATA%\\Zed\\settings.json` uživatele vraťte `agent.tool_permissions.default` na `confirm` a povolte jen konkrétní neškodné příkazy \
+         přes `tools.terminal.always_allow`. Centrální politiku Zed pro Windows nemá, nastavení je jen v profilu uživatele.",
+        r#"// %APPDATA%\Zed\settings.json
+"agent": {
+  "tool_permissions": { "default": "confirm" }
+}"#,
+    ),
+    risk(
+        "zed.terminal-allow",
+        "Zed: příkazy terminálu bez potvrzení",
+        "Pro terminál agenta v Zed je nastaveno `tools.terminal.default: allow`, nebo `always_allow` obsahuje vzor, který pustí libovolný příkaz (`.*`) \
+         či síťový příkaz (`ping`, `ssh`, `curl`). Takové příkazy agent spustí bez ptaní.",
+        "V `tools.terminal.always_allow` nechte jen úzké vzory pro konkrétní příkazy (např. `^cargo\\s+test`) a síťové příkazy ze seznamu odstraňte. \
+         Nebezpečné vzory lze naopak vynutit k potvrzení přes `always_confirm`.",
+        "",
+    ),
+    risk(
+        "warp.allow-commands",
+        "Warp: agent spouští příkazy bez potvrzení",
+        "V profilu agenta Warp je `execute_commands = \"always_allow\"`, nebo `command_allowlist` obsahuje vzor pro libovolný či síťový příkaz. \
+         Agent v terminálu Warp pak takové příkazy spustí bez dotazu, s právy uživatele.",
+        "V `%LOCALAPPDATA%\\warp\\Warp\\config\\cli\\settings.toml` nastavte `execute_commands = \"agent_decides\"` nebo `\"always_ask\"` \
+         a v `command_allowlist` nechte jen úzké vzory. Profil platí jen lokálně, Warp ho nesynchronizuje.",
+        r#"# %LOCALAPPDATA%\warp\Warp\config\cli\settings.toml
+[agents.execution_profiles.default]
+execute_commands = "agent_decides"
+command_allowlist = ['cargo (build|check|test)(\s.*)?']"#,
+    ),
+    risk(
+        "warp.denylist-cleared",
+        "Warp: vyprázdněný seznam zakázaných příkazů",
+        "`command_denylist = []` nahradí výchozí seznam, který u agenta Warp vždy vyžaduje potvrzení u `rm`, `curl`, `wget`, `ssh`, shellů a dalších rizikových příkazů. \
+         Prázdný seznam tuto pojistku vypne.",
+        "Klíč `command_denylist` z profilu odstraňte, Warp pak použije výchozí seznam. Pokud je potřeba vlastní seznam, převezměte do něj výchozí položky.",
+        "",
+    ),
+    risk(
+        "warp.mcp-always-allow",
+        "Warp: nástroje MCP bez potvrzení",
+        "`mcp_permissions = \"always_allow\"` znamená, že agent Warp volá nástroje všech nastavených MCP serverů bez dotazu. \
+         Riziko závisí na serverech: u serveru se shellem nebo přístupem do sítě jde o stejné riziko jako u příkazů bez potvrzení.",
+        "Nastavte `mcp_permissions = \"agent_decides\"` nebo `\"always_ask\"` a projděte MCP servery v `.mcp.json` vedle `settings.toml`.",
+        "",
+    ),
+    risk(
+        "opencode.allow-shell",
+        "opencode: příkazy shellu bez potvrzení",
+        "V konfiguraci opencode je pravidlo, které povoluje příkazy shellu bez dotazu: `{\"action\": \"shell\", \"resource\": \"*\", \"effect\": \"allow\"}` \
+         (starší formát `\"permission\": {\"bash\": \"allow\"}`), nebo povolení síťového příkazu. Agent je pak spustí s právy uživatele, aniž by se ptal.",
+        "V `%USERPROFILE%\\.config\\opencode\\opencode.json` nastavte pro `shell` efekt `ask` a povolte jen konkrétní příkazy. Platí poslední odpovídající pravidlo, \
+         takže obecné `ask` dejte na začátek a výjimky za něj. opencode umí i systémovou konfiguraci (`%ProgramData%\\opencode` nebo registr `HKLM\\SOFTWARE\\Policies\\opencode`, hodnota `Config`), \
+         agent ji zatím nevyhodnocuje.",
+        r#"{
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "git status", "effect": "allow" }
+  ]
+}"#,
+    ),
+    risk(
+        "goose.auto-mode",
+        "Goose: režim auto bez potvrzení",
+        "Goose v režimu `auto` (výchozí, když `GOOSE_MODE` není nastaveno) používá nástroje a spouští příkazy bez dotazu. \
+         S rozšířeními pro shell nebo vývoj tak agent pod účtem uživatele zasahuje do systému i sítě bez kontroly.",
+        "V `%APPDATA%\\Block\\goose\\config\\config.yaml` nastavte `GOOSE_MODE: approve` (nebo `smart_approve`). Pozor: proměnná prostředí `GOOSE_MODE` může nastavení přepsat.",
+        r#"# %APPDATA%\Block\goose\config\config.yaml
+GOOSE_MODE: approve"#,
+    ),
+    risk(
+        "crush.allow-bash",
+        "Crush: shell bez potvrzení",
+        "V konfiguraci Crush je nástroj `bash` mezi povolenými bez dotazu (`permissions allow bash` v `crushrc` nebo `permissions.allowed_tools` v `crush.json`). \
+         Agent tak spustí libovolný příkaz shellu bez potvrzení.",
+        "Odstraňte `bash` ze seznamu povolených nástrojů v `%USERPROFILE%\\.config\\crush\\crushrc` (nebo `crush.json`) a nechte jen čtecí nástroje.",
+        r#"# %USERPROFILE%\.config\crush\crushrc
+permissions allow view ls grep"#,
+    ),
+    risk(
+        "copilot.trusted-broad",
+        "Copilot CLI důvěřuje celému disku",
+        "V `trustedFolders` v `%USERPROFILE%\\.copilot\\config.json` je kořen disku nebo celý profil. Copilot CLI se v důvěryhodné složce neptá, \
+         jestli v ní smí pracovat, takže agent může číst a měnit cokoli na disku nebo v profilu.",
+        "Ze seznamu `trustedFolders` odstraňte kořen disku a profil a nechte jen konkrétní projekty. Spouštění s `--allow-all` nebo `--yolo` agent hlásí zvlášť u příkazů.",
+        "",
+    ),
+    risk(
+        "devin.hooks",
+        "Devin Desktop: nastaveny hooky",
+        "V `%APPDATA%\\devin\\config.json` jsou uživatelské hooky. Devin Desktop (dříve Windsurf) je spouští automaticky při práci agenta, \
+         bez dalšího potvrzení. Hook může být užitečná kontrola, ale i příkaz, který při každé akci něco spustí nebo odešle.",
+        "Projděte obsah klíče `hooks` a ponechte jen hooky, které uživatel zná a potřebuje. Firemní pravidla pro oprávnění agentů nastavuje správce týmu v administraci Devin.",
+        "",
+    ),
+    risk(
+        "roo.allowed-commands",
+        "Roo Code: příkazy schválené předem",
+        "`roo-cline.allowedCommands` v nastavení VS Code obsahuje `*` (libovolný příkaz) nebo síťový příkaz. Roo Code je spustí bez potvrzení. \
+         Rozšíření Roo Code bylo 15. 5. 2026 ukončeno a už nedostává opravy.",
+        "Rozšíření odinstalujte, případně nahraďte udržovanou alternativou. Do té doby odstraňte `*` a síťové příkazy z `roo-cline.allowedCommands` v `settings.json` uživatele.",
+        r#"// %APPDATA%\Code\User\settings.json
+"roo-cline.allowedCommands": ["git status", "npm test"]"#,
+    ),
+    control(
+        "docker.model-runner-disabled",
+        "Docker Model Runner zakázán politikou",
+        "Správce v `C:\\ProgramData\\DockerDesktop\\admin-settings.json` zamkl `enableInference` na `false`. Uživatel si v Docker Desktop nemůže zapnout \
+         lokální modely (Docker Model Runner), jejichž API je bez autentizace. Je to žádoucí stav.",
+        "Není co napravit. Soubor rozdávejte přes GPO, Docker Desktop ho čte při startu.",
+        r#"{
+  "configurationFileVersion": 2,
+  "enableInference": { "locked": true, "value": false }
+}"#,
+    ),
     // ------------------------------------------------------------ Gemini CLI
     risk(
         "gemini.yolo",
