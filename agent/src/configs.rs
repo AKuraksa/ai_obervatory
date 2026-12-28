@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use proto::{Finding, McpServer, Severity};
 use serde_json::Value;
 
+use crate::policy::{self, Note, Policies};
 use crate::rules::{is_broad_path, mcp_severity, redact_args, strip_url_secrets, tag_mcp};
 use crate::win::Profile;
 
@@ -19,13 +20,25 @@ pub struct ConfigScan {
 
 struct Ctx<'a> {
     out: &'a mut ConfigScan,
+    /// None while reading a machine-wide policy document.
     user: Option<String>,
+    /// Empty while reading a machine-wide policy document.
     home: &'a Path,
+    policy: &'a Policies,
+}
+
+/// Mark a user-level finding as neutralised by a company policy. It is sent as
+/// Info, so servers that do not know `mitigated_by` do not count it as a risk.
+fn mitigate(f: &mut Finding, by: String) {
+    f.raw_severity = Some(f.severity);
+    f.severity = Severity::Info;
+    f.mitigated_by = by;
+    f.title.push_str(" (zmírněno firemní politikou)");
 }
 
 impl Ctx<'_> {
     fn finding(&mut self, tool: &str, severity: Severity, code: &str, title: &str, detail: String, source: &Path) {
-        self.out.findings.push(Finding {
+        let mut f = Finding {
             tool: tool.into(),
             user: self.user.clone(),
             severity,
@@ -33,10 +46,30 @@ impl Ctx<'_> {
             title: title.into(),
             detail,
             source: self.display(source),
-        });
+            ..Default::default()
+        };
+        // Managed settings neutralise what a user configured, not the policy itself.
+        if self.user.is_some() && tool == "claude-code" {
+            if let Some(by) = self.policy.claude.as_ref().and_then(|c| c.mitigation(code)) {
+                mitigate(&mut f, by);
+            }
+        }
+        self.out.findings.push(f);
+    }
+
+    /// Apply a mitigation decided by the caller to the finding just added.
+    fn mitigate_last(&mut self, by: Option<String>) {
+        if let (Some(by), Some(f)) = (by, self.out.findings.last_mut()) {
+            if !f.is_mitigated() {
+                mitigate(f, by);
+            }
+        }
     }
 
     fn display(&self, p: &Path) -> String {
+        if self.home.as_os_str().is_empty() {
+            return p.display().to_string();
+        }
         match p.strip_prefix(self.home) {
             Ok(rel) => format!("%USERPROFILE%\\{}", rel.display()),
             Err(_) => p.display().to_string(),
@@ -165,6 +198,10 @@ fn mcp_map(ctx: &mut Ctx, client: &str, map: Option<&Value>, source: &Path) {
                 "MCP server s automatickým schvalováním nástrojů"
             };
             ctx.finding(client, sev, "mcp.risky-server", title, detail, source);
+            if ctx.user.is_some() && client == "claude-code" {
+                let by = ctx.policy.claude.as_ref().and_then(|c| c.mcp_blocked(name));
+                ctx.mitigate_last(by);
+            }
         }
         ctx.out.mcp.push(McpServer {
             client: client.into(),
@@ -229,7 +266,8 @@ fn claude_permissions(ctx: &mut Ctx, v: &Value, source: &Path) {
         ctx.finding("claude-code", Severity::Medium, "claude.all-project-mcp",
             "Claude Code: automaticky povoluje MCP servery z cizích repozitářů", "enableAllProjectMcpServers=true".into(), source);
     }
-    if v.get("hooks").is_some_and(|h| h.as_object().is_some_and(|m| !m.is_empty())) {
+    // Hooks in a managed policy are the administrator's own choice.
+    if ctx.user.is_some() && v.get("hooks").is_some_and(|h| h.as_object().is_some_and(|m| !m.is_empty())) {
         ctx.finding("claude-code", Severity::Low, "claude.hooks", "Claude Code: nastaveny hooky (spouští příkazy automaticky)", "hooks".into(), source);
     }
     if let Some(Value::Object(env)) = v.get("env") {
@@ -281,18 +319,64 @@ fn scan_claude(ctx: &mut Ctx) {
 
 // ---------------------------------------------------------------- Codex
 
+/// The Codex finding for a sandbox and approval combination.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodexRisk {
+    Yolo,
+    FullAccess,
+    NeverAsk,
+}
+
+fn codex_risk(sandbox: &str, approval: &str) -> Option<CodexRisk> {
+    match (sandbox == "danger-full-access", approval == "never") {
+        (true, true) => Some(CodexRisk::Yolo),
+        (true, false) => Some(CodexRisk::FullAccess),
+        (false, true) => Some(CodexRisk::NeverAsk),
+        (false, false) => None,
+    }
+}
+
+fn codex_finding(ctx: &mut Ctx, risk: CodexRisk, detail: String, source: &Path) {
+    match risk {
+        CodexRisk::Yolo => ctx.finding("codex-cli", Severity::High, "codex.yolo",
+            "Codex: plný přístup k systému a nikdy se neptá", detail, source),
+        CodexRisk::FullAccess => ctx.finding("codex-cli", Severity::High, "codex.full-access",
+            "Codex: vypnutý sandbox (plný přístup k systému)", detail, source),
+        CodexRisk::NeverAsk => ctx.finding("codex-cli", Severity::Medium, "codex.never-ask",
+            "Codex: nikdy nežádá o schválení příkazů", detail, source),
+    }
+}
+
 fn codex_section(ctx: &mut Ctx, t: &toml::Table, label: &str, source: &Path) {
     let sandbox = t.get("sandbox_mode").and_then(|v| v.as_str()).unwrap_or("");
     let approval = t.get("approval_policy").and_then(|v| v.as_str()).unwrap_or("");
-    if sandbox == "danger-full-access" && approval == "never" {
-        ctx.finding("codex-cli", Severity::High, "codex.yolo",
-            "Codex: plný přístup k systému a nikdy se neptá", format!("{label}sandbox_mode={sandbox}, approval_policy={approval}"), source);
-    } else if sandbox == "danger-full-access" {
-        ctx.finding("codex-cli", Severity::High, "codex.full-access",
-            "Codex: vypnutý sandbox (plný přístup k systému)", format!("{label}sandbox_mode={sandbox}"), source);
-    } else if approval == "never" {
-        ctx.finding("codex-cli", Severity::Medium, "codex.never-ask",
-            "Codex: nikdy nežádá o schválení příkazů", format!("{label}approval_policy={approval}"), source);
+    let mut parts = Vec::new();
+    if sandbox == "danger-full-access" {
+        parts.push(format!("sandbox_mode={sandbox}"));
+    }
+    if approval == "never" {
+        parts.push(format!("approval_policy={approval}"));
+    }
+    let detail = format!("{label}{}", parts.join(", "));
+    if let Some(raw) = codex_risk(sandbox, approval) {
+        // A value the requirements do not allow falls back to an allowed one.
+        let req = ctx.policy.codex.clone();
+        let (sandbox_ok, approval_ok) = req.as_ref().map_or((true, true), |r| (r.sandbox_allowed(sandbox), r.approval_allowed(approval)));
+        let effective = codex_risk(if sandbox_ok { sandbox } else { "" }, if approval_ok { approval } else { "" });
+        let blocked: Vec<String> = [(!sandbox_ok).then(|| format!("sandbox_mode={sandbox}")), (!approval_ok).then(|| format!("approval_policy={approval}"))]
+            .into_iter()
+            .flatten()
+            .collect();
+        let by = req.map(|r| format!("{}: {} není povoleno", r.source, blocked.join(", ")));
+        match effective {
+            Some(e) if e == raw => codex_finding(ctx, raw, detail, source),
+            // Part of the combination is blocked; the rest still applies.
+            Some(e) => codex_finding(ctx, e, format!("{detail} ({})", by.unwrap_or_default()), source),
+            None => {
+                codex_finding(ctx, raw, detail, source);
+                ctx.mitigate_last(by);
+            }
+        }
     }
     if let Some(ws) = t.get("sandbox_workspace_write").and_then(|v| v.as_table()) {
         if ws.get("network_access").and_then(|v| v.as_bool()) == Some(true) {
@@ -416,9 +500,45 @@ fn scan_editor_settings(ctx: &mut Ctx, editor: &str, user_dir: &Path) {
 // ---------------------------------------------------------------- entry point
 
 pub fn scan(profiles: &[Profile]) -> ConfigScan {
+    scan_with(profiles, &policy::read())
+}
+
+/// Findings about the policies themselves, and risks a policy document sets machine-wide.
+fn policy_findings(out: &mut ConfigScan, policies: &Policies) {
+    let mut ctx = Ctx { out, user: None, home: Path::new(""), policy: policies };
+    for n in &policies.notes {
+        let src = Path::new(&n.source);
+        match n.kind {
+            Note::ClaudeActive => ctx.finding(n.tool, Severity::Info, "claude.managed-policy",
+                "Claude Code: nasazena firemní politika (managed-settings)", n.detail.clone(), src),
+            Note::ClaudeWrongLocation => {
+                // Worse when it is the only policy: the administrator believes it applies.
+                let sev = if policies.claude.is_some() { Severity::Low } else { Severity::Medium };
+                ctx.finding(n.tool, sev, "claude.policy-wrong-location",
+                    "Claude Code: politika na neplatném místě (nečte se)", n.detail.clone(), src)
+            }
+            Note::ClaudeInvalid => ctx.finding(n.tool, Severity::Medium, "claude.policy-invalid",
+                "Claude Code: firemní politika nejde přečíst", n.detail.clone(), src),
+            Note::CodexActive => ctx.finding(n.tool, Severity::Info, "codex.requirements",
+                "Codex: nasazena firemní pravidla (requirements.toml)", n.detail.clone(), src),
+            Note::CodexUserOwned => ctx.finding(n.tool, Severity::Low, "codex.requirements-user-owned",
+                "Codex: pravidla vytvořil běžný uživatel, ne správce", n.detail.clone(), src),
+            Note::CodexInvalid => ctx.finding(n.tool, Severity::Medium, "codex.requirements-invalid",
+                "Codex: firemní pravidla nejdou přečíst", n.detail.clone(), src),
+        }
+    }
+    // The managed document can itself be risky (e.g. defaultMode=bypassPermissions).
+    if let Some(c) = &policies.claude {
+        let src = PathBuf::from(&c.source);
+        claude_permissions(&mut ctx, &c.doc, &src);
+    }
+}
+
+pub fn scan_with(profiles: &[Profile], policies: &Policies) -> ConfigScan {
     let mut out = ConfigScan::default();
+    policy_findings(&mut out, policies);
     for prof in profiles {
-        let mut ctx = Ctx { out: &mut out, user: Some(prof.user.clone()), home: &prof.dir };
+        let mut ctx = Ctx { out: &mut out, user: Some(prof.user.clone()), home: &prof.dir, policy: policies };
         scan_claude(&mut ctx);
         scan_codex(&mut ctx);
         scan_gemini(&mut ctx);
@@ -438,21 +558,6 @@ pub fn scan(profiles: &[Profile]) -> ConfigScan {
             if let Some(v) = load(&mut ctx, &p) {
                 mcp_map(&mut ctx, client, v.get("mcpServers"), &p);
             }
-        }
-    }
-    // Organisation-wide Claude Code policy is a positive control worth showing.
-    for p in ["C:\\Program Files\\ClaudeCode\\managed-settings.json", "C:\\ProgramData\\ClaudeCode\\managed-settings.json"] {
-        let p = Path::new(p);
-        if p.is_file() {
-            out.findings.push(Finding {
-                tool: "claude-code".into(),
-                user: None,
-                severity: Severity::Info,
-                code: "claude.managed-policy".into(),
-                title: "Claude Code: nasazena firemní politika (managed-settings)".into(),
-                detail: p.display().to_string(),
-                source: p.display().to_string(),
-            });
         }
     }
     dedupe(&mut out);
@@ -499,7 +604,7 @@ mod tests {
         std::fs::create_dir_all(d.join("AppData\\Roaming\\Code\\User")).unwrap();
         std::fs::write(d.join("AppData\\Roaming\\Code\\User\\settings.json"), "{\n // editor\n \"chat.tools.autoApprove\": true,\n}").unwrap();
 
-        let scan = scan(&[profile(&d)]);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
         let codes: Vec<&str> = scan.findings.iter().map(|f| f.code.as_str()).collect();
         for want in ["claude.bypass-permissions", "claude.allow-any-shell", "claude.allow-network-command", "claude.dangerous-mode-accepted", "codex.yolo", "editor.auto-approve-tools", "mcp.risky-server"] {
             assert!(codes.contains(&want), "missing {want} in {codes:?}");
@@ -518,8 +623,147 @@ mod tests {
         let d = tmp("quiet");
         std::fs::create_dir_all(d.join(".claude")).unwrap();
         std::fs::write(d.join(".claude\\settings.json"), r#"{"permissions":{"allow":["Bash(git status:*)","Read"]}}"#).unwrap();
-        let scan = scan(&[profile(&d)]);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
         assert!(scan.findings.is_empty(), "{:?}", scan.findings.iter().map(|f| &f.code).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A profile with the risky Claude Code and Codex settings seen in the VM.
+    fn risky_profile(d: &Path) {
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        std::fs::write(d.join(".claude\\settings.json"), r#"{"permissions":{"defaultMode":"bypassPermissions","allow":["Bash(*)"]},
+            "skipDangerousModePermissionPrompt":true,"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"x"}]}]}}"#).unwrap();
+        std::fs::write(d.join(".claude.json"), r#"{"mcpServers":{"kali":{"command":"docker","args":["run","kali-mcp"]}}}"#).unwrap();
+        std::fs::create_dir_all(d.join(".codex")).unwrap();
+        std::fs::write(d.join(".codex\\config.toml"), "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n").unwrap();
+    }
+
+    fn by_code<'a>(scan: &'a ConfigScan, code: &str) -> &'a Finding {
+        scan.findings.iter().find(|f| f.code == code && f.user.is_some()).unwrap_or_else(|| panic!("missing {code}"))
+    }
+
+    #[test]
+    fn clean_station_without_policies_reports_nothing() {
+        let root = policy::tests::tmp("cfg-clean");
+        let home = root.join("Users\\alice");
+        std::fs::create_dir_all(&home).unwrap();
+        let policies = policy::read_from(&policy::tests::sources(&root, None));
+        let scan = scan_with(&[profile(&home)], &policies);
+        assert!(scan.findings.is_empty() && scan.mcp.is_empty() && scan.errors.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn without_policy_risks_stay_high() {
+        let d = tmp("nopolicy");
+        risky_profile(&d);
+        let scan = scan_with(&[profile(&d)], &Policies::default());
+        for code in ["claude.bypass-permissions", "claude.allow-any-shell", "codex.yolo"] {
+            let f = by_code(&scan, code);
+            assert_eq!((f.severity, f.is_mitigated(), f.raw_severity), (Severity::High, false, None), "{code}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claude_policy_in_registry_mitigates_user_settings() {
+        let root = policy::tests::tmp("cfg-claude");
+        let home = root.join("Users\\alice");
+        risky_profile(&home);
+        let reg = r#"{"permissions":{"disableBypassPermissionsMode":"disable"},"allowManagedPermissionRulesOnly":true,
+            "allowManagedHooksOnly":true,"allowManagedMcpServersOnly":true,"allowedMcpServers":[{"serverName":"github"}]}"#;
+        let policies = policy::read_from(&policy::tests::sources(&root, Some(reg)));
+        let scan = scan_with(&[profile(&home)], &policies);
+        for code in ["claude.bypass-permissions", "claude.dangerous-mode-accepted", "claude.allow-any-shell", "claude.hooks", "mcp.risky-server"] {
+            let f = by_code(&scan, code);
+            assert_eq!(f.severity, Severity::Info, "{code}");
+            assert!(f.raw_severity.is_some_and(|s| s >= Severity::Low), "{code}");
+            assert!(f.mitigated_by.starts_with("HKLM\\SOFTWARE\\Policies\\ClaudeCode"), "{code}: {}", f.mitigated_by);
+            assert!(f.title.ends_with("(zmírněno firemní politikou)"), "{code}");
+        }
+        assert_eq!(by_code(&scan, "claude.bypass-permissions").raw_severity, Some(Severity::High));
+        // Codex is not covered by the Claude Code policy.
+        assert!(!by_code(&scan, "codex.yolo").is_mitigated());
+        let control = scan.findings.iter().find(|f| f.code == "claude.managed-policy").unwrap();
+        assert_eq!((control.user.as_deref(), control.severity), (None, Severity::Info));
+        assert!(control.source.starts_with("HKLM"));
+        // The machine-wide control from the policy document, not from the user.
+        assert!(scan.findings.iter().any(|f| f.code == "claude.bypass-disabled" && f.user.is_none()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_claude_policy_mitigates_only_its_keys() {
+        let root = policy::tests::tmp("cfg-partial");
+        let home = root.join("Users\\alice");
+        risky_profile(&home);
+        let dir = root.join("Program Files\\ClaudeCode");
+        policy::tests::write(&dir.join("managed-settings.d\\10-bypass.json"), r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#);
+        let policies = policy::read_from(&policy::tests::sources(&root, None));
+        let scan = scan_with(&[profile(&home)], &policies);
+        assert!(by_code(&scan, "claude.bypass-permissions").is_mitigated());
+        let shell = by_code(&scan, "claude.allow-any-shell");
+        assert_eq!((shell.severity, shell.is_mitigated()), (Severity::High, false));
+        assert!(!by_code(&scan, "mcp.risky-server").is_mitigated());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_claude_policy_does_not_mitigate() {
+        let root = policy::tests::tmp("cfg-legacy");
+        let home = root.join("Users\\alice");
+        risky_profile(&home);
+        policy::tests::write(&root.join("ProgramData\\ClaudeCode\\managed-settings.json"), r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#);
+        let policies = policy::read_from(&policy::tests::sources(&root, None));
+        let scan = scan_with(&[profile(&home)], &policies);
+        let f = by_code(&scan, "claude.bypass-permissions");
+        assert_eq!((f.severity, f.is_mitigated()), (Severity::High, false));
+        let wrong = scan.findings.iter().find(|f| f.code == "claude.policy-wrong-location").unwrap();
+        assert_eq!(wrong.severity, Severity::Medium);
+        assert!(wrong.detail.ends_with("ProgramData\\ClaudeCode\\managed-settings.json"), "{}", wrong.detail);
+        assert!(!scan.findings.iter().any(|f| f.code == "claude.managed-policy"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_policy_can_be_a_risk_itself() {
+        let root = policy::tests::tmp("cfg-riskypolicy");
+        policy::tests::write(&root.join("Program Files\\ClaudeCode\\managed-settings.json"),
+            r#"{"permissions":{"defaultMode":"bypassPermissions"},"hooks":{"Stop":[]}}"#);
+        let policies = policy::read_from(&policy::tests::sources(&root, None));
+        let scan = scan_with(&[], &policies);
+        let f = scan.findings.iter().find(|f| f.code == "claude.bypass-permissions").unwrap();
+        assert_eq!((f.user.as_deref(), f.severity), (None, Severity::High));
+        assert!(f.source.ends_with("managed-settings.json"), "{}", f.source);
+        assert!(!scan.findings.iter().any(|f| f.code == "claude.hooks"), "admin hooks are not a finding");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_requirements_mitigate_fully_or_partly() {
+        let root = policy::tests::tmp("cfg-codex");
+        let home = root.join("Users\\alice");
+        risky_profile(&home);
+        let src = policy::tests::sources(&root, None);
+        policy::tests::write(&src.codex_requirements, "allowed_approval_policies = [\"untrusted\", \"on-request\"]\nallowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n");
+        let scan = scan_with(&[profile(&home)], &policy::read_from(&src));
+        let f = by_code(&scan, "codex.yolo");
+        assert_eq!((f.severity, f.raw_severity), (Severity::Info, Some(Severity::High)));
+        assert!(f.mitigated_by.contains("requirements.toml") && f.mitigated_by.contains("approval_policy=never"), "{}", f.mitigated_by);
+        assert!(scan.findings.iter().any(|f| f.code == "codex.requirements" && f.user.is_none()));
+        // Only the approval policy is restricted: the sandbox stays off.
+        policy::tests::write(&src.codex_requirements, "allowed_approval_policies = [\"on-request\"]\n");
+        let scan = scan_with(&[profile(&home)], &policy::read_from(&src));
+        assert!(!scan.findings.iter().any(|f| f.code == "codex.yolo"));
+        let f = by_code(&scan, "codex.full-access");
+        assert_eq!((f.severity, f.is_mitigated()), (Severity::High, false));
+        assert!(f.detail.contains("approval_policy=never není povoleno"), "{}", f.detail);
+        // A file the user created is no control.
+        let mut src = src;
+        src.trusted = |_| false;
+        let scan = scan_with(&[profile(&home)], &policy::read_from(&src));
+        assert!(!by_code(&scan, "codex.yolo").is_mitigated());
+        assert!(scan.findings.iter().any(|f| f.code == "codex.requirements-user-owned" && f.severity == Severity::Low));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -155,6 +155,15 @@ pub static DOMAINS: &[(&str, &str)] = &[
 /// `name` is the lowercase executable name, `path` the lowercase image path
 /// and `cmdline` the lowercase command line (only read for ambiguous names).
 pub fn classify_process(name: &str, path: &str, cmdline: &str) -> Option<&'static str> {
+    // An executable inside a known MSIX package belongs to that package's tool,
+    // whatever its name. The Codex app (package OpenAI.Codex) ships its window
+    // as chatgpt.exe and starts codex.exe from the same package; without this
+    // one session showed up as both ChatGPT Desktop and Codex Desktop.
+    if needs_details(name) {
+        if let Some(id) = appx_tool(path) {
+            return Some(id);
+        }
+    }
     match name {
         // Claude Desktop and the native Claude Code binary share an executable name.
         "claude.exe" => {
@@ -190,6 +199,14 @@ pub fn classify_process(name: &str, path: &str, cmdline: &str) -> Option<&'stati
     }
 }
 
+/// Tool of the MSIX package folder in a lowercase image path under WindowsApps,
+/// e.g. "c:\\program files\\windowsapps\\openai.codex_26.1.0.0_x64__2p2nqsd0c76g0\\app\\chatgpt.exe".
+pub fn appx_tool(path: &str) -> Option<&'static str> {
+    let (_, rest) = path.split_once("\\windowsapps\\")?;
+    let package = rest.split('\\').next().filter(|p| p.contains('_'))?;
+    TOOLS.iter().find(|t| t.appx.iter().any(|a| package.starts_with(a))).map(|t| t.id)
+}
+
 fn classify_script(cmdline: &str) -> Option<&'static str> {
     const SCRIPTS: &[(&str, &str)] = &[
         ("@anthropic-ai\\claude-code", "claude-code"),
@@ -210,6 +227,44 @@ fn classify_script(cmdline: &str) -> Option<&'static str> {
 pub fn needs_details(name: &str) -> bool {
     matches!(
         name,
-        "claude.exe" | "codex.exe" | "copilot.exe" | "node.exe" | "bun.exe" | "deno.exe" | "python.exe" | "python3.exe" | "pythonw.exe"
+        "claude.exe" | "codex.exe" | "chatgpt.exe" | "copilot.exe" | "node.exe" | "bun.exe" | "deno.exe" | "python.exe" | "python3.exe" | "pythonw.exe"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODEX_APP: &str = "c:\\program files\\windowsapps\\openai.codex_26.1.2.0_x64__2p2nqsd0c76g0\\app";
+    const CHATGPT_APP: &str = "c:\\program files\\windowsapps\\openai.chatgpt-desktop_1.2026.1.0_x64__2p2nqsd0c76g0\\app";
+
+    #[test]
+    fn codex_app_package_is_one_tool() {
+        // chatgpt.exe and codex.exe from the OpenAI.Codex package are Codex Desktop.
+        assert_eq!(classify_process("chatgpt.exe", &format!("{CODEX_APP}\\chatgpt.exe"), ""), Some("codex-desktop"));
+        assert_eq!(classify_process("codex.exe", &format!("{CODEX_APP}\\resources\\codex.exe"), ""), Some("codex-desktop"));
+        // The ChatGPT app keeps its own id, also for a codex.exe it ships.
+        assert_eq!(classify_process("chatgpt.exe", &format!("{CHATGPT_APP}\\chatgpt.exe"), ""), Some("chatgpt-desktop"));
+        assert_eq!(classify_process("codex.exe", &format!("{CHATGPT_APP}\\resources\\codex.exe"), ""), Some("chatgpt-desktop"));
+        assert_eq!(classify_process("chatgpt.exe", "c:\\users\\a\\appdata\\local\\programs\\chatgpt\\chatgpt.exe", ""), Some("chatgpt-desktop"));
+        // Without a path (process already gone) the name decides, as before.
+        assert_eq!(classify_process("chatgpt.exe", "", ""), Some("chatgpt-desktop"));
+        assert_eq!(classify_process("codex.exe", "", ""), Some("codex-cli"));
+        assert_eq!(classify_process("codex.exe", "c:\\users\\a\\appdata\\roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe", ""), Some("codex-cli"));
+    }
+
+    #[test]
+    fn other_packages_and_paths_are_not_claimed() {
+        assert_eq!(appx_tool("c:\\program files\\windowsapps\\microsoft.windowsterminal_1.22.0.0_x64__8wekyb3d8bbwe\\pwsh.exe"), None);
+        assert_eq!(appx_tool("c:\\windows\\system32\\cmd.exe"), None);
+        assert_eq!(appx_tool(""), None);
+        // Generic runtimes stay unattributed without a known package or script.
+        assert_eq!(classify_process("node.exe", "c:\\program files\\nodejs\\node.exe", "node server.js"), None);
+        assert_eq!(classify_process("pwsh.exe", "", ""), None);
+        // Node shipped inside the Codex package is part of the app.
+        assert_eq!(classify_process("node.exe", &format!("{CODEX_APP}\\resources\\node.exe"), ""), Some("codex-desktop"));
+        // Claude Desktop from its MSIX package, Claude Code from the profile.
+        assert_eq!(classify_process("claude.exe", "c:\\program files\\windowsapps\\claude_1.0.0.0_x64__pzs8sxrjxfjjc\\app\\claude.exe", ""), Some("claude-desktop"));
+        assert_eq!(classify_process("claude.exe", "c:\\users\\a\\.local\\bin\\claude.exe", ""), Some("claude-code"));
+    }
 }

@@ -14,6 +14,7 @@ mod etw;
 mod inventory;
 #[macro_use]
 mod log;
+mod policy;
 mod procwatch;
 mod rules;
 mod service;

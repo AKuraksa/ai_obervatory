@@ -237,6 +237,20 @@ pub struct Finding {
     pub detail: String,
     /// File the setting comes from.
     pub source: String,
+    /// Non-empty when a company policy neutralises the risk: the policy source
+    /// and the key that does it, e.g. "HKLM\\SOFTWARE\\Policies\\ClaudeCode:
+    /// permissions.disableBypassPermissionsMode=disable". Such a finding is sent
+    /// with `severity` Info, so older servers do not count it as a risk; the
+    /// severity it would have without the policy is in `raw_severity`.
+    pub mitigated_by: String,
+    /// Severity without the policy; set only together with `mitigated_by`.
+    pub raw_severity: Option<Severity>,
+}
+
+impl Finding {
+    pub fn is_mitigated(&self) -> bool {
+        !self.mitigated_by.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -386,6 +400,16 @@ mod tests {
         assert_eq!(r.hostname, "LAB01");
         assert_eq!(r.installs.len(), 1);
         assert!(r.computer_dn.is_empty() && r.computer_ou.is_empty() && r.user_ous.is_empty());
+    }
+
+    #[test]
+    fn old_finding_without_mitigation_loads() {
+        let f: Finding = serde_json::from_str(r#"{"tool":"claude-code","severity":"high","code":"claude.bypass-permissions"}"#).unwrap();
+        assert!(!f.is_mitigated());
+        assert_eq!((f.severity, f.raw_severity), (Severity::High, None));
+        let m: Finding = serde_json::from_str(r#"{"severity":"info","mitigated_by":"HKLM","raw_severity":"high"}"#).unwrap();
+        assert!(m.is_mitigated());
+        assert_eq!(m.raw_severity, Some(Severity::High));
     }
 
     #[test]

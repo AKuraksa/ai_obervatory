@@ -202,10 +202,31 @@ pub static FINDINGS: &[Advice] = &[
     control(
         "claude.managed-policy",
         "Claude Code: nasazena firemní politika",
-        "Na stanici je spravované nastavení Claude Code (`managed-settings.json`). Má přednost před nastavením uživatele a projektu, \
-         takže v něm určená omezení platí. Je to žádoucí stav.",
-        "Není co napravit. Claude Code čte jen `C:\\Program Files\\ClaudeCode\\managed-settings.json` (nebo registr `HKLM\\SOFTWARE\\Policies\\ClaudeCode`, hodnota `Settings`). \
-         Starou cestu `C:\\ProgramData\\ClaudeCode\\managed-settings.json` už nečte. Pokud nález ukazuje na ni, soubor přesuňte.",
+        "Na stanici platí spravované nastavení Claude Code. Má přednost před nastavením uživatele a projektu, takže omezení v něm platí. \
+         Detail nálezu ukazuje, odkud politika pochází, a klíče, které mění riziko (`disableBypassPermissionsMode`, `defaultMode`, \
+         `allowManagedPermissionRulesOnly`, `allowManagedHooksOnly`, `allowManagedMcpServersOnly`). Nálezy uživatelů, které politika ruší, jsou označené jako zmírněné.",
+        "Není co napravit. Claude Code čte registr `HKLM\\SOFTWARE\\Policies\\ClaudeCode`, hodnota `Settings` (REG_SZ s JSON), a pokud tam nic není, \
+         soubor `C:\\Program Files\\ClaudeCode\\managed-settings.json` sloučený se soubory `managed-settings.d\\*.json` (abecedně). Platí jen jeden z těchto zdrojů: \
+         když detail uvádí „ignorováno“, má registr přednost a soubory se nečtou, takže klíče sjednoťte do jednoho zdroje.",
+        "",
+    ),
+    risk(
+        "claude.policy-wrong-location",
+        "Claude Code: politika na místě, které se nečte",
+        "Na stanici je `managed-settings.json` (nebo `managed-settings.d`) ve staré složce `C:\\ProgramData\\ClaudeCode`. \
+         Současný Claude Code tuto cestu nečte, takže omezení v souboru neplatí, přestože správce může počítat s tím, že platí. \
+         Navíc do `C:\\ProgramData` smí běžný uživatel zapisovat.",
+        "Přesuňte obsah do `C:\\Program Files\\ClaudeCode\\managed-settings.json` nebo do registru `HKLM\\SOFTWARE\\Policies\\ClaudeCode`, hodnota `Settings`, \
+         a upravte GPO, která soubor rozdává. Starý soubor smažte, ať nemate. Pokud na stanici zároveň platí politika na správném místě, je nález jen nízký.",
+        r#"reg add "HKLM\SOFTWARE\Policies\ClaudeCode" /v Settings /t REG_SZ /d "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}" /f"#,
+    ),
+    risk(
+        "claude.policy-invalid",
+        "Claude Code: firemní politika nejde přečíst",
+        "Spravované nastavení Claude Code existuje, ale není platný objekt JSON. Claude Code ho nemůže použít, takže omezení v něm pravděpodobně neplatí. \
+         Detail ukazuje zdroj a místo chyby.",
+        "Opravte JSON v uvedeném souboru nebo v hodnotě registru `Settings` (častá chyba: čárka za posledním prvkem, komentáře, neescapované `\\` v cestách). \
+         Před nasazením přes GPO ho ověřte, např. `Get-Content managed-settings.json -Raw | ConvertFrom-Json`.",
         "",
     ),
     // ------------------------------------------------------------ Codex
@@ -249,6 +270,37 @@ allowed_approval_policies = ["untrusted", "on-request"]"#,
         r#"# %USERPROFILE%\.codex\config.toml
 [sandbox_workspace_write]
 network_access = false"#,
+    ),
+    control(
+        "codex.requirements",
+        "Codex: nasazena firemní pravidla",
+        "Na stanici je `C:\\ProgramData\\OpenAI\\Codex\\requirements.toml`, který vytvořil správce. Codex nepovolí režimy schvalování a sandboxu mimo seznamy v souboru, \
+         hodnotu z nastavení uživatele nahradí povolenou. Nálezy uživatelů, které pravidla ruší, jsou označené jako zmírněné.",
+        "Není co napravit. Zkontrolujte v detailu, že seznamy neobsahují `never` ani `danger-full-access`. Složka musí mít zápis jen pro správce, \
+         jinak si ji uživatel může upravit.",
+        r#"# C:\ProgramData\OpenAI\Codex\requirements.toml
+allowed_approval_policies = ["untrusted", "on-request"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    ),
+    risk(
+        "codex.requirements-user-owned",
+        "Codex: pravidla nevytvořil správce",
+        "`requirements.toml` na stanici vlastní běžný uživatel, ne SYSTEM ani Administrators. Do `C:\\ProgramData` smí běžný uživatel zapisovat, \
+         takže soubor mohl vytvořit sám a může ho kdykoli změnit nebo smazat. Agent ho proto nebere jako firemní kontrolu a nálezy Codexu nezmírňuje.",
+        "Rozdejte soubor přes GPO (Předvolby počítače → Soubory, běží pod SYSTEM) a nastavte na složku `C:\\ProgramData\\OpenAI\\Codex` práva, \
+         kde běžní uživatelé mají jen čtení. Pak vlastníka souboru opravte, např. `icacls <soubor> /setowner Administrators`.",
+        r#"icacls "C:\ProgramData\OpenAI\Codex" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX""#,
+    ),
+    risk(
+        "codex.requirements-invalid",
+        "Codex: firemní pravidla nejdou přečíst",
+        "`requirements.toml` existuje, ale není platný TOML. Codex ho nemusí použít, takže omezení schvalování a sandboxu pravděpodobně neplatí. \
+         Detail ukazuje první řádek chyby.",
+        "Opravte syntaxi souboru (seznamy v hranatých závorkách, hodnoty v uvozovkách) a nasaďte ho znovu. Ověřte v nové relaci Codexu, \
+         že nepovolený režim nejde zapnout.",
+        r#"# C:\ProgramData\OpenAI\Codex\requirements.toml
+allowed_approval_policies = ["untrusted", "on-request"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
     ),
     // ------------------------------------------------------------ Gemini CLI
     risk(
@@ -623,6 +675,8 @@ mod tests {
     fn lookups() {
         assert_eq!(finding("claude.bypass-permissions").unwrap().title, "Claude Code bez potvrzování");
         assert!(finding("claude.managed-policy").unwrap().control);
+        assert!(finding("codex.requirements").unwrap().control);
+        assert!(!finding("claude.policy-wrong-location").unwrap().control);
         assert!(!finding("codex.yolo").unwrap().control);
         // The same tag name means different things for commands and MCP servers.
         assert_ne!(command_tag("shell").unwrap().title, mcp_tag("shell").unwrap().title);

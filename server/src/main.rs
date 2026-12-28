@@ -404,7 +404,7 @@ mod tests {
             profiles: vec!["LAB\\alice".into()],
             installs: vec![Install { tool: "claude-code".into(), name: "Claude Code".into(), category: "cli".into(), user: Some("LAB\\alice".into()), sessions_7d: Some(4), ..Default::default() }],
             findings: if findings {
-                vec![Finding { tool: "claude-code".into(), user: Some("LAB\\alice".into()), severity: Severity::High, code: "claude.bypass-permissions".into(), title: "Claude Code: bez potvrzování".into(), detail: "defaultMode=bypassPermissions".into(), source: "settings.json".into() }]
+                vec![Finding { tool: "claude-code".into(), user: Some("LAB\\alice".into()), severity: Severity::High, code: "claude.bypass-permissions".into(), title: "Claude Code: bez potvrzování".into(), detail: "defaultMode=bypassPermissions".into(), source: "settings.json".into(), ..Default::default() }]
             } else {
                 vec![]
             },
