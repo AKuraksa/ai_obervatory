@@ -37,6 +37,8 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .chart svg{display:block;width:100%;min-width:480px;max-width:760px;margin:auto;font-variant-numeric:tabular-nums}
 @media(max-width:1000px){.grid2{grid-template-columns:1fr}}
 .filters a{margin-right:12px}.empty{padding:14px;color:var(--muted);background:var(--card);border:1px dashed var(--line);border-radius:10px}
+footer{max-width:1500px;margin:0 auto;padding:6px 24px 24px;color:var(--muted);font-size:12px}
+.banner{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:16px}
 form.inline{display:inline}button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:6px;padding:3px 10px;cursor:pointer}
 "#;
 
@@ -134,8 +136,10 @@ pub fn layout(title: &str, active: &str, body: &str) -> String {
     }
     format!(
         "<!doctype html><html lang=\"cs\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{} · AI Observatory</title><style>{CSS}</style></head><body><header><b>AI Observatory</b><nav>{n}</nav></header><main>{body}</main></body></html>",
-        esc(title)
+         <title>{} · AI Observatory</title><style>{CSS}</style></head><body><header><b>AI Observatory</b><nav>{n}</nav></header><main>{body}</main>\
+         <footer>server {}</footer></body></html>",
+        esc(title),
+        esc(&proto::version())
     )
 }
 
@@ -352,7 +356,28 @@ pub fn overview(c: &Connection, now: i64) -> String {
     layout("Přehled", "/", &b)
 }
 
-pub fn hosts(c: &Connection, now: i64) -> String {
+/// Download box for the agent build the server offers, with the number of
+/// recently seen stations that run a different build.
+pub fn agent_banner(c: &Connection, available: Option<&str>, now: i64) -> String {
+    let Some(v) = available else {
+        return "<div class=\"banner muted\">Agent ke stažení na serveru není (sestavte ho přes <code>bash build.sh update</code>).</div>".into();
+    };
+    let other: i64 = c
+        .query_row("SELECT COUNT(*) FROM hosts WHERE agent_version != ?1 AND last_seen >= ?2", rusqlite::params![v, now - 30 * 86400], |r| r.get(0))
+        .unwrap_or(0);
+    let note = if other > 0 { format!(" · <span class=\"b medium\">{other} stanic má jinou verzi</span>") } else { " · všechny stanice mají tuto verzi".into() };
+    format!(
+        "<div class=\"banner\">Agent ke stažení: <b>{}</b> · <a href=\"/download/ao-agent.exe\">ao-agent.exe</a> · <a href=\"/download/Install-AOAgent.ps1\">Install-AOAgent.ps1</a> · <a href=\"/download/Uninstall-AOAgent.ps1\">Uninstall-AOAgent.ps1</a>{note}</div>",
+        esc(v)
+    )
+}
+
+/// Put a banner at the top of a rendered page.
+pub fn with_banner(page: String, banner: &str) -> String {
+    page.replacen("<main>", &format!("<main>{banner}"), 1)
+}
+
+pub fn hosts(c: &Connection, now: i64, available: Option<&str>) -> String {
     let sql = "SELECT h.hostname, h.domain, h.os, h.agent_version, h.ip, h.last_seen, h.sessions,
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category!='model'),
                 (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','ide-extension') LIMIT 6)),
@@ -372,8 +397,9 @@ pub fn hosts(c: &Connection, now: i64) -> String {
             let stale = if now - last > 86400 { " class=\"muted\"" } else { "" };
             let _ = write!(
                 body,
-                "<tr><td><b>{}</b><div class=\"muted\">{}</div></td><td>{users}</td><td class=\"num\">{ntools}</td><td>{}</td><td>{risk}</td><td{stale}>{}</td><td class=\"muted\">{}<br>{} · agent {}</td></tr>",
-                host_link(&h), esc(&dom), esc(&names.unwrap_or_default().replace(',', ", ")), ago(last, now), esc(&os), esc(&ip), esc(&ver)
+                "<tr><td><b>{}</b><div class=\"muted\">{}</div></td><td>{users}</td><td class=\"num\">{ntools}</td><td>{}</td><td>{risk}</td><td{stale}>{}</td><td class=\"muted\">{}<br>{} · agent {}{}</td></tr>",
+                host_link(&h), esc(&dom), esc(&names.unwrap_or_default().replace(',', ", ")), ago(last, now), esc(&os), esc(&ip), esc(&ver),
+                if available.is_some_and(|a| a != ver) { " <span class=\"b medium\">jiná verze</span>" } else { "" }
             );
         }
     }

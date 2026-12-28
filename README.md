@@ -76,7 +76,7 @@ Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho
 ```powershell
 .\ao-agent.exe scan    # vypíše hlášení bez odeslání
 .\ao-agent.exe send    # jednorázově odešle hlášení podle nastavení v registru
-.\ao-agent.exe status
+.\ao-agent.exe status  # diagnostika: služba, verze, poslední odeslání a chyba, ETW, spojení se serverem
 .\ao-agent.exe watch   # živě ukazuje příkazy spouštěné AI agenty
 ```
 
@@ -87,9 +87,29 @@ Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho
 3. Na testovací OU přidejte `Install-AOAgent.ps1` bez parametru `-Server` do *Konfigurace počítače → Zásady → Nastavení systému Windows → Skripty → Po spuštění → PowerShell*. Skript hledá binárku vedle sebe, poté v uvedené složce NETLOGON. Jinou složku lze zvolit parametrem `-Share`.
 4. Po restartu ověřte službu **AI Observatory Agent** a log v `C:\ProgramData\AIObservatory\`.
 
-Novou verzi nasadíte výměnou `ao-agent.exe` ve sdílené složce. Při shodné binárce se běžící služba nerestartuje. Pro odinstalaci nahraďte instalační skript souborem `Uninstall-AOAgent.ps1`, který odstraní i konfiguraci a logy.
+Skript si při prvním běhu zaregistruje naplánovanou úlohu **\AI Observatory\Update** (SYSTEM, při startu a každou hodinu), která ho znovu spouští ze sdílené složky. Novou verzi proto nasadíte jen výměnou `ao-agent.exe` ve sdílené složce. Stanice si ji vezmou do hodiny, bez restartu a bez odinstalace. Při shodné binárce se nic nestane. Pro odinstalaci nahraďte instalační skript souborem `Uninstall-AOAgent.ps1`, který odstraní i úlohu, konfiguraci a logy.
 
 Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu. Neodeslané události ukládá do `spool.json` s limitem 1 MiB. Server podle `report_id` rozpozná opakované doručení stejné dávky.
+
+## Aktualizace (bez přeinstalace)
+
+Postup je vždy stejný: opravit, commitnout, na serveru stáhnout a sestavit. Data, hesla, token i port zůstávají.
+
+```bash
+# Debian: stáhne změny z gitu, sestaví server i agenta pro Windows, vymění binárky a restartuje službu
+bash build.sh update
+```
+
+Nový agent je pak ke stažení v nástěnce (horní lišta na **Přehledu** a **Stanicích**: `ao-agent.exe`, `Install-AOAgent.ps1`). Na stránce Stanice uvidíte, které stanice ještě běží s jinou verzí.
+
+- **Testovací stanice:** stáhněte `ao-agent.exe` z nástěnky a jako správce spusťte `.\ao-agent.exe install`. Služba se zastaví, exe se vymění a služba se znovu spustí. Konfigurace zůstane v registru.
+- **Stanice přes GPO:** nahrajte nový `ao-agent.exe` do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí.
+
+Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `http://SERVER:8080/health`.
+
+Databáze se při spuštění nového serveru sama převede na nové schéma (číslované migrace). Starší server novější databázi odmítne otevřít, místo aby ji poškodil.
+
+Postup ověření ve VM je v [docs/TEST-VM.md](docs/TEST-VM.md).
 
 ## Nástěnka
 
@@ -123,7 +143,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, DNS, ukládání a vykreslení na serveru, ochrana CSV, kompatibilita protokolu) | 40 testů prošlo (26 agent, 14 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, DNS, ukládání a vykreslení na serveru, ochrana CSV, kompatibilita protokolu) | 47 testů prošlo (28 agent, 19 server), včetně migrací databáze a stahování agenta |
 | Sken reálné stanice bez admin práv (0,7 s, nalezeny Claude Code, Codex, rozšíření, webové AI) | ověřeno |
 | Zachycení příkazů spuštěných Claude Code snímkováním (`ping`, `Test-NetConnection`) a odeslání na server | ověřeno |
 | Spotřeba agenta (10,5 MB RAM, ~0,5 % jednoho jádra) | změřeno |

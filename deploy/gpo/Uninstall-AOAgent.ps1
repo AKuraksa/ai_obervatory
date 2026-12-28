@@ -1,7 +1,9 @@
 ﻿<#
   AI Observatory: odinstalace agenta (GPO startup skript nebo ručně jako správce).
-  Odstraní službu, program, konfiguraci v registru i logy.
+  Odstraní službu, program, naplánovanou úlohu aktualizace, konfiguraci v registru i logy.
+  Při nasazení přes GPO nahraďte tímto skriptem Install-AOAgent.ps1, jinak by úloha agenta znovu nainstalovala.
 #>
+Unregister-ScheduledTask -TaskPath '\AI Observatory\' -TaskName 'Update' -Confirm:$false -ErrorAction SilentlyContinue
 $exe = Join-Path $env:ProgramFiles 'AIObservatory\ao-agent.exe'
 if (Test-Path -LiteralPath $exe) {
     $tmp = Join-Path $env:TEMP 'ao-agent-remove.exe'

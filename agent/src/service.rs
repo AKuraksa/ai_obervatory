@@ -59,7 +59,7 @@ fn run_service() -> windows_service::Result<()> {
     let status = service_control_handler::register(NAME, handler)?;
     let _ = handle.set(status);
     status.set_service_status(status_of(ServiceState::Running))?;
-    log!("service started, version {}", env!("CARGO_PKG_VERSION"));
+    log!("service started, version {}", proto::version());
     crate::win::lower_priority();
     crate::agent_loop(&stop, crate::LoopOpts::service(false));
     status.set_service_status(status_of(ServiceState::Stopped))?;

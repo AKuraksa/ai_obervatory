@@ -68,6 +68,14 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
     Initialize-Build
+    # Build identity shown in the dashboard and in `ao-agent status`.
+    $commit = (git rev-parse --short HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or !$commit) { $commit = 'src' } else {
+        git diff --quiet HEAD 2>$null
+        if ($LASTEXITCODE -ne 0) { $commit = "$commit-dirty" }
+    }
+    $env:AO_BUILD = "$commit.$([DateTime]::UtcNow.ToString('yyyyMMddTHHmm'))"
+    Write-Host "Sestavuji verzi $env:AO_BUILD"
     if ($Task -eq 'Test') {
         Invoke-Checked cargo-zigbuild.exe test --locked --target $windows
         return
@@ -102,5 +110,6 @@ try {
     $env:Path = $oldPath
     $env:RUSTUP_TOOLCHAIN = $oldToolchain
     $env:CARGO_TARGET_DIR = $oldTarget
+    Remove-Item Env:AO_BUILD -ErrorAction SilentlyContinue
     Pop-Location
 }

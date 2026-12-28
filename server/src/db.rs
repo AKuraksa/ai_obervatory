@@ -5,10 +5,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use proto::Report;
 
+/// Connection settings, applied on every open (not allowed inside a transaction).
+const PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;";
+
+/// Version 1 of the schema. Databases created before numbered migrations have
+/// user_version 0 and these tables already; `IF NOT EXISTS` makes that safe.
 pub const SCHEMA: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS hosts (
     hostname      TEXT PRIMARY KEY,
@@ -112,10 +114,36 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 "#;
 
+/// Ordered schema migrations; entry N brings the database to `user_version` N+1.
+/// Never edit an entry that was released, append a new one instead, e.g.
+/// `"ALTER TABLE hosts ADD COLUMN ou TEXT NOT NULL DEFAULT '';"`.
+pub const MIGRATIONS: &[&str] = &[SCHEMA];
+
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
-    conn.execute_batch(SCHEMA)?;
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch(PRAGMAS)?;
+    migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// Apply pending migrations, each in its own transaction. Returns the schema version.
+pub fn migrate(conn: &mut Connection) -> rusqlite::Result<i64> {
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > MIGRATIONS.len() as i64 {
+        // A newer server wrote this database; refuse instead of guessing.
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "databáze má schéma verze {version}, tento server zná jen {}; použijte novější ao-server",
+            MIGRATIONS.len()
+        )));
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+        version = (i + 1) as i64;
+    }
+    Ok(version)
 }
 
 fn day_of(ts: i64) -> String {

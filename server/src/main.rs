@@ -35,6 +35,27 @@ struct AppState {
     admin_user: String,
     admin_password: String,
     retention_days: i64,
+    /// Agent build offered for download (filled by build.sh / install.sh).
+    agent_dir: std::path::PathBuf,
+}
+
+/// Files the dashboard offers for download, nothing else from `agent_dir`.
+const DOWNLOADS: &[(&str, &str)] = &[
+    ("ao-agent.exe", "application/vnd.microsoft.portable-executable"),
+    ("Install-AOAgent.ps1", "text/plain; charset=utf-8"),
+    ("Uninstall-AOAgent.ps1", "text/plain; charset=utf-8"),
+];
+
+impl AppState {
+    /// Version of the agent build in `agent_dir`, from the `ao-agent.version` file.
+    fn available_agent(&self) -> Option<String> {
+        if !self.agent_dir.join("ao-agent.exe").is_file() {
+            return None;
+        }
+        let v = std::fs::read_to_string(self.agent_dir.join("ao-agent.version")).ok()?;
+        let v = v.trim();
+        (!v.is_empty() && v.len() < 100).then(|| v.to_string())
+    }
 }
 
 type Shared = Arc<AppState>;
@@ -135,10 +156,12 @@ struct NameQ {
 }
 
 async fn p_overview(State(st): State<Shared>) -> Response {
-    page(&st, |c| web::overview(c, now()))
+    let available = st.available_agent();
+    page(&st, |c| web::with_banner(web::overview(c, now()), &web::agent_banner(c, available.as_deref(), now())))
 }
 async fn p_hosts(State(st): State<Shared>) -> Response {
-    page(&st, |c| web::hosts(c, now()))
+    let available = st.available_agent();
+    page(&st, |c| web::with_banner(web::hosts(c, now(), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
 }
 async fn p_host(State(st): State<Shared>, Path(h): Path<String>) -> Response {
     let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
@@ -193,6 +216,25 @@ async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Respons
     }
 }
 
+async fn p_download(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+    let Some((name, mime)) = DOWNLOADS.iter().find(|(n, _)| *n == file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // About 1 MB, read rarely by an administrator: a blocking read is fine.
+    match std::fs::read(st.agent_dir.join(name)) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, mime.to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Soubor na serveru není. Sestavte agenta: bash build.sh update").into_response(),
+    }
+}
+
+async fn health(State(st): State<Shared>) -> Response {
+    Json(serde_json::json!({ "ok": true, "version": proto::version(), "agent": st.available_agent() })).into_response()
+}
+
 #[tokio::main]
 async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
@@ -201,6 +243,7 @@ async fn main() {
     let admin_user = env("AO_ADMIN_USER", "admin");
     let admin_password = env("AO_ADMIN_PASSWORD", "");
     let retention_days: i64 = env("AO_RETENTION_DAYS", "180").parse().unwrap_or(180).clamp(7, 3650);
+    let agent_dir = std::path::PathBuf::from(env("AO_AGENT_DIR", "/usr/local/share/ai-observatory"));
 
     if token.len() < 16 {
         eprintln!("AO_TOKEN musí mít alespoň 16 znaků.");
@@ -218,7 +261,7 @@ async fn main() {
         }
     };
     let _ = db::cleanup(&conn, now(), retention_days);
-    let state: Shared = Arc::new(AppState { db: Mutex::new(conn), token, admin_user, admin_password, retention_days });
+    let state: Shared = Arc::new(AppState { db: Mutex::new(conn), token, admin_user, admin_password, retention_days, agent_dir });
 
     // Hourly retention cleanup.
     {
@@ -250,11 +293,12 @@ async fn main() {
         .route("/mcp", get(p_mcp))
         .route("/web", get(p_web))
         .route("/export/{file}", get(p_export))
+        .route("/download/{file}", get(p_download))
         .route_layer(middleware::from_fn_with_state(state.clone(), basic_auth));
 
     let app = Router::new()
         .route("/api/v1/report", post(ingest))
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .merge(dashboard)
         .layer(DefaultBodyLimit::max(16 << 20))
         .with_state(state);
@@ -266,7 +310,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", env!("CARGO_PKG_VERSION"));
+    println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", proto::version());
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -387,6 +431,8 @@ mod tests {
             let mut c = db::open(path.to_str().unwrap()).unwrap();
             db::ingest(&mut c, &sample(false), "10.0.0.5", now()).unwrap();
             c.execute("DROP TABLE reports", []).unwrap();
+            // Databases from before numbered migrations carry user_version 0.
+            c.pragma_update(None, "user_version", 0).unwrap();
         }
         let mut c = db::open(path.to_str().unwrap()).unwrap();
         let mut r = sample(false);
@@ -422,5 +468,108 @@ mod compat {
         assert_eq!(old.installs[0].category, "");
         let newer: proto::Report = serde_json::from_str(r#"{"hostname":"PC-1","future_field":1,"findings":[{"tool":"x","severity":"high","new":true}]}"#).unwrap();
         assert_eq!(newer.findings[0].severity, proto::Severity::High);
+    }
+}
+
+#[cfg(test)]
+mod migrations {
+    use super::*;
+
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("ao-test-mig-{name}-{}.db", std::process::id()));
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+        p
+    }
+
+    #[test]
+    fn fresh_database_gets_latest_version_and_reopen_is_noop() {
+        let p = temp_db("fresh");
+        let path = p.to_str().unwrap();
+        let mut c = db::open(path).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, db::MIGRATIONS.len() as i64);
+        assert_eq!(db::migrate(&mut c).unwrap(), v);
+        drop(c);
+        let c = db::open(path).unwrap();
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn database_from_newer_server_is_refused() {
+        let p = temp_db("newer");
+        let path = p.to_str().unwrap();
+        {
+            let c = db::open(path).unwrap();
+            c.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let err = db::open(path).err().expect("newer schema must be refused").to_string();
+        assert!(err.contains("99"), "{err}");
+    }
+
+    #[test]
+    fn data_survives_reopen() {
+        let p = temp_db("keep");
+        let path = p.to_str().unwrap();
+        {
+            let mut c = db::open(path).unwrap();
+            let r = proto::Report { hostname: "PC-KEEP".into(), ..Default::default() };
+            db::ingest(&mut c, &r, "10.0.0.9", 1_800_000_000).unwrap();
+        }
+        let c = db::open(path).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM hosts WHERE hostname='PC-KEEP'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
+#[cfg(test)]
+mod downloads {
+    use super::*;
+
+    fn state(dir: &std::path::Path) -> Shared {
+        Arc::new(AppState {
+            db: Mutex::new(db::open(":memory:").unwrap()),
+            token: "t".repeat(16),
+            admin_user: "admin".into(),
+            admin_password: String::new(),
+            retention_days: 180,
+            agent_dir: dir.to_path_buf(),
+        })
+    }
+
+    #[tokio::test]
+    async fn only_listed_files_are_served() {
+        let dir = std::env::temp_dir().join(format!("ao-test-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ao-agent.exe"), b"MZ-test").unwrap();
+        std::fs::write(dir.join("ao-agent.version"), "3.0.0+abc\n").unwrap();
+        std::fs::write(dir.join("server.env"), "AO_TOKEN=secret").unwrap();
+        let st = state(&dir);
+        assert_eq!(st.available_agent().as_deref(), Some("3.0.0+abc"));
+        let ok = p_download(State(st.clone()), Path("ao-agent.exe".into())).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        for bad in ["server.env", "../server.env", "ao-agent.version", "Install-AOAgent.ps1"] {
+            let r = p_download(State(st.clone()), Path(bad.into())).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banner_counts_other_versions() {
+        let mut c = db::open(":memory:").unwrap();
+        let t = 1_800_000_000;
+        for (h, v) in [("PC-1", "3.0.0+new"), ("PC-2", "3.0.0+old"), ("PC-3", "3.0.0+old")] {
+            let r = proto::Report { hostname: h.into(), agent_version: v.into(), ..Default::default() };
+            db::ingest(&mut c, &r, "10.0.0.1", t).unwrap();
+        }
+        assert!(web::agent_banner(&c, Some("3.0.0+new"), t).contains("2 stanic má jinou verzi"));
+        assert!(web::agent_banner(&c, None, t).contains("není"));
+        let page = web::with_banner(web::hosts(&c, t, Some("3.0.0+new")), "<p>B</p>");
+        assert!(page.contains("<main><p>B</p>"));
+        assert_eq!(page.matches("jiná verze").count(), 2);
     }
 }

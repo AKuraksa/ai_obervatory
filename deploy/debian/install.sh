@@ -38,10 +38,20 @@ fi
 
 install -m 755 "$here/ao-server" /usr/local/bin/ao-server.new
 mv -f /usr/local/bin/ao-server.new /usr/local/bin/ao-server
+# Agent build offered on the dashboard (/download/...); replaced on every update.
+if [[ -f "$here/agent/ao-agent.exe" ]]; then
+    install -d -m 755 /usr/local/share/ai-observatory
+    install -m 644 "$here"/agent/{ao-agent.exe,ao-agent.version,Install-AOAgent.ps1,Uninstall-AOAgent.ps1} /usr/local/share/ai-observatory/
+    echo "Agent ke stažení: $(cat "$here/agent/ao-agent.version")"
+fi
 install -m 644 "$here/ai-observatory.service" /etc/systemd/system/ai-observatory.service
 systemctl daemon-reload
 systemctl enable ai-observatory
 systemctl restart ai-observatory
 sleep 1
 systemctl is-active --quiet ai-observatory || { echo "Zkontrolujte journalctl -u ai-observatory." >&2; exit 1; }
+if command -v curl >/dev/null; then
+    listen=$(grep -m1 '^AO_LISTEN=' "$config" | cut -d= -f2)
+    curl -fsS --max-time 5 "http://127.0.0.1:${listen##*:}/health" && echo
+fi
 echo "Služba ai-observatory běží. Adresu, heslo a token najdete příkazem sudo cat $config."

@@ -15,6 +15,7 @@ mod procwatch;
 mod rules;
 mod service;
 mod spool;
+mod status;
 mod win;
 
 use std::collections::HashMap;
@@ -30,7 +31,6 @@ use config::Config;
 use procwatch::{Collected, Watcher};
 use spool::{Pending, Spool};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(2);
 const DNS_EVERY: Duration = Duration::from_secs(300);
 
@@ -54,7 +54,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     }
     Report {
         protocol: PROTOCOL,
-        agent_version: VERSION.into(),
+        agent_version: proto::version(),
         hostname: win::hostname(),
         domain: win::dns_domain(),
         os: win::os_version(),
@@ -230,6 +230,16 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         state.give_back(saved.current);
     }
 
+    let status_path = status::path_next_to(&opts.spool);
+    let mut health = status::AgentStatus {
+        version: proto::version(),
+        pid: std::process::id(),
+        started_at: now(),
+        server: (opts.config)().server,
+        ..Default::default()
+    };
+    let _ = status::save(&status_path, &health);
+
     let watcher_stop = Arc::new(AtomicBool::new(false));
     let (watcher_done_tx, watcher_done) = channel::<()>();
     if opts.sensors {
@@ -239,6 +249,7 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         std::thread::spawn(move || {
             let mut w = Watcher::new();
             w.verbose = verbose;
+            status::set_collector(if w.uses_etw() { status::COLLECTOR_ETW } else { status::COLLECTOR_SNAPSHOT });
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let dt = last.elapsed().as_secs().clamp(1, 10);
@@ -298,11 +309,18 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
             };
             if let Some(result) = result {
                 let f = inflight.take().unwrap();
-                let interval = (opts.config)().interval_min * 60;
+                let cfg = (opts.config)();
+                let interval = cfg.interval_min * 60;
+                health.last_attempt = now();
+                health.server = cfg.server;
+                health.collector = status::collector();
                 match result {
                     Ok(d) => {
                         log!("report odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
                         failures = 0;
+                        health.last_ok = now();
+                        health.last_error.clear();
+                        health.failures = 0;
                         let was_retry = state.unsent.take().is_some();
                         if spooled {
                             state.persist(&opts.spool);
@@ -320,10 +338,14 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                         state.persist(&opts.spool);
                         spooled = true;
                         failures += 1;
+                        health.last_error = e.chars().take(300).collect();
+                        health.failures = failures;
                         let backoff = (60u64 << failures.min(5)).min(interval);
                         next_report = Instant::now() + Duration::from_secs(backoff);
                     }
                 }
+                health.pending_events = state.unsent.as_ref().map_or(0, |u| u.activity.len());
+                let _ = status::save(&status_path, &health);
             }
         }
         std::thread::sleep(POLL);
@@ -353,6 +375,74 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     }
     // Writes the backlog, or removes the spool when everything was delivered.
     state.persist(&opts.spool);
+    health.pid = 0;
+    health.collector = status::collector();
+    let _ = status::save(&status_path, &health);
+}
+
+/// Ask the server's public /health endpoint for its version (no token involved).
+fn server_health(server: &str) -> Result<String, String> {
+    let url = format!("{}/health", server.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(0).build();
+    let body = agent.get(&url).call().map_err(|e| format!("{e}"))?.into_string().map_err(|e| e.to_string())?;
+    Ok(serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "odpovídá (starší server bez verze)".into()))
+}
+
+fn print_status() -> i32 {
+    let cfg = Config::load();
+    let now = now();
+    let mut problems = Vec::new();
+    println!("AI Observatory agent {}", proto::version());
+    println!("  služba:        {}", service::status());
+    println!("  server:        {}", if cfg.server.is_empty() { "(nenastaven)" } else { &cfg.server });
+    println!("  token:         {}", if cfg.token.is_empty() { "(nenastaven)" } else { "nastaven" });
+    println!("  interval:      {} min", cfg.interval_min);
+    if cfg.server.is_empty() || cfg.token.is_empty() {
+        problems.push("chybí ServerUrl nebo Token v HKLM\\SOFTWARE\\AIObservatory");
+    }
+    match status::load(&status::path_next_to(&spool::default_path())) {
+        Some(h) => {
+            let running = if h.pid != 0 { format!("běží (PID {})", h.pid) } else { "zastaven".into() };
+            println!("  běh agenta:    {running}, verze {}, spuštěn {}", h.version, status::age(h.started_at, now));
+            println!("  procesy:       {}", status::collector_name(h.collector));
+            println!("  poslední pokus: {}", status::age(h.last_attempt, now));
+            println!("  poslední OK:   {}", status::age(h.last_ok, now));
+            if !h.last_error.is_empty() {
+                println!("  poslední chyba: {} (neúspěchů po sobě: {})", h.last_error, h.failures);
+                problems.push("poslední odeslání selhalo");
+            }
+            if h.pending_events > 0 {
+                println!("  čeká k odeslání: {} událostí", h.pending_events);
+            }
+            if h.version != proto::version() {
+                println!("  pozor: běžící služba má jinou verzi než tento program ({})", proto::version());
+            }
+            if h.collector == status::COLLECTOR_SNAPSHOT && h.pid != 0 {
+                problems.push("ETW nedostupné, krátké příkazy agentů mohou chybět");
+            }
+        }
+        None => println!("  běh agenta:    zatím žádný záznam (služba ještě neodeslala hlášení)"),
+    }
+    if !cfg.server.is_empty() {
+        match server_health(&cfg.server) {
+            Ok(v) => println!("  spojení:       server odpovídá, verze {v}"),
+            Err(e) => {
+                println!("  spojení:       NEDOSTUPNÝ ({e})");
+                problems.push("server není dostupný");
+            }
+        }
+    }
+    println!("  log:           {}", log::data_dir().join("agent.log").display());
+    if problems.is_empty() {
+        println!("\nVýsledek: v pořádku");
+        0
+    } else {
+        println!("\nVýsledek: {}", problems.join("; "));
+        1
+    }
 }
 
 fn usage_text() -> &'static str {
@@ -362,7 +452,7 @@ Použití:
   ao-agent install --server http://SERVER:8080 --token TOKEN [--interval 15]
                      nainstaluje službu (spusťte jako správce, GPO startup skript)
   ao-agent uninstall [--purge]   odstraní službu (a s --purge i konfiguraci a logy)
-  ao-agent status                stav služby a konfigurace
+  ao-agent status                diagnostika: služba, verze, poslední odeslání, ETW, spojení
   ao-agent scan                  jednorázový sken, vypíše JSON (nic neodesílá)
   ao-agent send [--server URL --token T]
                                  jednorázový sken a odeslání
@@ -387,7 +477,7 @@ fn main() {
             let mut cfg = Config::load();
             match cfg.apply_flags(rest).and_then(|_| service::install(&cfg)) {
                 Ok(msg) => {
-                    println!("AI Observatory agent {VERSION}: {msg}");
+                    println!("AI Observatory agent {}: {msg}", proto::version());
                     0
                 }
                 Err(e) => {
@@ -406,16 +496,7 @@ fn main() {
                 1
             }
         },
-        "status" => {
-            let cfg = Config::load();
-            println!("verze:    {VERSION}");
-            println!("služba:   {}", service::status());
-            println!("server:   {}", if cfg.server.is_empty() { "(nenastaven)" } else { &cfg.server });
-            println!("token:    {}", if cfg.token.is_empty() { "(nenastaven)" } else { "nastaven" });
-            println!("interval: {} min", cfg.interval_min);
-            println!("log:      {}", log::data_dir().join("agent.log").display());
-            0
-        }
+        "status" => print_status(),
         "scan" => {
             let mut web = HashMap::new();
             dns::sample(&mut web);
@@ -463,7 +544,7 @@ fn main() {
             0
         }
         "version" | "--version" | "-V" => {
-            println!("{VERSION}");
+            println!("{}", proto::version());
             0
         }
         _ => {

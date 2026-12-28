@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
 
+/// Build identity set by build.sh / build.ps1 (`<commit>[-dirty].<UTC time>`), "dev" otherwise.
+pub const BUILD: &str = match option_env!("AO_BUILD") {
+    Some(b) => b,
+    None => "dev",
+};
+
+/// Version shown on the dashboard and in `ao-agent status`, e.g. "3.0.0-alpha.1+4af634e.20261228T1912".
+pub fn version() -> String {
+    format!("{}+{}", env!("CARGO_PKG_VERSION"), BUILD)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {

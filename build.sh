@@ -8,9 +8,19 @@ case "$(uname -s)" in
 esac
 task=${1:-server}
 case "$task" in
-    server|install|test) ;;
-    *) echo "Použití: bash build.sh [server|install [port]|test]" >&2; exit 2 ;;
+    server|install|update|test) ;;
+    *) echo "Použití: bash build.sh [server|install [port]|update|test]" >&2
+       echo "  update = git pull + sestavení + instalace; data, hesla a port zůstanou" >&2
+       exit 2 ;;
 esac
+if [[ "$task" = update ]]; then
+    if [[ -d .git ]] || git rev-parse --git-dir >/dev/null 2>&1; then
+        git pull --ff-only
+    else
+        echo "Nejde o git checkout, přeskakuji git pull." >&2
+    fi
+    task=install
+fi
 port=${2:-8080}
 if [[ "$task" = install ]] && { [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); }; then
     echo "Port musí být číslo od 1 do 65535." >&2
@@ -24,7 +34,8 @@ fi
 admin=()
 if (( EUID != 0 )); then admin=(sudo); fi
 packages=(build-essential ca-certificates curl)
-if [[ "$task" != test ]]; then packages+=(musl-tools); fi
+# mingw-w64 builds the Windows agent here, so one Debian checkout produces both programs.
+if [[ "$task" != test ]]; then packages+=(musl-tools gcc-mingw-w64-x86-64); fi
 missing=()
 for package in "${packages[@]}"; do
     if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]]; then
@@ -48,6 +59,14 @@ if ! rustup toolchain list | grep -q '^stable-'; then
     rustup toolchain install stable --profile minimal
 fi
 export RUSTUP_TOOLCHAIN=stable
+# Build identity shown in the dashboard and in `ao-agent status`.
+if build=$(git rev-parse --short HEAD 2>/dev/null); then
+    git diff --quiet HEAD 2>/dev/null || build="$build-dirty"
+else
+    build=src
+fi
+export AO_BUILD="$build.$(date -u +%Y%m%dT%H%M)"
+echo "Sestavuji verzi $AO_BUILD"
 if [[ "$task" = test ]]; then
     exec cargo test --locked -p ao-server -p ao-proto
 fi
@@ -57,12 +76,26 @@ if ! rustup target list --installed | grep -Fxq "$target"; then
     rustup target add "$target"
 fi
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --locked --release -p ao-server --target "$target"
+rm -rf release/debian
 mkdir -p release/debian
 install -m 755 "target/$target/release/ao-server" deploy/debian/{install,uninstall}.sh release/debian/
 install -m 644 deploy/debian/ai-observatory.service release/debian/
-tar -C release -czf release/ai-observatory-server-debian.tar.gz --owner=0 --group=0 \
-    debian/{ao-server,install.sh,uninstall.sh,ai-observatory.service}
-echo "Vytvořen release/ai-observatory-server-debian.tar.gz"
+
+# The Windows agent is optional for the server: a failure is reported, not fatal.
+wintarget=x86_64-pc-windows-gnu
+agent_ok=0
+if rustup target list --installed | grep -Fxq "$wintarget" || rustup target add "$wintarget"; then
+    if CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+        cargo build --locked --release -p ao-agent --target "$wintarget"; then
+        mkdir -p release/debian/agent
+        install -m 644 "target/$wintarget/release/ao-agent.exe" deploy/gpo/{Install,Uninstall}-AOAgent.ps1 release/debian/agent/
+        printf '%s\n' "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)+$AO_BUILD" > release/debian/agent/ao-agent.version
+        agent_ok=1
+    fi
+fi
+(( agent_ok )) || echo "UPOZORNĚNÍ: agenta pro Windows se nepodařilo sestavit, server se nainstaluje bez něj." >&2
+tar -C release -czf release/ai-observatory-server-debian.tar.gz --owner=0 --group=0 debian
+echo "Vytvořen release/ai-observatory-server-debian.tar.gz ($AO_BUILD)"
 if [[ "$task" = install ]]; then
     exec "${admin[@]}" bash "$PWD/release/debian/install.sh" "$port"
 fi
