@@ -191,7 +191,7 @@ pub static FINDINGS: &[Advice] = &[
         "Claude Code je přesměrován na jiný API endpoint",
         "Proměnná `ANTHROPIC_BASE_URL` posílá veškerou komunikaci agenta, tedy prompty, obsah souborů a výstupy příkazů, na jinou adresu než k Anthropicu. \
          Může jít o schválenou firemní bránu, ale také o neověřenou proxy nebo službu třetí strany, kam odcházejí firemní data.",
-        "Ověřte, zda je adresa ve `Finding.detail` schválená brána. Pokud ano, nastavte ji ve spravovaném nastavení (`env`), aby ji uživatel nemohl změnit, \
+        "Ověřte, zda adresa uvedená v nálezu patří schválené firemní bráně. Pokud ano, nastavte ji ve spravovaném nastavení (`env`), aby ji uživatel nemohl změnit, \
          a riziko přijměte s poznámkou. Pokud ne, odstraňte `env.ANTHROPIC_BASE_URL` z nastavení uživatele a adresu zablokujte na proxy nebo firewallu.",
         r#"{
   "env": {
