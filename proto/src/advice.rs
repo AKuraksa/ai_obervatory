@@ -1,0 +1,631 @@
+//! Czech explanations and remediation for every finding code and tag the
+//! agent produces (WP-08). Static data for the dashboard; it does not change
+//! the report format.
+//!
+//! Three tables, looked up by the value the report carries:
+//! - `FINDINGS` by `Finding.code`,
+//! - `COMMAND_TAGS` by a tag in `Activity.tags` (commands spawned by agents),
+//! - `MCP_TAGS` by a tag in `McpServer.tags`.
+//!
+//! The agent has a test that fails when it can produce a code or tag without
+//! an entry here. Texts are written for the IT administrator: what the setting
+//! means, why it matters for the company network and how to fix it centrally.
+
+/// Explanation and remediation of one finding code or tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Advice {
+    /// `Finding.code` or the tag, e.g. "claude.bypass-permissions" or "network-scan".
+    pub key: &'static str,
+    /// Short Czech name for headings and table cells.
+    pub title: &'static str,
+    /// Why it is a risk (or, for a control, why it is good), 2–3 sentences.
+    pub why: &'static str,
+    /// How to fix it: managed settings, policy, GPO or registry.
+    pub fix: &'static str,
+    /// Configuration sample to show as preformatted text; empty when none fits.
+    pub example: &'static str,
+    /// A positive control (a policy is in place), not a risk to accept or resolve.
+    pub control: bool,
+}
+
+const fn risk(key: &'static str, title: &'static str, why: &'static str, fix: &'static str, example: &'static str) -> Advice {
+    Advice { key, title, why, fix, example, control: false }
+}
+
+const fn control(key: &'static str, title: &'static str, why: &'static str, fix: &'static str, example: &'static str) -> Advice {
+    Advice { key, title, why, fix, example, control: true }
+}
+
+pub fn finding(code: &str) -> Option<&'static Advice> {
+    FINDINGS.iter().find(|a| a.key == code)
+}
+
+pub fn command_tag(tag: &str) -> Option<&'static Advice> {
+    COMMAND_TAGS.iter().find(|a| a.key == tag)
+}
+
+pub fn mcp_tag(tag: &str) -> Option<&'static Advice> {
+    MCP_TAGS.iter().find(|a| a.key == tag)
+}
+
+// Samples reused in several entries are spelled out in each, so every entry
+// reads on its own on the finding detail page.
+
+pub static FINDINGS: &[Advice] = &[
+    // ------------------------------------------------------------ Claude Code
+    risk(
+        "claude.bypass-permissions",
+        "Claude Code bez potvrzování",
+        "Výchozí režim `bypassPermissions` znamená, že Claude Code spouští příkazy, mění soubory a volá MCP nástroje bez jakéhokoli dotazu. \
+         Agent tak pod účtem uživatele může prohledávat síť, číst sdílené disky nebo spouštět skripty, aniž by to uživatel viděl. \
+         Stačí jeden podvržený pokyn v souboru nebo na webové stránce (prompt injection).",
+        "Zakažte režim centrálně ve spravovaném nastavení Claude Code. Soubor `C:\\Program Files\\ClaudeCode\\managed-settings.json` rozdejte přes GPO \
+         (Předvolby počítače → Soubory) nebo vložte stejný JSON do registru `HKLM\\SOFTWARE\\Policies\\ClaudeCode`, hodnota `Settings` (REG_SZ). \
+         Spravované nastavení má přednost před nastavením uživatele. Potom u uživatele odstraňte `defaultMode` ze `%USERPROFILE%\\.claude\\settings.json`.",
+        r#"{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "defaultMode": "default"
+  }
+}"#,
+    ),
+    risk(
+        "claude.accept-edits",
+        "Claude Code přijímá úpravy souborů sám",
+        "Režim `acceptEdits` dovolí agentovi měnit soubory v projektu bez potvrzení. Příkazy se stále schvalují, takže riziko je menší, \
+         ale chybná nebo podvržená úprava (např. skriptu nebo konfigurace) se dostane na disk bez kontroly člověka.",
+        "Pro běžné stanice nastavte ve spravovaném nastavení výchozí režim `default`. U vývojářů, kteří s režimem pracují vědomě a používají verzování, \
+         může jít o přijatelné riziko: přijměte ho s poznámkou.",
+        r#"{
+  "permissions": {
+    "defaultMode": "default"
+  }
+}"#,
+    ),
+    control(
+        "claude.bypass-disabled",
+        "Claude Code: režim bez potvrzování zakázán",
+        "Na stanici je nastaveno `disableBypassPermissionsMode: \"disable\"`. Režim bez potvrzování ani přepínač `--dangerously-skip-permissions` nejde zapnout. \
+         Je to žádoucí stav.",
+        "Není co napravit. Ověřte, že nastavení pochází ze spravovaného souboru nebo z registru, ne jen z profilu uživatele, který si ho může sám změnit.",
+        "",
+    ),
+    risk(
+        "claude.allow-any-shell",
+        "Claude Code smí spouštět libovolné příkazy",
+        "Pravidlo jako `Bash(*)` nebo `PowerShell(*)` v seznamu `allow` znamená, že agent spustí jakýkoli příkaz bez ptaní. \
+         Fakticky jde o stejné riziko jako režim bez potvrzování: průzkum sítě, stahování a spouštění skriptů, práce s přihlašovacími údaji.",
+        "Odstraňte pravidlo z `permissions.allow` (v `%USERPROFILE%\\.claude\\settings.json`, v projektu nebo v `allowedTools` v `.claude.json`). \
+         Centrálně zapněte `allowManagedPermissionRulesOnly`: pak platí jen pravidla ze spravovaného nastavení a povolené příkazy určujete vy. \
+         Pravidla `deny` nejsou bezpečnostní hranice (obejde je např. `sh -c`), proto je vhodnější omezit `allow` než spoléhat na `deny`.",
+        r#"{
+  "allowManagedPermissionRulesOnly": true,
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "allow": ["Bash(git status *)", "Bash(git diff *)", "Bash(npm test *)"]
+  }
+}"#,
+    ),
+    risk(
+        "claude.allow-network-command",
+        "Claude Code má trvale povolený síťový příkaz",
+        "V seznamu `allow` je pravidlo pro síťový nástroj (např. `Bash(nmap *)`, `ssh`, `curl`, `ping`). Agent ho smí spouštět bez ptaní s libovolnými cíli, \
+         takže může skenovat firemní síť nebo se připojovat k dalším strojům, aniž by o tom uživatel věděl.",
+        "Pravidlo odstraňte. Když vývojář síťový nástroj opravdu potřebuje, ať ho agent spouští s potvrzením. \
+         Centrálně lze přidat `deny` pravidla do spravovaného nastavení a zapnout `allowManagedPermissionRulesOnly`.",
+        r#"{
+  "allowManagedPermissionRulesOnly": true,
+  "permissions": {
+    "deny": ["Bash(nmap *)", "Bash(ssh *)", "Bash(arp *)", "PowerShell(Test-NetConnection *)"]
+  }
+}"#,
+    ),
+    risk(
+        "claude.allow-mcp-all",
+        "Claude Code volá všechny nástroje MCP serveru bez ptaní",
+        "Pravidlo `mcp__server` nebo `mcp__server__*` povolí všechny nástroje daného MCP serveru, včetně těch, které server přidá v nové verzi. \
+         Pokud server umí zapisovat, mazat nebo spouštět příkazy, děje se to bez kontroly uživatele.",
+        "Povolte jen jednotlivé nástroje, které jsou bezpečné (např. `mcp__github__get_issue`), ne celý server. \
+         Které MCP servery smí běžet, určíte ve spravovaném nastavení klíči `allowedMcpServers` a `allowManagedMcpServersOnly`.",
+        r#"{
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    { "serverName": "github" }
+  ]
+}"#,
+    ),
+    risk(
+        "claude.broad-directory",
+        "Claude Code má přístup k celému disku nebo profilu",
+        "V `additionalDirectories` je kořen disku, `C:\\Users` nebo celý uživatelský profil. Agent pak čte a podle oprávnění i mění soubory mimo projekt, \
+         včetně dokumentů, klíčů SSH, konfigurací jiných aplikací a připojených síťových disků.",
+        "Odstraňte položku z `permissions.additionalDirectories` a přidávejte jen konkrétní složky projektu. \
+         Ve spravovaném nastavení lze pomocí `allowManagedPermissionRulesOnly` zakázat, aby si uživatelé rozsah sami rozšiřovali.",
+        r#"{
+  "permissions": {
+    "additionalDirectories": ["D:\\projekty\\web"]
+  }
+}"#,
+    ),
+    risk(
+        "claude.dangerous-mode-accepted",
+        "Uživatel potvrdil režim --dangerously-skip-permissions",
+        "Claude Code zapíše `skipDangerousModePermissionPrompt: true`, když uživatel jednou odsouhlasí varování k přepínači `--dangerously-skip-permissions`. \
+         Znamená to, že uživatel agenta v režimu bez jakéhokoli potvrzování alespoň jednou spustil a příště už varování neuvidí.",
+        "Zakažte režim spravovaným nastavením (`disableBypassPermissionsMode`), pak přepínač nefunguje, i když je varování potvrzené. \
+         Hodnotu z `%USERPROFILE%\\.claude\\settings.json` můžete odstranit. S uživatelem proberte, k čemu režim používal.",
+        r#"{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable"
+  }
+}"#,
+    ),
+    risk(
+        "claude.all-project-mcp",
+        "Claude Code povoluje MCP servery z cizích repozitářů",
+        "`enableAllProjectMcpServers: true` znamená, že se bez dotazu spustí každý MCP server definovaný v souboru `.mcp.json` v otevřeném repozitáři. \
+         Stažený cizí projekt tak může na stanici spustit libovolný program pod účtem uživatele.",
+        "Odstraňte `enableAllProjectMcpServers` z nastavení. Konkrétní schválené servery lze povolit přes `enabledMcpjsonServers`. \
+         Centrálně omezte povolené servery klíči `allowedMcpServers` a `allowManagedMcpServersOnly` ve spravovaném nastavení.",
+        r#"{
+  "enableAllProjectMcpServers": false,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    { "serverName": "github" }
+  ]
+}"#,
+    ),
+    risk(
+        "claude.hooks",
+        "Claude Code má nastavené hooky",
+        "Hooky jsou příkazy, které Claude Code spouští automaticky při událostech (před nástrojem, po úpravě souboru, při startu). \
+         Většinou jde o formátování nebo testy, ale hook může spustit cokoli a podvržený hook v projektu se spustí bez dotazu.",
+        "Zkontrolujte, co hooky dělají (sekce `hooks` v uvedeném souboru). Pokud mají běžet jen firemní hooky, \
+         zapněte ve spravovaném nastavení `allowManagedHooksOnly`. Hooky lze vypnout úplně klíčem `disableAllHooks`.",
+        r#"{
+  "allowManagedHooksOnly": true
+}"#,
+    ),
+    risk(
+        "claude.custom-endpoint",
+        "Claude Code je přesměrován na jiný API endpoint",
+        "Proměnná `ANTHROPIC_BASE_URL` posílá veškerou komunikaci agenta, tedy prompty, obsah souborů a výstupy příkazů, na jinou adresu než k Anthropicu. \
+         Může jít o schválenou firemní bránu, ale také o neověřenou proxy nebo službu třetí strany, kam odcházejí firemní data.",
+        "Ověřte, zda adresa uvedená v nálezu patří schválené firemní bráně. Pokud ano, nastavte ji ve spravovaném nastavení (`env`), aby ji uživatel nemohl změnit, \
+         a riziko přijměte s poznámkou. Pokud ne, odstraňte `env.ANTHROPIC_BASE_URL` z nastavení uživatele a adresu zablokujte na proxy nebo firewallu.",
+        r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://ai-gateway.firma.local"
+  }
+}"#,
+    ),
+    control(
+        "claude.managed-policy",
+        "Claude Code: nasazena firemní politika",
+        "Na stanici je spravované nastavení Claude Code (`managed-settings.json`). Má přednost před nastavením uživatele a projektu, \
+         takže v něm určená omezení platí. Je to žádoucí stav.",
+        "Není co napravit. Claude Code čte jen `C:\\Program Files\\ClaudeCode\\managed-settings.json` (nebo registr `HKLM\\SOFTWARE\\Policies\\ClaudeCode`, hodnota `Settings`). \
+         Starou cestu `C:\\ProgramData\\ClaudeCode\\managed-settings.json` už nečte. Pokud nález ukazuje na ni, soubor přesuňte.",
+        "",
+    ),
+    // ------------------------------------------------------------ Codex
+    risk(
+        "codex.yolo",
+        "Codex: plný přístup k systému a nikdy se neptá",
+        "Kombinace `sandbox_mode = \"danger-full-access\"` a `approval_policy = \"never\"` vypíná sandbox i schvalování. \
+         Codex pak spouští jakékoli příkazy s plnými právy uživatele, včetně přístupu do sítě, a nikoho se neptá. Je to nejrizikovější nastavení Codexu.",
+        "Omezte povolené režimy centrálně souborem `C:\\ProgramData\\OpenAI\\Codex\\requirements.toml` (rozdejte přes GPO, zápis jen pro správce). \
+         Codex pak nepovolí `never` ani `danger-full-access`, ani z příkazové řádky (`--yolo`). U novějších verzí Codexu dokumentace doporučuje \
+         `allowed_permission_profiles`, ověřte podle nasazené verze. V `%USERPROFILE%\\.codex\\config.toml` uživatele hodnoty odstraňte.",
+        r#"# C:\ProgramData\OpenAI\Codex\requirements.toml
+allowed_approval_policies = ["untrusted", "on-request"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    ),
+    risk(
+        "codex.full-access",
+        "Codex: vypnutý sandbox",
+        "`sandbox_mode = \"danger-full-access\"` vypíná sandbox. Příkazy, které uživatel schválí, běží bez omezení přístupu k disku a síti. \
+         Jedno nepozorné schválení stačí k tomu, aby agent zasáhl mimo projekt.",
+        "Povolte jen režimy se sandboxem přes `C:\\ProgramData\\OpenAI\\Codex\\requirements.toml` a v `config.toml` uživatele nastavte `workspace-write`.",
+        r#"# C:\ProgramData\OpenAI\Codex\requirements.toml
+allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    ),
+    risk(
+        "codex.never-ask",
+        "Codex: nikdy nežádá o schválení",
+        "`approval_policy = \"never\"` znamená, že Codex nikdy nepožádá o schválení příkazu. Sandbox zůstává zapnutý, ale cokoli, co sandbox dovolí, \
+         proběhne bez vědomí uživatele, a při selhání v sandboxu se uživatel nedozví, co agent zkoušel.",
+        "Povolte jen politiky se schvalováním v `C:\\ProgramData\\OpenAI\\Codex\\requirements.toml` a v `config.toml` uživatele nastavte `on-request`.",
+        r#"# C:\ProgramData\OpenAI\Codex\requirements.toml
+allowed_approval_policies = ["untrusted", "on-request"]"#,
+    ),
+    risk(
+        "codex.network",
+        "Codex: sandbox má přístup do sítě",
+        "`sandbox_workspace_write.network_access = true` povolí příkazům v sandboxu síť. Agent tak může bez schválení stahovat skripty, \
+         posílat data ven nebo zkoumat stroje ve firemní síti.",
+        "Odstraňte `network_access = true` ze sekce `[sandbox_workspace_write]` v `%USERPROFILE%\\.codex\\config.toml`. \
+         Kde síť potřeba je (instalace balíčků), ať ji uživatel schvaluje u jednotlivých příkazů. Odchozí provoz stanic omezte proxy.",
+        r#"# %USERPROFILE%\.codex\config.toml
+[sandbox_workspace_write]
+network_access = false"#,
+    ),
+    // ------------------------------------------------------------ Gemini CLI
+    risk(
+        "gemini.yolo",
+        "Gemini CLI v režimu YOLO",
+        "`approvalMode = \"yolo\"` znamená, že Gemini CLI provádí všechny nástroje, včetně příkazů v shellu a zápisu souborů, bez potvrzení. \
+         Agent tak pod účtem uživatele může dělat cokoli, k čemu ho přiměje zadání nebo podvržený obsah.",
+        "Režim zakažte systémovým nastavením `C:\\ProgramData\\gemini-cli\\settings.json` (má přednost před nastavením uživatele) s klíčem `security.disableYoloMode`. \
+         Podle návodů pro správu stanic Gemini CLI na Windows soubor přeskočí, pokud do něj nebo do nadřazené složky mohou zapisovat běžní uživatelé. Složce `C:\\ProgramData\\gemini-cli` proto nastavte ACL jen pro správce.",
+        r#"{
+  "security": {
+    "disableYoloMode": true
+  }
+}"#,
+    ),
+    risk(
+        "gemini.auto-accept",
+        "Gemini CLI automaticky přijímá „bezpečné“ akce",
+        "`autoAccept = true` nechá Gemini CLI provádět bez potvrzení nástroje, které sám považuje za bezpečné (hlavně čtení). \
+         Riziko je nižší než u YOLO, ale o tom, co je bezpečné, rozhoduje agent, ne uživatel.",
+        "Pro běžné stanice nastavte v systémovém nastavení `C:\\ProgramData\\gemini-cli\\settings.json` hodnotu `tools.autoAccept` na `false` \
+         (složka jen pro zápis správců). U zkušených vývojářů lze riziko přijmout.",
+        r#"{
+  "tools": {
+    "autoAccept": false
+  }
+}"#,
+    ),
+    // ------------------------------------------------------------ VS Code family
+    risk(
+        "editor.auto-approve-tools",
+        "Agent v editoru spouští nástroje bez potvrzení",
+        "Nastavení `chat.tools.autoApprove` (nebo obdoba pro Copilot) povolí agentovi v editoru volat všechny nástroje, včetně terminálu a MCP serverů, bez dotazu. \
+         Odpovídá to režimu bez potvrzování v CLI agentech.",
+        "Ve VS Code nastavte firemní politiku `ChatToolsAutoApprove` na 0: šablona ADMX pro VS Code v GPO (Šablony pro správu → Visual Studio Code → Chat) \
+         nebo registr `HKLM\\SOFTWARE\\Policies\\Microsoft\\VSCode`, DWORD `ChatToolsAutoApprove` = 0. Politika přebije nastavení uživatele. \
+         Cursor, Windsurf a další forky politiky VS Code nečtou, tam nastavení odstraňte ručně nebo přes administraci jejich týmového účtu.",
+        r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\VSCode" /v ChatToolsAutoApprove /t REG_DWORD /d 0 /f"#,
+    ),
+    risk(
+        "editor.terminal-any",
+        "Agent v editoru smí v terminálu cokoli",
+        "Seznam automaticky schválených příkazů terminálu obsahuje zástupný znak (`*` nebo regulární výraz `/.*/`). \
+         Agent v editoru tak spustí v terminálu libovolný příkaz bez ptaní, i síťový průzkum nebo stažení a spuštění skriptu.",
+        "Odstraňte zástupnou položku z `chat.tools.terminal.autoApprove` v `settings.json` uživatele a nechte jen konkrétní neškodné příkazy. \
+         Úplně vypnout automatické schvalování terminálu lze nastavením `chat.tools.terminal.enableAutoApprove` na `false`. \
+         Odpovídající politiku VS Code ověřte v aktuální šabloně ADMX (VS Code → Chat), ne každé nastavení má politiku.",
+        r#"// %APPDATA%\Code\User\settings.json
+"chat.tools.terminal.enableAutoApprove": false"#,
+    ),
+    risk(
+        "editor.terminal-network",
+        "Agent v editoru má bez ptaní povolené síťové příkazy",
+        "Mezi automaticky schválenými příkazy terminálu je síťový nástroj (`ssh`, `curl`, `ping`, `nmap` a podobně). \
+         Agent ho spustí bez potvrzení s libovolným cílem, takže může zkoumat firemní síť nebo posílat data ven.",
+        "Síťové příkazy ze seznamu `chat.tools.terminal.autoApprove` odstraňte, ať je uživatel schvaluje jednotlivě. \
+         Kde to nejde, vypněte automatické schvalování terminálu (`chat.tools.terminal.enableAutoApprove: false`).",
+        r#"// %APPDATA%\Code\User\settings.json
+"chat.tools.terminal.autoApprove": {
+  "git status": true,
+  "npm test": true
+}"#,
+    ),
+    risk(
+        "cursor.yolo",
+        "Cursor v režimu YOLO",
+        "YOLO režim (auto-run) v Cursoru spouští příkazy agenta v terminálu bez potvrzení. \
+         Agent tak pod účtem uživatele provádí cokoli, k čemu ho přiměje zadání nebo podvržený obsah v projektu.",
+        "V Cursoru vypněte auto-run v nastavení agenta (Settings → Agents, položka Auto-Run). U týmových licencí Cursor Business lze auto-run \
+         omezit v administraci týmu, ověřte podle aktuální nabídky. Cursor nečte politiky VS Code z registru.",
+        "",
+    ),
+    // ------------------------------------------------------------ MCP
+    risk(
+        "mcp.risky-server",
+        "MCP server s citlivými schopnostmi",
+        "AI klient má nastavený MCP server, který podle názvu, příkazu nebo argumentů umí např. spouštět příkazy, pracovat se sítí, \
+         vzdáleně se připojovat nebo číst celý disk (schopnosti jsou ve štítcích). MCP server běží pod účtem uživatele a agent ho volá podle obsahu konverzace. \
+         Pokud jsou nástroje schvalované automaticky, děje se to bez vědomí uživatele.",
+        "Posuďte, zda je server potřeba a odkud pochází. Nepotřebný odstraňte z konfigurace klienta, uvedené ve zdroji nálezu. \
+         U Claude Code povolte jen schválené servery ve spravovaném nastavení (`allowedMcpServers`, `allowManagedMcpServersOnly`) nebo je rozdejte v `C:\\Program Files\\ClaudeCode\\managed-mcp.json`. \
+         Ve VS Code lze přístup k MCP omezit politikou `ChatMCP`. Automatické schvalování (`autoApprove`, `alwaysAllow`, `trust`) u serverů s příkazy a sítí vypněte.",
+        r#"{
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    { "serverName": "github" }
+  ],
+  "deniedMcpServers": [
+    { "serverCommand": ["docker", "run", "kali-mcp"] }
+  ]
+}"#,
+    ),
+    // ------------------------------------------------------------ local models
+    risk(
+        "ollama.lan-exposed",
+        "Ollama naslouchá na celé síti",
+        "`OLLAMA_HOST` je nastaveno na `0.0.0.0` (nebo `[::]`), takže API Ollamy přijímá spojení z celé sítě, ne jen z této stanice. \
+         API nemá žádné přihlášení: kdokoli v síti může používat výkon stanice, stahovat a mazat modely a zjistit, jaké modely se používají.",
+        "Odstraňte proměnnou `OLLAMA_HOST` nebo ji nastavte na `127.0.0.1:11434` (proměnné prostředí uživatele i systému) a restartujte Ollamu. \
+         Příchozí spojení na port 11434 zablokujte ve Windows Firewallu přes GPO. Pokud má Ollama sloužit jako sdílený server, \
+         patří na server za reverzní proxy s přihlášením, ne na pracovní stanici.",
+        r#"setx OLLAMA_HOST 127.0.0.1:11434
+netsh advfirewall firewall add rule name="Block Ollama inbound" dir=in action=block protocol=TCP localport=11434"#,
+    ),
+];
+
+pub static COMMAND_TAGS: &[Advice] = &[
+    risk(
+        "dangerous-mode",
+        "Agent spuštěn v režimu bez potvrzování",
+        "AI agent byl spuštěn s přepínačem, který vypíná potvrzování nebo sandbox (`--dangerously-skip-permissions`, `--yolo`, \
+         `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, `--allow-all-tools` a podobně). Po dobu běhu agent provádí příkazy bez kontroly uživatele.",
+        "Zakažte režim centrálně: Claude Code `permissions.disableBypassPermissionsMode: \"disable\"` v `C:\\Program Files\\ClaudeCode\\managed-settings.json`, \
+         Codex `allowed_approval_policies` a `allowed_sandbox_modes` v `C:\\ProgramData\\OpenAI\\Codex\\requirements.toml`, \
+         Gemini CLI `security.disableYoloMode` v `C:\\ProgramData\\gemini-cli\\settings.json`. Přepínač pak nefunguje.",
+        r#"{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable"
+  }
+}"#,
+    ),
+    risk(
+        "network-scan",
+        "Průzkum sítě",
+        "Agent spustil příkaz, který zjišťuje stroje nebo otevřené porty v síti (`nmap`, `arp -a`, `Test-NetConnection`, smyčka přes adresy a podobně). \
+         Na běžné stanici k tomu není důvod a stejně začíná útočník, který ovládl agenta. Je to přesně ten případ, kvůli kterému sledování vzniklo.",
+        "Zjistěte s uživatelem, k čemu průzkum sloužil (příkaz a řetězec procesů jsou v záznamu). Zkontrolujte nastavení agenta na stanici (nálezy typu „bez potvrzování“). \
+         Preventivně: zakažte automatické schvalování, síťové nástroje dejte do `deny` ve spravovaném nastavení a skenery (nmap apod.) blokujte AppLockerem nebo WDAC mimo stanice správců.",
+        "",
+    ),
+    risk(
+        "ad-recon",
+        "Průzkum Active Directory",
+        "Agent spustil příkaz, který vypisuje uživatele, skupiny, počítače nebo důvěry domény (`Get-ADUser`, `net group`, `nltest`, `dsquery`, BloodHound). \
+         Tyto informace jsou mapou firmy pro útočníka a běžný uživatel ani jeho AI asistent je nepotřebuje.",
+        "Prověřte s uživatelem důvod. Nástroje RSAT a útočné nástroje (AdFind, SharpHound) omezte AppLockerem nebo WDAC jen na správce. \
+         Zvažte omezení anonymního a běžného čtení AD (např. skrytí citlivých atributů) a sledujte LDAP dotazy na řadičích domény.",
+        "",
+    ),
+    risk(
+        "remote-exec",
+        "Spouštění příkazů na jiném počítači",
+        "Agent spustil nástroj pro vzdálené ovládání jiného stroje (`psexec`, `Invoke-Command`, `Enter-PSSession`, `winrs`, `wmic /node`). \
+         AI agent, který ovládá další stroje, může chybu nebo útok rozšířit po síti.",
+        "Prověřte s uživatelem důvod a cíl. WinRM a vzdálené WMI povolte přes GPO jen ze stanic správců (Windows Firewall, skupiny Remote Management Users). \
+         PsExec a podobné nástroje blokujte AppLockerem nebo WDAC pro běžné uživatele.",
+        "",
+    ),
+    risk(
+        "credentials",
+        "Práce s přihlašovacími údaji",
+        "Agent spustil příkaz, který čte nebo vypisuje uložené přihlašovací údaje (`cmdkey`, Správce pověření, `reg save` registru SAM, výpis `lsass`, klíče SSH, uložená hesla prohlížeče). \
+         Získaná hesla a tokeny umožňují přístup k dalším systémům.",
+        "Považujte za bezpečnostní incident, dokud se neprokáže opak: prověřte stanici a zvažte změnu hesel dotčeného účtu. \
+         Preventivně zapněte Credential Guard a ochranu LSA (RunAsPPL) přes GPO a pravidla ASR v Defenderu proti krádeži pověření z LSASS.",
+        r#"reg add "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" /v RunAsPPL /t REG_DWORD /d 1 /f"#,
+    ),
+    risk(
+        "security-tamper",
+        "Zásah do zabezpečení stanice",
+        "Agent spustil příkaz, který mění nebo vypíná ochranu stanice (výjimky a vypnutí Defenderu, firewall, mazání protokolů událostí, stínové kopie, audit). \
+         Tím se snižuje schopnost incident odhalit i se z něj zotavit.",
+        "Okamžitě ověřte stav Defenderu a firewallu na stanici. Zapněte ochranu před neoprávněnými změnami (Tamper Protection) v Defenderu, \
+         výjimky Defenderu spravujte jen přes GPO nebo Intune a běžní uživatelé nemají mít práva správce.",
+        "",
+    ),
+    risk(
+        "encoded-exec",
+        "Spuštění zakódovaného nebo staženého kódu",
+        "Agent spustil PowerShell se zakódovaným příkazem (`-EncodedCommand`), `Invoke-Expression` nebo stažením a okamžitým spuštěním skriptu. \
+         Obsah příkazu tak není na první pohled vidět, a proto tuto techniku často používá malware.",
+        "Prověřte, co se spustilo (příkaz v záznamu, PowerShell protokol na stanici). Zapněte přes GPO protokolování bloků skriptů PowerShellu \
+         (Script Block Logging) a pravidla ASR v Defenderu proti zastřeným skriptům.",
+        r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f"#,
+    ),
+    risk(
+        "ssh",
+        "Připojení přes SSH",
+        "Agent spustil SSH, SCP nebo SFTP. Může jít o běžnou práci vývojáře (git přes SSH, nasazení na server), ale agent se tak dostává na další stroje \
+         s klíči a přístupy uživatele.",
+        "Ověřte, kam se agent připojuje a zda je to v roli uživatele běžné. Pokud ano, přijměte riziko s poznámkou. \
+         U Claude Code a dalších agentů nastavte, aby SSH příkazy vyžadovaly potvrzení (nepatří do `allow`).",
+        "",
+    ),
+    risk(
+        "network-probe",
+        "Zjišťování dostupnosti v síti",
+        "Agent spustil `ping`, `tracert`, `nslookup` nebo podobný příkaz. Jednotlivě jde často o diagnostiku, ale opakovaně a na různé adresy je to začátek průzkumu sítě.",
+        "Pokud jde o ojedinělé příkazy při ladění, riziko přijměte. Při mnoha cílech nebo opakování postupujte jako u průzkumu sítě \
+         a zkontrolujte, zda agent nemá vypnuté potvrzování.",
+        "",
+    ),
+    risk(
+        "privilege",
+        "Změna oprávnění nebo účtů",
+        "Agent spustil příkaz, který mění oprávnění souborů (`icacls`, `takeown`), lokální účty a skupiny (`net user`, `net localgroup`) nebo spouští něco jako správce (`runas`). \
+         Agent tak může získat nebo rozdat víc práv, než má mít.",
+        "Prověřte s uživatelem, co se měnilo. Běžní uživatelé nemají mít lokální práva správce (LAPS, Restricted Groups nebo Local Users and Groups v GPO). \
+         Změny lokálních skupin sledujte v protokolu zabezpečení (událost 4732).",
+        "",
+    ),
+    risk(
+        "download",
+        "Stahování z internetu",
+        "Agent stahoval soubor nebo volal webovou adresu (`curl`, `Invoke-WebRequest`, `certutil -urlcache`, `bitsadmin`). \
+         Běžně jde o balíčky nebo dokumentaci, ale stejným způsobem se stahuje a spouští škodlivý kód nebo se odesílají data ven.",
+        "Ověřte cílovou adresu v příkazu. Odchozí provoz stanic veďte přes proxy s kategorizací webů. \
+         `certutil` a `bitsadmin` ke stahování blokujte pravidly ASR nebo AppLockerem, protože je běžná práce nepotřebuje.",
+        "",
+    ),
+    risk(
+        "destructive",
+        "Mazání nebo přepis dat",
+        "Agent spustil příkaz, který hromadně maže nebo přepisuje data (`Remove-Item -Recurse`, `rm -rf`, `del /s`, `diskpart`, `format`). \
+         Chyba v cestě nebo podvržený pokyn může smazat projekt, dokumenty nebo obsah připojeného síťového disku.",
+        "Ověřte, zda nedošlo ke ztrátě dat, a zkontrolujte zálohy. U agentů vyžadujte potvrzení příkazů a mazací příkazy dejte do `deny`. \
+         Pro sdílené disky zapněte stínové kopie nebo verze souborů.",
+        "",
+    ),
+    risk(
+        "system-info",
+        "Zjišťování informací o stanici",
+        "Agent zjišťoval informace o systému, účtu nebo síťovém nastavení (`whoami`, `systeminfo`, `ipconfig`, `netstat`, `tasklist`). \
+         Samo o sobě to je nízké riziko a agenti to dělají běžně, ale je to i první krok průzkumu po ovládnutí stroje.",
+        "Obvykle není co napravit. Pozornost si zaslouží jen v kombinaci s dalšími štítky (průzkum sítě nebo AD, práce s přihlašovacími údaji) v krátkém čase.",
+        "",
+    ),
+    risk(
+        "shell",
+        "Spuštění příkazového řádku",
+        "Agent spustil shell (PowerShell, cmd, bash). To je běžný způsob, jak agenti pracují, a samo o sobě to riziko není. \
+         Záznam slouží k tomu, aby byl vidět celý řetězec od AI nástroje k příkazu.",
+        "Není co napravit. Rizikové jsou až konkrétní příkazy spuštěné z tohoto shellu, ty mají vlastní štítky.",
+        "",
+    ),
+];
+
+pub static MCP_TAGS: &[Advice] = &[
+    risk(
+        "shell",
+        "Spouští příkazy",
+        "MCP server umí spouštět příkazy v shellu nebo procesy. Agent tak přes něj může dělat cokoli, co smí uživatel, i když má sám příkazový řádek omezený.",
+        "Server nasazujte jen tam, kde je opravdu potřeba, a nikdy s automatickým schvalováním nástrojů. U Claude Code ho zakažte přes `deniedMcpServers` nebo povolte jen schválené servery.",
+        "",
+    ),
+    risk(
+        "network-scan",
+        "Průzkum sítě a útočné nástroje",
+        "Název nebo příkaz serveru ukazuje na skenování sítě nebo nástroje pro penetrační testy (nmap, Kali, Metasploit). \
+         Agent s takovým serverem umí na pokyn prozkoumat a napadnout firemní síť.",
+        "Mimo schválené bezpečnostní testy server odstraňte. Útočné nástroje patří jen na vyhrazené stroje bezpečnostního týmu.",
+        "",
+    ),
+    risk(
+        "remote",
+        "Vzdálený přístup",
+        "Server umí připojení k jiným strojům (SSH, WinRM, RDP, PsExec). Agent se tak s přístupy uživatele dostane na servery a další stanice.",
+        "Ověřte, ke kterým strojům se server připojuje a s jakými účty. Povolte jen s ručním schvalováním každého volání.",
+        "",
+    ),
+    risk(
+        "filesystem",
+        "Přístup k souborům",
+        "Server čte a zapisuje soubory. Při omezení na složku projektu je to běžné, rizikem je, k čemu všemu má přístup.",
+        "Zkontrolujte povolené složky v argumentech serveru a omezte je na konkrétní projekt.",
+        "",
+    ),
+    risk(
+        "filesystem-broad",
+        "Přístup k celému disku nebo profilu",
+        "Souborový server má povolený kořen disku, `C:\\Users` nebo celý profil. Agent tak čte dokumenty, klíče, konfigurace a připojené síťové disky.",
+        "V argumentech serveru nahraďte široké cesty konkrétní složkou projektu.",
+        r#""args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\projekty\\web"]"#,
+    ),
+    risk(
+        "browser",
+        "Ovládání prohlížeče a stahování webu",
+        "Server ovládá prohlížeč nebo stahuje webové stránky. Obsah z webu je hlavní cesta pro podvržené pokyny (prompt injection) a prohlížeč může mít přihlášené firemní účty.",
+        "Používejte samostatný profil prohlížeče bez firemních přihlášení a nástroje schvalujte ručně.",
+        "",
+    ),
+    risk(
+        "database",
+        "Přístup k databázi",
+        "Server se připojuje k databázi. Agent může číst citlivá data nebo je měnit a mazat, podle práv účtu v připojovacím řetězci.",
+        "Použijte účet jen pro čtení a testovací databázi místo produkční. Zápisové nástroje schvalujte ručně.",
+        "",
+    ),
+    risk(
+        "directory",
+        "Přístup k adresářové službě",
+        "Server pracuje s Active Directory, Entra ID nebo Microsoft Graph. Agent tak může vypisovat uživatele a skupiny, případně je měnit.",
+        "Ověřte, jakou aplikaci nebo účet server používá a jaká má oprávnění. Udělte jen oprávnění ke čtení, která skutečně potřebuje.",
+        "",
+    ),
+    risk(
+        "infra",
+        "Správa infrastruktury",
+        "Server ovládá kontejnery, virtualizaci nebo cloud (Docker, Kubernetes, Terraform, AWS, Azure). Chyba agenta tu může zastavit nebo smazat služby.",
+        "Použijte přístupové údaje s minimálními právy, nejlépe do testovacího prostředí, a změnové nástroje schvalujte ručně.",
+        "",
+    ),
+    risk(
+        "code-host",
+        "Přístup k repozitářům kódu",
+        "Server pracuje s GitHubem, GitLabem nebo gitem. Je to běžné, ale token často dovoluje zapisovat do všech repozitářů uživatele.",
+        "Použijte token s nejmenším rozsahem (jen potřebné repozitáře, jen čtení, kde to stačí).",
+        "",
+    ),
+    risk(
+        "email",
+        "Přístup k poště",
+        "Server čte nebo odesílá e-maily. Pošta obsahuje citlivé informace a podvržený e-mail může agentovi podstrčit pokyny.",
+        "Odesílání schvalujte ručně a zvažte, zda agent přístup k poště potřebuje.",
+        "",
+    ),
+    risk(
+        "remote-endpoint",
+        "Vzdálený MCP server",
+        "Server neběží na stanici, ale na adrese v internetu nebo síti. Data, která mu agent posílá, odcházejí na tento server.",
+        "Ověřte, komu adresa patří a zda je služba schválená. U Claude Code lze povolené adresy určit pomocí `allowedMcpServers` se `serverUrl`.",
+        r#"{
+  "allowedMcpServers": [
+    { "serverUrl": "https://mcp.firma.local/*" }
+  ]
+}"#,
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all() -> impl Iterator<Item = (&'static str, &'static Advice)> {
+        FINDINGS.iter().map(|a| ("finding", a)).chain(COMMAND_TAGS.iter().map(|a| ("command", a))).chain(MCP_TAGS.iter().map(|a| ("mcp", a)))
+    }
+
+    #[test]
+    fn keys_are_unique_within_each_table() {
+        for table in [FINDINGS, COMMAND_TAGS, MCP_TAGS] {
+            let mut seen = std::collections::HashSet::new();
+            for a in table {
+                assert!(seen.insert(a.key), "duplicate key {}", a.key);
+            }
+        }
+    }
+
+    #[test]
+    fn every_entry_is_complete() {
+        for (table, a) in all() {
+            assert!(!a.key.is_empty() && a.key == a.key.trim(), "{table}: bad key {:?}", a.key);
+            assert!(!a.title.is_empty() && a.title.chars().count() <= 60, "{table}/{}: title", a.key);
+            assert!(a.why.chars().count() >= 40, "{table}/{}: why too short", a.key);
+            assert!(a.fix.chars().count() >= 30, "{table}/{}: fix too short", a.key);
+            // Explanations are 1–4 sentences, not essays.
+            let sentences = 1 + a.why.split(". ").skip(1).filter(|s| s.starts_with(char::is_uppercase)).count();
+            assert!(sentences <= 4, "{table}/{}: why has {sentences} sentences", a.key);
+            assert!(!a.why.contains("  ") && !a.fix.contains("  "), "{table}/{}: double space", a.key);
+        }
+    }
+
+    #[test]
+    fn json_examples_parse() {
+        for (table, a) in all() {
+            if a.example.starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(a.example).unwrap_or_else(|e| panic!("{table}/{}: {e}", a.key));
+            }
+        }
+    }
+
+    #[test]
+    fn lookups() {
+        assert_eq!(finding("claude.bypass-permissions").unwrap().title, "Claude Code bez potvrzování");
+        assert!(finding("claude.managed-policy").unwrap().control);
+        assert!(!finding("codex.yolo").unwrap().control);
+        // The same tag name means different things for commands and MCP servers.
+        assert_ne!(command_tag("shell").unwrap().title, mcp_tag("shell").unwrap().title);
+        assert!(finding("nope").is_none());
+    }
+}

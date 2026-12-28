@@ -4,6 +4,8 @@
 //! accepts commands or configuration from it.
 
 mod adctx;
+#[cfg(test)]
+mod advice_check;
 mod catalog;
 mod config;
 mod configs;
