@@ -236,7 +236,8 @@ pub struct Profile {
     pub sid: String,
 }
 
-fn sid_to_account(sid: &str) -> Option<String> {
+/// "DOMAIN\user" for a SID string, or None when it cannot be resolved.
+pub fn sid_to_account(sid: &str) -> Option<String> {
     unsafe {
         let mut psid: PSID = std::ptr::null_mut();
         let w = wide(sid);

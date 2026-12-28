@@ -3,6 +3,7 @@
 //! Send-only: the agent opens connections to the configured server and never
 //! accepts commands or configuration from it.
 
+mod adctx;
 mod catalog;
 mod config;
 mod configs;
@@ -52,6 +53,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     if !win::is_elevated_or_system() {
         errors.push("agent neběží jako SYSTEM, ostatní profily nemusely být čitelné".into());
     }
+    let ad = adctx::read();
     Report {
         protocol: PROTOCOL,
         agent_version: proto::version(),
@@ -70,6 +72,9 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         web,
         errors,
         report_id: String::new(),
+        computer_dn: ad.computer_dn,
+        computer_ou: ad.computer_ou,
+        user_ous: ad.users,
     }
 }
 
@@ -449,6 +454,49 @@ fn print_status() -> i32 {
     }
 }
 
+/// Human-readable summary of a report for `ao-agent scan`.
+fn scan_text(r: &Report) -> String {
+    use std::fmt::Write;
+    let or_dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+    let mut o = String::new();
+    let _ = writeln!(o, "AI Observatory agent {} (sken, nic se neodesílá)", r.agent_version);
+    let _ = writeln!(o, "  stanice:      {} ({})", r.hostname, or_dash(&r.domain));
+    let _ = writeln!(o, "  systém:       {}", r.os);
+    if r.computer_dn.is_empty() {
+        let _ = writeln!(o, "  OU stanice:   - (mimo doménu nebo bez GPO)");
+    } else {
+        let _ = writeln!(o, "  OU stanice:   {}", or_dash(&r.computer_ou));
+        let _ = writeln!(o, "                {}", r.computer_dn);
+    }
+    if r.user_ous.is_empty() {
+        let _ = writeln!(o, "  OU uživatelů: -");
+    } else {
+        let _ = writeln!(o, "  OU uživatelů:");
+        for u in &r.user_ous {
+            let _ = writeln!(o, "    {}: {}", u.user, or_dash(&u.ou));
+            let _ = writeln!(o, "      {}", u.dn);
+        }
+    }
+    let users: Vec<&str> = r.sessions.iter().map(|s| s.user.as_str()).collect();
+    let _ = writeln!(o, "  přihlášení:   {}", if users.is_empty() { "-".into() } else { users.join(", ") });
+    let _ = writeln!(o, "  nástroje:     {}", r.installs.len());
+    for i in &r.installs {
+        let who = i.user.as_deref().unwrap_or("celá stanice");
+        let version = i.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+        let _ = writeln!(o, "    {}{version} ({who})", i.name);
+    }
+    let _ = writeln!(o, "  nálezy:       {}", r.findings.len());
+    for f in &r.findings {
+        let _ = writeln!(o, "    [{}] {} {}: {}", f.severity.as_str(), f.code, f.user.as_deref().unwrap_or(""), f.title);
+    }
+    let _ = writeln!(o, "  MCP servery:  {}", r.mcp_servers.len());
+    let _ = writeln!(o, "  weby AI:      {}", r.web.len());
+    for e in &r.errors {
+        let _ = writeln!(o, "  pozor: {e}");
+    }
+    o
+}
+
 fn usage_text() -> &'static str {
     "AI Observatory agent
 
@@ -457,7 +505,7 @@ Použití:
                      nainstaluje službu (spusťte jako správce, GPO startup skript)
   ao-agent uninstall [--purge]   odstraní službu (a s --purge i konfiguraci a logy)
   ao-agent status                diagnostika: služba, verze, poslední odeslání, ETW, spojení
-  ao-agent scan                  jednorázový sken, vypíše JSON (nic neodesílá)
+  ao-agent scan [--json]         jednorázový sken, vypíše souhrn (s --json celé hlášení), nic neodesílá
   ao-agent send [--server URL --token T]
                                  jednorázový sken a odeslání
   ao-agent watch                 v konzoli vypisuje příkazy spouštěné AI agenty
@@ -505,7 +553,11 @@ fn main() {
             let mut web = HashMap::new();
             dns::sample(&mut web);
             let report = build_report(vec![], vec![], web.into_values().collect(), 0, 0);
-            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            if rest.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            } else {
+                print!("{}", scan_text(&report));
+            }
             0
         }
         "send" => {
@@ -561,6 +613,33 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod scan_text_tests {
+    use super::*;
+
+    #[test]
+    fn shows_ou_of_computer_and_users() {
+        let r = Report {
+            hostname: "LAB01".into(),
+            computer_dn: "CN=LAB01,OU=IT,OU=Praha,DC=firma,DC=local".into(),
+            computer_ou: "Praha/IT".into(),
+            user_ous: vec![proto::UserOu { user: "FIRMA\\jan".into(), dn: "CN=Jan,OU=Účetnictví,DC=firma,DC=local".into(), ou: "Účetnictví".into() }],
+            ..Default::default()
+        };
+        let t = scan_text(&r);
+        assert!(t.contains("OU stanice:   Praha/IT"), "{t}");
+        assert!(t.contains("CN=LAB01,OU=IT,OU=Praha,DC=firma,DC=local"), "{t}");
+        assert!(t.contains("FIRMA\\jan: Účetnictví"), "{t}");
+    }
+
+    #[test]
+    fn outside_domain_says_so() {
+        let t = scan_text(&Report { hostname: "HOME".into(), ..Default::default() });
+        assert!(t.contains("mimo doménu nebo bez GPO"), "{t}");
+        assert!(t.contains("OU uživatelů: -"), "{t}");
+    }
 }
 
 #[cfg(test)]

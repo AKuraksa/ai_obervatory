@@ -74,7 +74,7 @@ V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte
 Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho složce spusťte `.\Install-AOAgent.ps1 -Server http://SERVER:8080`. Tato varianta nevyžaduje kompilátor. Ve složce s binárkou můžete po konfiguraci služby použít také:
 
 ```powershell
-.\ao-agent.exe scan    # vypíše hlášení bez odeslání
+.\ao-agent.exe scan    # vypíše souhrn hlášení včetně OU bez odeslání (--json celé hlášení)
 .\ao-agent.exe send    # jednorázově odešle hlášení podle nastavení v registru
 .\ao-agent.exe status  # diagnostika: služba, verze, poslední odeslání a chyba, ETW, spojení se serverem
 .\ao-agent.exe watch   # živě ukazuje příkazy spouštěné AI agenty
