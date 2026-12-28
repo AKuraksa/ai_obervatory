@@ -341,6 +341,8 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
     ("zed", "Zed"),
     ("warp", "Warp"),
     ("docker-model-runner", "Docker Model Runner"),
+    ("edge-copilot", "Copilot v Edge"),
+    ("chrome-gemini", "Gemini v Chrome"),
     ("cursor", "Cursor"),
     ("windsurf", "Windsurf / Devin Desktop"),
     ("kiro", "Kiro"),

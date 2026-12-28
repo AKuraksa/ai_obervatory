@@ -6,6 +6,7 @@
 mod adctx;
 #[cfg(test)]
 mod advice_check;
+mod browser;
 mod catalog;
 mod config;
 mod configs;
@@ -81,6 +82,8 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     let cfg = configs::scan(&profiles);
     phases.mark("konfigurace");
     findings.extend(cfg.findings);
+    findings.extend(browser::scan(&profiles));
+    phases.mark("prohlížeče");
     let mut errors = cfg.errors;
     if dropped > 0 {
         errors.push(format!("{dropped} událostí zahozeno kvůli limitu"));

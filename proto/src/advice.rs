@@ -421,6 +421,46 @@ permissions allow view ls grep"#,
   "enableInference": { "locked": true, "value": false }
 }"#,
     ),
+    // ------------------------------------------------------------ Prohlížeče (WP-11)
+    control(
+        "edge.copilot-disabled",
+        "Copilot v Edge vypnut politikou",
+        "Politika `Microsoft365CopilotChatIconEnabled = 0` skryje Copilot z lišty Edge, od Edge 141 je to jediná politika, která to řídí. \
+         Detail ukazuje, zda je nastavená pro počítač (HKLM) nebo pro uživatele (HKCU), a další politiky AI v Edge, např. přístup Copilota k obsahu stránky.",
+        "Není co napravit. Copilot zůstává dostupný přes web `copilot.microsoft.com`. Pokud ho firma nechce vůbec, blokujte web a nastavte i \
+         `CopilotPageContext` a `EdgeEntraCopilotPageContext` na `0`, aby Copilot nečetl obsah firemních stránek. Politiku počítače nastavujte v GPO (Šablony pro správu → Microsoft Edge), uživatel ji nepřepíše.",
+        "",
+    ),
+    risk(
+        "edge.copilot-enabled",
+        "Copilot v Edge povolen",
+        "Copilot je v Edge dostupný a politika ho nevypíná (nebo ho výslovně povoluje). S účtem Entra ID smí Copilot ve výchozím stavu \
+         mimo EU číst obsah otevřené stránky, historii a přepisy videí, takže se do něj může dostat obsah firemních aplikací. Je to informace pro rozhodnutí, ne chyba.",
+        "Pokud Copilot v prohlížeči nechcete, nastavte GPO pro počítač (Šablony pro správu → Microsoft Edge): `Microsoft365CopilotChatIconEnabled = 0`, \
+         `CopilotPageContext = 0` a `EdgeEntraCopilotPageContext = 0`. Pokud ho chcete, nastavte aspoň přístup k obsahu stránek vědomě, ať nezáleží na výchozím stavu.",
+        r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v Microsoft365CopilotChatIconEnabled /t REG_DWORD /d 0 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v CopilotPageContext /t REG_DWORD /d 0 /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v EdgeEntraCopilotPageContext /t REG_DWORD /d 0 /f"#,
+    ),
+    control(
+        "chrome.gemini-disabled",
+        "Gemini v Chrome vypnut politikou",
+        "Politika `GeminiSettings = 1` vypíná Gemini v Chrome. Detail ukazuje, zda je nastavená pro počítač (HKLM) nebo pro uživatele (HKCU), \
+         a další politiky AI v Chrome, např. `GeminiActOnWebSettings` (Gemini jedná na webových stránkách za uživatele).",
+        "Není co napravit. Politika uživatele (HKCU) platí, jen dokud ji nepřebije politika počítače, proto je jistější nastavit ji v GPO pro počítač. \
+         Gemini zůstává dostupný přes web `gemini.google.com`.",
+        "",
+    ),
+    risk(
+        "chrome.gemini-enabled",
+        "Gemini v Chrome povolen",
+        "Gemini v Chrome je dostupný a politika ho nevypíná (nebo ho výslovně povoluje). Pokud není nastaveno `GeminiActOnWebSettings = 1`, \
+         smí Gemini na stránkách i jednat za uživatele (klikat, vyplňovat formuláře) v jeho přihlášených relacích, včetně firemních aplikací. Je to informace pro rozhodnutí, ne chyba.",
+        "Pokud Gemini v prohlížeči nechcete, nastavte GPO pro počítač (šablony Google Chrome): `GeminiSettings = 1`. Pokud ho chcete, \
+         zvažte aspoň `GeminiActOnWebSettings = 1` nebo seznam povolených webů `GeminiActOnWebAllowedForURLs`. `GenAiDefaultSettings` je podle Googlu politika jen pro cloudovou správu, přes registr na ni nespoléhejte.",
+        r#"reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiSettings /t REG_DWORD /d 1 /f
+reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiActOnWebSettings /t REG_DWORD /d 1 /f"#,
+    ),
     // ------------------------------------------------------------ Gemini CLI
     risk(
         "gemini.yolo",
