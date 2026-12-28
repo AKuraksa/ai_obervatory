@@ -27,7 +27,10 @@ installs AS (
       AND (?5='' OR instr(lower(i.hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 findings AS (
-    SELECT * FROM main.findings WHERE (?12='' OR hostname IN ou_hosts) AND active=1 AND last_seen>=?1 AND severity>=?4
+    SELECT f.*,s.id AS finding_id,s.state,code IN (SELECT value FROM json_each(?14)) AS control
+    FROM main.findings f JOIN finding_states s USING(hostname,user,code,detail)
+    WHERE (?12='' OR hostname IN ou_hosts) AND (active=1 OR (state='resolved' AND ?13='resolved'))
+      AND (?13='all' OR state=?13) AND last_seen>=?1 AND (CASE WHEN control THEN 0 ELSE severity END)>=?4
       AND (?3='' OR tool=?3) AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 mcp AS (
@@ -72,6 +75,8 @@ pub struct View {
     day: String,
     pub ou: String,
     tool: String,
+    state: String,
+    controls: &'static str,
     min: i64,
     text: String,
     table: String,
@@ -105,6 +110,12 @@ impl View {
             account: if path == "/user" { query.get("name").cloned().unwrap_or_default() } else { String::new() },
             ou: query.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default(),
             tool: if known { tool.into() } else { String::new() },
+            controls: crate::db::controls(),
+            state: match (path, get("state")) {
+                ("/findings", state @ ("accepted" | "resolved" | "all")) => state,
+                ("/findings" | "/", _) => "new",
+                _ => "all",
+            }.into(),
             min: if matches!(path, "/web"|"/mcp") { 0 } else {
                 number("min").filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
             },
@@ -116,9 +127,9 @@ impl View {
 
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
     // ?11 excludes the offered build when listing stations with a different version.
-    fn bind(&self) -> [&dyn ToSql; 12] {
+    fn bind(&self) -> [&dyn ToSql; 14] {
         let exclude: &dyn ToSql = if self.other_agent { &self.available_agent } else { &rusqlite::types::Null };
-        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou]
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou, &self.state, &self.controls]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -161,6 +172,7 @@ impl View {
     fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
+        if self.path == "/findings" { let _ = write!(s, "&amp;state={}", self.state); }
         if self.other_agent {
             s.push_str("&amp;agent=other");
         }
@@ -193,6 +205,13 @@ impl View {
             s.push_str(r#"<label>Závažnost<select name="min">"#);
             for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Jen vysoká")] {
                 option(&mut s, &n.to_string(), label, self.min == n);
+            }
+            s.push_str("</select></label>");
+        }
+        if self.path == "/findings" {
+            s.push_str(r#"<label>Stav nálezu<select name="state">"#);
+            for (key, name) in [("new","Nové"),("accepted","Přijaté"),("resolved","Vyřešené"),("all","Všechny hlášené")] {
+                option(&mut s, key, name, self.state == key);
             }
             s.push_str("</select></label>");
         }

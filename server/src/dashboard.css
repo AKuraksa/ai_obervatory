@@ -90,7 +90,7 @@ td.num {text-align:right; min-width:auto; white-space:nowrap}
 tr:last-child td {border-bottom:0}
 tr:hover td {background:#f4faf9}
 #hosts td:nth-child(2) {min-width:155px}
-#hosts td:nth-child(3) {white-space:nowrap}
+#hosts td:nth-child(4) {white-space:nowrap}
 #hosts .mono {margin-top:4px; color:var(--muted)}
 code,.mono {font:13px/1.5 ui-monospace,Consolas,monospace; overflow-wrap:anywhere}
 .b,.tag {display:inline-block; padding:2px 8px; border-radius:6px; font-size:12px; font-weight:600; background:#edf2f6; color:#46596b}
@@ -102,6 +102,12 @@ code,.mono {font:13px/1.5 ui-monospace,Consolas,monospace; overflow-wrap:anywher
 .b.ok {color:#09634b; background:#dcf7ed}
 .pager {padding:8px 14px; border-top:1px solid var(--line)}
 .empty {padding:22px; background:white; border:1px dashed #b6c6d1; border-radius:10px; color:var(--muted)}
+pre,.note {white-space:pre-wrap; overflow-wrap:anywhere}
+pre {padding:16px; border-radius:8px; background:#10273a; color:white; font-size:14px}
+.advice {max-width:900px}
+.advice h1 {margin-top:12px}
+.advice form label {width:100%}
+textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius:7px; font:inherit}
 @media(max-width:1190px) {
   body {padding:0}
   header {position:static; width:100%; padding:10px 16px}

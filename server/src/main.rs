@@ -13,6 +13,7 @@ mod coverage;
 mod db;
 mod web;
 mod filters;
+mod risks;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -252,6 +253,26 @@ async fn p_tool(State(st): State<Shared>, Path(id): Path<String>, Query(q): Quer
         web::tool(c, &view)
     }).await
 }
+async fn p_finding(State(st): State<Shared>, Path(id): Path<i64>) -> Response {
+    read_dashboard(&st, move |c| match risks::detail(c, id) {
+        Ok(Some(html)) => Html(html).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }).await
+}
+
+async fn p_change_finding(State(st): State<Shared>, Path(id): Path<i64>, Form(form): Form<filters::Query>) -> Response {
+    let c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let field = |key| form.get(key).map(String::as_str).unwrap_or("");
+        match db::change_finding(&c, id, field("state"), field("note"), now()) {
+            Ok(true) => Redirect::to(&format!("/finding/{id}")).into_response(),
+            Ok(false) => (StatusCode::BAD_REQUEST, "Stav nelze uložit. Přijaté riziko vyžaduje poznámku do 2 000 znaků.").into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn p_findings(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     page(&st, move |c| web::findings(c, &View::new(c, &q, "/findings", now()))).await
 }
@@ -399,6 +420,8 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/tools", get(p_tools))
         .route("/tool/{id}", get(p_tool))
         .route("/findings", get(p_findings))
+        .route("/finding/{id}", get(p_finding).post(p_change_finding))
+        .route("/catalog", get(|| async { Html(risks::catalog()) }))
         .route("/activity", get(p_activity))
         .route("/mcp", get(p_mcp))
         .route("/web", get(p_web))
@@ -495,6 +518,68 @@ mod tests {
         assert!(web::export(&c,"users").unwrap().contains("\"'@Účetnictví"));
         db::delete_host(&mut c, "NEW").unwrap();
         assert!(web::users(&c, &v).contains(">Old</span>"));
+    }
+
+    #[test]
+    fn finding_decision_survives_reports_but_resolution_reopens() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        db::ingest(&mut c, &r, "127.0.0.1", 1).unwrap();
+        let detail = risks::detail(&c, 1).unwrap().unwrap();
+        assert!(detail.contains("Proč je to riziko") && detail.contains("Jak to napravit") && detail.contains("<pre>"));
+        assert!(!db::change_finding(&c, 1, "accepted", " ", 2).unwrap());
+        assert!(!db::change_finding(&c, 1, "bad", "", 2).unwrap());
+        assert!(db::change_finding(&c, 1, "accepted", "=test</textarea>", 123456).unwrap());
+        r.findings[0].tool = "renamed".into();
+        db::ingest(&mut c, &r, "127.0.0.1", 123457).unwrap();
+        let detail = risks::detail(&c, 1).unwrap().unwrap();
+        assert!(detail.contains("=test&lt;/textarea&gt;") && detail.contains(&web::ts(123456)));
+        assert!(web::export(&c,"findings").unwrap().contains("\"'=test"));
+        let overview = web::overview(&c, &filtered(&c, "/"));
+        assert!(overview.contains("Vysoká rizika · stanic 0"));
+        let accepted = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
+        assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
+        assert!(db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
+        db::ingest(&mut c, &sample(false), "127.0.0.1", 123459).unwrap();
+        assert!(web::findings(&c, &filtered(&c, "/findings?state=resolved")).contains("/finding/1"));
+        db::ingest(&mut c, &r, "127.0.0.1", 123460).unwrap();
+        assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 1"));
+        db::delete_host(&mut c, &r.hostname).unwrap();
+        assert!(risks::detail(&c, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn controls_are_informational_and_unknown_codes_are_safe() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        r.findings[0].code = "claude.managed-policy".into();
+        db::ingest(&mut c, &r, "127.0.0.1", 1).unwrap();
+        let html = risks::detail(&c, 1).unwrap().unwrap();
+        assert!(html.contains("Informace") && !html.contains("Přijmout riziko"));
+        assert!(!db::change_finding(&c, 1, "accepted", "test", 2).unwrap());
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 0"));
+        r.findings[0].code = "<future>".into();
+        r.findings[0].title = "<script>".into();
+        db::ingest(&mut c, &r, "127.0.0.1", 3).unwrap();
+        let html = risks::detail(&c, 2).unwrap().unwrap();
+        assert!(html.contains("vysvětlení zatím není") && html.contains("&lt;future&gt;") && !html.contains("<script>"));
+        let catalog = risks::catalog();
+        assert_eq!(catalog.matches("<table>").count(), 3);
+        for a in advice::FINDINGS.iter().chain(advice::COMMAND_TAGS).chain(advice::MCP_TAGS) {
+            assert!(catalog.contains(&web::esc(a.title)) && catalog.contains(&web::esc(a.fix)));
+        }
+    }
+
+    #[test]
+    fn state_migration_groups_existing_findings_by_decision_key() {
+        let mut c = Connection::open_in_memory().unwrap();
+        for sql in &db::MIGRATIONS[..3] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("PRAGMA user_version=3;
+            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
+            VALUES ('LAB','one','x','A',3,'X',10,20),('LAB','two','x','A',3,'X',5,20),('LAB','two','x','B',3,'X',5,20)").unwrap();
+        db::migrate(&mut c).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM finding_states WHERE changed_at=5 AND state='new'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
     }
 
     fn filtered(c: &Connection, url: &str) -> View {

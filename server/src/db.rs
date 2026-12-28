@@ -132,6 +132,15 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (hostname, user)
      );
      CREATE INDEX user_ous_latest ON user_ous(user, last_seen DESC, hostname);",
+    "CREATE TABLE finding_states (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        hostname TEXT NOT NULL, user TEXT NOT NULL, code TEXT NOT NULL, detail TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'new' CHECK(state IN ('new','accepted','resolved')),
+        note TEXT NOT NULL DEFAULT '', changed_at INTEGER NOT NULL,
+        UNIQUE(hostname,user,code,detail)
+     );
+     INSERT INTO finding_states(hostname,user,code,detail,changed_at)
+        SELECT hostname,user,code,detail,MIN(first_seen) FROM findings GROUP BY hostname,user,code,detail;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -239,7 +248,13 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1)
              ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1",
         )?;
+        let mut state = tx.prepare(
+            "INSERT INTO finding_states(hostname,user,code,detail,changed_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(hostname,user,code,detail) DO UPDATE SET state='new',note='',changed_at=excluded.changed_at
+             WHERE finding_states.state='resolved'"
+        )?;
         for f in &r.findings {
+            state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
             st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now])?;
         }
     }
@@ -327,6 +342,9 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    conn.execute("DELETE FROM finding_states AS s WHERE NOT EXISTS (
+        SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user AND f.code=s.code AND f.detail=s.detail
+    )", [])?;
     // Ids are only needed while an agent may still resend; keep them as long as the data.
     conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
     Ok(())
@@ -338,8 +356,28 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     tx.commit()
+}
+
+pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64) -> rusqlite::Result<bool> {
+    let note = note.trim();
+    if !matches!(state, "new" | "accepted" | "resolved") || (state == "accepted" && note.is_empty())
+        || note.chars().count() > 2000 {
+        return Ok(false);
+    }
+    let code = c.query_row("SELECT code FROM finding_states WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional()?;
+    if code.is_none_or(|key| proto::advice::finding(&key).is_some_and(|a| a.control)) {
+        return Ok(false);
+    }
+    Ok(c.execute("UPDATE finding_states SET state=?2,note=?3,changed_at=?4 WHERE id=?1",
+        params![id,state,note,now])? == 1)
+}
+
+// Share the catalog's definition of positive controls with SQL queries.
+pub fn controls() -> &'static str {
+    static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| a.control).map(|a| a.key).collect::<Vec<_>>()))
 }
