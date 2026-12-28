@@ -275,6 +275,7 @@ pub fn profiles() -> Vec<Profile> {
     let mut out = Vec::new();
     let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
     if let Ok(list) = hklm.open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList") {
+        let mut found = Vec::new();
         for sid in list.enum_keys().flatten() {
             if !sid.starts_with("S-1-5-21-") && !sid.starts_with("S-1-12-1-") {
                 continue;
@@ -285,8 +286,14 @@ pub fn profiles() -> Vec<Profile> {
             if !dir.is_dir() {
                 continue;
             }
+            found.push((sid, dir));
+        }
+        // Deleted domain accounts make a lookup take ~20 s; see sidnames.
+        let sids: Vec<String> = found.iter().map(|(s, _)| s.clone()).collect();
+        let names = crate::sidnames::accounts(&sids);
+        for (sid, dir) in found {
             let folder = dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let user = sid_to_account(&sid).unwrap_or(folder);
+            let user = names.get(&sid).cloned().unwrap_or(folder);
             out.push(Profile { user, dir, sid });
         }
     }

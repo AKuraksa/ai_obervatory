@@ -59,7 +59,7 @@ pub fn read() -> AdContext {
         return AdContext::default();
     };
     let machine_dn: String = state.open_subkey("Machine").and_then(|k| k.get_value(DN_VALUE)).unwrap_or_default();
-    let users = state
+    let users: Vec<(String, String)> = state
         .enum_keys()
         .flatten()
         .filter(|sid| is_user_sid(sid))
@@ -68,7 +68,9 @@ pub fn read() -> AdContext {
             Some((sid, dn))
         })
         .collect();
-    from_values(&machine_dn, users, crate::win::sid_to_account)
+    let sids: Vec<String> = users.iter().map(|(s, _)| s.clone()).collect();
+    let names = crate::sidnames::accounts(&sids);
+    from_values(&machine_dn, users, |sid| names.get(sid).cloned())
 }
 
 #[cfg(test)]

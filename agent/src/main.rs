@@ -17,6 +17,7 @@ mod log;
 mod procwatch;
 mod rules;
 mod service;
+mod sidnames;
 mod spool;
 mod status;
 mod win;
@@ -42,11 +43,42 @@ fn now() -> i64 {
 }
 
 /// Build a full report: fresh inventory plus the events gathered since the last delivery.
+/// A scan slower than this logs how long each step took.
+const SLOW_SCAN: Duration = Duration::from_secs(5);
+
+/// Durations of the steps of one scan, for diagnosing slow stations.
+struct Phases {
+    start: Instant,
+    last: Instant,
+    parts: Vec<(&'static str, u128)>,
+}
+
+impl Phases {
+    fn new() -> Self {
+        let now = Instant::now();
+        Phases { start: now, last: now, parts: Vec::new() }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.parts.push((name, now.duration_since(self.last).as_millis()));
+        self.last = now;
+    }
+
+    fn summary(&self) -> String {
+        self.parts.iter().map(|(n, ms)| format!("{n} {ms} ms")).collect::<Vec<_>>().join(", ")
+    }
+}
+
 pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>, period: u64, dropped: u64) -> Report {
+    let mut phases = Phases::new();
     let profiles = win::profiles();
+    phases.mark("profily");
     let mut findings = Vec::new();
     let installs = inventory::scan(&profiles, &mut findings);
+    phases.mark("instalace");
     let cfg = configs::scan(&profiles);
+    phases.mark("konfigurace");
     findings.extend(cfg.findings);
     let mut errors = cfg.errors;
     if dropped > 0 {
@@ -56,15 +88,22 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         errors.push("agent neběží jako SYSTEM, ostatní profily nemusely být čitelné".into());
     }
     let ad = adctx::read();
+    phases.mark("OU z GPO");
+    let (hostname, domain, os) = (win::hostname(), win::dns_domain(), win::os_version());
+    let sessions = win::sessions().into_iter().map(|s| Session { user: s.user, state: s.state }).collect();
+    phases.mark("stanice a relace");
+    if phases.start.elapsed() >= SLOW_SCAN {
+        log!("pomalý sken: {}", phases.summary());
+    }
     Report {
         protocol: PROTOCOL,
         agent_version: proto::version(),
-        hostname: win::hostname(),
-        domain: win::dns_domain(),
-        os: win::os_version(),
+        hostname,
+        domain,
+        os,
         generated_at: now(),
         period_seconds: period,
-        sessions: win::sessions().into_iter().map(|s| Session { user: s.user, state: s.state }).collect(),
+        sessions,
         profiles: profiles.iter().map(|p| p.user.clone()).collect(),
         installs,
         findings,
@@ -620,6 +659,15 @@ fn main() {
 #[cfg(test)]
 mod scan_text_tests {
     use super::*;
+
+    #[test]
+    fn slow_scan_summary_names_every_step() {
+        let mut p = Phases::new();
+        p.mark("profily");
+        p.mark("instalace");
+        let s = p.summary();
+        assert!(s.starts_with("profily ") && s.contains(", instalace ") && s.ends_with(" ms"), "{s}");
+    }
 
     #[test]
     fn shows_ou_of_computer_and_users() {
