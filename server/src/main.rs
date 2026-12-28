@@ -11,9 +11,12 @@
 pub mod charts;
 mod db;
 mod web;
+mod filters;
+use filters::View;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -25,12 +28,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use rusqlite::Connection;
-use serde::Deserialize;
 
 use proto::{Ack, Report};
 
+type Database = Arc<Mutex<Connection>>;
+
 struct AppState {
-    db: Mutex<Connection>,
+    db: Database,
+    reader: Database,
     token: String,
     admin_user: String,
     admin_password: String,
@@ -89,9 +94,8 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
         return ack(StatusCode::BAD_REQUEST, false, "neplatný hostname");
     }
     let ip = addr.ip().to_string();
-    let st2 = st.clone();
+    let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let mut conn = st2.db.lock().map_err(|_| "db lock".to_string())?;
         db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
@@ -138,82 +142,90 @@ async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Respo
     }
 }
 
-fn page<F: FnOnce(&Connection) -> String>(st: &Shared, f: F) -> Response {
-    match st.db.lock() {
-        Ok(c) => Html(f(&c)).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "db lock").into_response(),
-    }
+// Queue readers asynchronously so waiting pages cannot exhaust the blocking pool.
+// A single deferred transaction keeps the whole page on one WAL snapshot.
+async fn read_dashboard(st: &Shared, render: impl FnOnce(&Connection) -> Response + Send + 'static) -> Response {
+    let mut reader = st.reader.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let Ok(tx) = reader.transaction() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        render(&tx)
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-#[derive(Deserialize)]
-struct MinQ {
-    min: Option<i64>,
+async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + 'static) -> Response {
+    read_dashboard(st, move |c| Html(render(c)).into_response()).await
 }
 
-#[derive(Deserialize)]
-struct NameQ {
-    name: Option<String>,
-}
-
-async fn p_overview(State(st): State<Shared>) -> Response {
+async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::overview(c, now()), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, move |c| web::with_banner(web::overview(c, &View::new(c, &q, "/", now())), &web::agent_banner(c, available.as_deref(), now()))).await
 }
-async fn p_hosts(State(st): State<Shared>) -> Response {
+async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    page(&st, |c| web::with_banner(web::hosts(c, now(), available.as_deref()), &web::agent_banner(c, available.as_deref(), now())))
+    page(&st, move |c| web::with_banner(web::hosts(c, &View::new(c, &q, "/hosts", now()), available.as_deref()), &web::agent_banner(c, available.as_deref(), now()))).await
 }
-async fn p_host(State(st): State<Shared>, Path(h): Path<String>) -> Response {
-    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match web::host(&c, &h, now()) {
-        Some(html) => Html(html).into_response(),
-        None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
-    }
+async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    read_dashboard(&st, move |c| {
+        let mut view = View::new(c, &q, "/host", now());
+        view.host = h;
+        match web::host(c, &view) {
+            Some(html) => Html(html).into_response(),
+            None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
+        }
+    }).await
 }
 async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>) -> Response {
-    if let Ok(mut c) = st.db.lock() {
-        if db::host_exists(&c, &h) {
-            let _ = db::delete_host(&mut c, &h);
+    let mut c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        if db::host_exists(&c, &h) && db::delete_host(&mut c, &h).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+        Redirect::to("/hosts").into_response()
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+async fn p_users(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::users(c, &View::new(c, &q, "/users", now()))).await
+}
+async fn p_user(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    if q.get("name").is_none_or(|name| name.is_empty()) {
+        return Redirect::to("/users").into_response();
     }
-    Redirect::to("/hosts").into_response()
+    page(&st, move |c| web::user(c, &View::new(c, &q, "/user", now()))).await
 }
-async fn p_users(State(st): State<Shared>) -> Response {
-    page(&st, web::users)
+async fn p_tools(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::tools(c, &View::new(c, &q, "/tools", now()))).await
 }
-async fn p_user(State(st): State<Shared>, Query(q): Query<NameQ>) -> Response {
-    let name = q.name.unwrap_or_default();
-    page(&st, |c| web::user(c, &name))
+async fn p_tool(State(st): State<Shared>, Path(id): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| {
+        let mut view = View::new(c, &q, "/tool", now());
+        view.id = id;
+        web::tool(c, &view)
+    }).await
 }
-async fn p_tools(State(st): State<Shared>) -> Response {
-    page(&st, web::tools)
+async fn p_findings(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::findings(c, &View::new(c, &q, "/findings", now()))).await
 }
-async fn p_tool(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    page(&st, |c| web::tool(c, &id))
+async fn p_activity(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::activity(c, &View::new(c, &q, "/activity", now()))).await
 }
-async fn p_findings(State(st): State<Shared>, Query(q): Query<MinQ>) -> Response {
-    page(&st, |c| web::findings(c, q.min.unwrap_or(1)))
+async fn p_mcp(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::mcp(c, &View::new(c, &q, "/mcp", now()))).await
 }
-async fn p_activity(State(st): State<Shared>, Query(q): Query<MinQ>) -> Response {
-    page(&st, |c| web::activity(c, q.min.unwrap_or(1)))
-}
-async fn p_mcp(State(st): State<Shared>) -> Response {
-    page(&st, web::mcp)
-}
-async fn p_web(State(st): State<Shared>) -> Response {
-    page(&st, web::web)
+async fn p_web(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    page(&st, move |c| web::web(c, &View::new(c, &q, "/web", now()))).await
 }
 async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let kind = file.trim_end_matches(".csv").to_string();
-    let Ok(c) = st.db.lock() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match web::export(&c, &kind) {
-        Some(csv) => (
-            [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
-            csv,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    read_dashboard(&st, move |c| {
+        match web::export(c, &kind) {
+            Some(csv) => (
+                [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
+                csv,
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }).await
 }
 
 async fn p_download(State(st): State<Shared>, Path(file): Path<String>) -> Response {
@@ -235,6 +247,20 @@ async fn health(State(st): State<Shared>) -> Response {
     Json(serde_json::json!({ "ok": true, "version": proto::version(), "agent": st.available_agent() })).into_response()
 }
 
+fn connections(path: &str) -> rusqlite::Result<(Database, Database)> {
+    let writer = db::open(path)?;
+    // An anonymous in-memory database exists only on its original connection.
+    let reader = match writer.path() {
+        Some(file) if !file.is_empty() => {
+            let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Some(Arc::new(Mutex::new(c)))
+        }
+        _ => None,
+    };
+    let writer = Arc::new(Mutex::new(writer));
+    Ok((writer.clone(), reader.unwrap_or(writer)))
+}
+
 #[tokio::main]
 async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
@@ -253,28 +279,31 @@ async fn main() {
         eprintln!("Nastavte AO_ADMIN_PASSWORD (nebo AO_NO_AUTH=1 pro test bez přihlášení).");
         std::process::exit(2);
     }
-    let conn = match db::open(&db_path) {
+    let (db, reader) = match connections(&db_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Nelze otevřít databázi {db_path}: {e}");
             std::process::exit(1);
         }
     };
-    let _ = db::cleanup(&conn, now(), retention_days);
-    let state: Shared = Arc::new(AppState { db: Mutex::new(conn), token, admin_user, admin_password, retention_days, agent_dir });
+    let _ = db::cleanup(&*db.lock().await, now(), retention_days);
+    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
 
     // Hourly retention cleanup.
     {
         let st = state.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            every.tick().await; // Startup already ran cleanup.
             loop {
                 every.tick().await;
-                if let Ok(c) = st.db.lock() {
-                    if let Err(e) = db::cleanup(&c, now(), st.retention_days) {
+                let c = st.db.clone().lock_owned().await;
+                let days = st.retention_days;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = db::cleanup(&c, now(), days) {
                         eprintln!("cleanup: {e}");
                     }
-                }
+                }).await;
             }
         });
     }
@@ -353,18 +382,242 @@ mod tests {
         }
     }
 
+    fn filtered(c: &Connection, url: &str) -> View {
+        let uri = url.parse::<axum::http::Uri>().unwrap();
+        let Query(q) = Query::<filters::Query>::try_from_uri(&uri).unwrap();
+        View::new(c, &q, uri.path(), 1_800_000_000)
+    }
+
+    #[test]
+    #[ignore = "manual timing on 360,000 synthetic commands"]
+    fn dashboard_benchmark() {
+        let path = std::env::temp_dir().join(format!("ao-bench-{}-{}.db", std::process::id(), now()));
+        let c = db::open(path.to_str().unwrap()).unwrap();
+        c.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<299)
+            INSERT INTO hosts(hostname, first_seen, last_seen)
+            SELECT printf('LAB%03d',i),1784448000,1800000000 FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<359999)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT printf('LAB%03d',i%300),printf('user%d',i%300),1800000000-i*43,
+                printf('agent%d',i/300%6),'demo.exe',printf('demo --item %d',i/300%53),
+                'agent > demo','',CASE WHEN i/300%10=0 THEN 3 ELSE 0 END,1 FROM n;
+        ").unwrap();
+        for path in ["/", "/hosts", "/users", "/host", "/activity", "/activity?days=7", "/activity?tool=agent2", "/activity?min=0"] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let mut v = filtered(&c, path);
+                let html = match path {
+                    "/" => web::overview(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    "/users" => web::users(&c, &v),
+                    "/host" => {
+                        v.host = "LAB001".into();
+                        web::host(&c, &v).unwrap()
+                    }
+                    _ => web::activity(&c, &v),
+                };
+                times.push(start.elapsed());
+                assert!(html.contains("<tr>") && !html.contains("Chyba dotazu"));
+            }
+            times.sort();
+            println!("{path} median {:?}", times[1]);
+        }
+        drop(c);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn fixture() -> Connection {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        r.activity[0].ts = 1_800_000_000;
+        r.activity[0].count = 3;
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        r.hostname = "LAB-PC02".into();
+        r.activity[0].ts -= 2 * 86400;
+        r.activity[0].agent = "demo".into();
+        r.activity[0].user = Some("Bob".into());
+        r.activity[0].cmdline = "other-command".into();
+        r.activity[0].severity = Severity::Medium;
+        r.installs[0].tool = "demo".into();
+        r.findings[0].severity = Severity::Low;
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000 - 2 * 86400).unwrap();
+        c
+    }
+
+    #[test]
+    fn periods_cover_events_snapshots_and_calendar_days() {
+        let c = fixture();
+        for path in ["/activity", "/findings", "/web", "/mcp", "/hosts"] {
+            for days in [1, 7] {
+                let v = filtered(&c, &format!("{path}?days={days}"));
+                let html = match path {
+                    "/findings" => web::findings(&c, &v),
+                    "/web" => web::web(&c, &v),
+                    "/mcp" => web::mcp(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    _ => web::activity(&c, &v),
+                };
+                assert!(html.contains("/host/LAB-PC01"), "{path}");
+                assert_eq!(html.contains("/host/LAB-PC02"), days == 7, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_search_by_host_user_and_command() {
+        let c = fixture();
+        for q in ["lab-pc01", "LAB%5CalicE", "NMAP+-sn"] {
+            let html = web::activity(&c, &filtered(&c, &format!("/activity?q={q}")));
+            assert!(html.contains("/host/LAB-PC01"));
+            assert!(!html.contains("/host/LAB-PC02"));
+        }
+        for q in ["%25", "%27+OR+1%3D1", "%3Cscript%3E"] {
+            let html = web::activity(&c, &filtered(&c, &format!("/activity?q={q}")));
+            assert!(html.contains("Žádné záznamy.") && !html.contains("<script>"));
+        }
+        assert!(web::mcp(&c, &filtered(&c, "/mcp?q=npx")).contains("nmap&lt;"));
+    }
+
+    #[test]
+    fn tool_filter_and_user_detail_preserve_context() {
+        let c = fixture();
+        let html = web::activity(&c, &filtered(&c, "/activity?tool=demo"));
+        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
+        let html = web::tools(&c, &filtered(&c, "/tools?tool=demo"));
+        assert!(html.contains("/tool/demo") && !html.contains("/tool/claude-code"));
+        let html = web::user(&c, &filtered(&c, "/user?name=LAB%5Calice&q=PC01"));
+        assert!(html.contains("&amp;name=LAB%5Calice") && html.contains("name=\"name\""));
+        assert!(!html.contains("Chyba dotazu") && !html.contains("other-command"));
+    }
+
+    #[test]
+    fn severity_defaults_and_grouped_counts() {
+        let c = fixture();
+        c.execute_batch("UPDATE activity SET severity=0 WHERE agent='demo';
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT hostname,user,ts-60,agent,process,cmdline,chain,tags,severity,2 FROM activity").unwrap();
+        let html = web::activity(&c, &filtered(&c, "/activity"));
+        assert!(html.contains("zobrazit i info") && !html.contains("other-command"));
+        assert_eq!(html.matches("nmap -sn").count(), 1);
+        assert!(html.contains("×5"));
+        assert!(web::activity(&c, &filtered(&c, "/activity?min=0")).contains("other-command"));
+        assert!(!web::findings(&c, &filtered(&c, "/findings?min=2")).contains("/host/LAB-PC02"));
+    }
+
+    #[test]
+    fn recent_groups_include_older_counts_and_timestamp_ties() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<160)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT printf('LAB%03d',i),'alice',1000,'demo','test','demo','','',2,1 FROM n;
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            VALUES('LAB001','alice',50,'demo','test','demo','','',2,9);
+        ").unwrap();
+        let page = web::activity(&c, &filtered(&c, "/activity"));
+        assert!(page.contains("×10") && page.contains("page=2"));
+        // An explicit descending time sort runs the full grouping query.
+        let full = web::activity(&c, &filtered(&c, "/activity?sort=time&dir=desc"));
+        fn rows(html: &str) -> &str {
+            html.split_once("</th></tr>").unwrap().1.split_once("</table>").unwrap().0
+        }
+        assert_eq!(rows(&page), rows(&full));
+    }
+
+    #[test]
+    fn tool_panel_includes_agents_only_seen_in_old_commands() {
+        let c = fixture();
+        c.execute_batch("UPDATE activity SET agent='old-agent',ts=1 WHERE agent='demo'").unwrap();
+        let v = filtered(&c, "/activity?tool=old-agent");
+        assert!(v.panel(&c).contains("value=\"old-agent\" selected"));
+        let html = web::activity(&c, &v);
+        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
+    }
+
+    #[test]
+    fn invalid_values_keep_safe_defaults() {
+        let c = fixture();
+        let expected = web::activity(&c, &filtered(&c, "/activity"));
+        for query in ["min=-1", "min=999", "min=x", "days=-7", "days=2", "tool=missing",
+                      "sort=ts%3BDROP+TABLE+activity&dir=no", "page=0", "page=18446744073709551616", "q=%00"] {
+            let actual = web::activity(&c, &filtered(&c, &format!("/activity?{query}")));
+            assert!(actual == expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn sort_before_paging_and_keep_filters() {
+        let mut c = db::open(":memory:").unwrap();
+        for n in 0..27 {
+            let mut r = sample(false);
+            r.hostname = format!("LAB-{n:02}");
+            db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        }
+        let url = "/activity?min=2&tool=claude-code&q=LAB-&sort=host&dir=desc";
+        let html = web::activity(&c, &filtered(&c, url));
+        assert!(html.find("/host/LAB-26").unwrap() < html.find("/host/LAB-02").unwrap());
+        assert!(!html.contains("/host/LAB-01"));
+        assert!(html.contains("q=LAB-&amp;table=activity&amp;sort=host&amp;dir=desc&amp;page=2"));
+        let next = web::activity(&c, &filtered(&c, &format!("{url}&page=2")));
+        assert!(next.contains("/host/LAB-01") && !next.contains("/host/LAB-02"));
+        assert_eq!(next.matches("/host/LAB-").count(), 2);
+    }
+
+    #[test]
+    fn every_dashboard_header_sorts_without_losing_detail_scope() {
+        let c = fixture();
+        for path in ["/", "/hosts", "/users", "/tools", "/findings", "/activity", "/web", "/mcp", "/host", "/user", "/tool"] {
+            let render = |url: &str| {
+                let mut v = filtered(&c, url);
+                match path {
+                    "/" => web::overview(&c, &v),
+                    "/hosts" => web::hosts(&c, &v, None),
+                    "/users" => web::users(&c, &v),
+                    "/tools" => web::tools(&c, &v),
+                    "/findings" => web::findings(&c, &v),
+                    "/activity" => web::activity(&c, &v),
+                    "/web" => web::web(&c, &v),
+                    "/mcp" => web::mcp(&c, &v),
+                    "/host" => {
+                        v.host = "LAB-PC01".into();
+                        web::host(&c, &v).unwrap()
+                    }
+                    "/user" => web::user(&c, &v),
+                    _ => {
+                        v.id = "claude-code".into();
+                        web::tool(&c, &v)
+                    }
+                }
+            };
+            let html = render(&format!("{path}?name=LAB%5Calice"));
+            assert!(html.contains("class=\"filters\"") && html.contains("<th><a"), "{path}");
+            for link in html.split("<th><a href=\"").skip(1) {
+                let query = link.split('#').next().unwrap().replace("&amp;", "&");
+                let sorted = render(&format!("{path}{query}"));
+                assert!(sorted.contains(" ↑") && !sorted.contains("Chyba dotazu"), "{path}{query}");
+                if matches!(path, "/host" | "/user" | "/tool") {
+                    assert!(!sorted.contains("other-command"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn ingest_and_render() {
         let mut c = db::open(":memory:").unwrap();
         let t = now();
         db::ingest(&mut c, &sample(true), "10.0.0.5", t).unwrap();
-        let overview = web::overview(&c, t);
+        let mut view = View::new(&c, &Default::default(), "/", t);
+        let overview = web::overview(&c, &view);
         assert!(overview.contains("defaultMode=bypassPermissions"));
         assert!(overview.contains("nmap -sn 10.0.0.0/24"));
-        let host = web::host(&c, "LAB-PC01", t).unwrap();
+        view.host = "LAB-PC01".into();
+        let host = web::host(&c, &view).unwrap();
         assert!(host.contains("nmap&lt;script&gt;"), "MCP name must be escaped");
         assert!(!host.contains("nmap<script>"));
-        assert!(web::users(&c).contains("LAB%5Calice"));
+        assert!(web::users(&c, &view).contains("LAB%5Calice"));
         assert!(web::export(&c, "findings").unwrap().contains("claude.bypass-permissions"));
 
         // A later report without the finding marks it resolved and adds usage.
@@ -528,15 +781,46 @@ mod migrations {
 mod downloads {
     use super::*;
 
-    fn state(dir: &std::path::Path) -> Shared {
+    fn state(dir: &std::path::Path, path: &str) -> Shared {
+        let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
-            db: Mutex::new(db::open(":memory:").unwrap()),
+            db, reader,
             token: "t".repeat(16),
             admin_user: "admin".into(),
             admin_password: String::new(),
             retention_days: 180,
             agent_dir: dir.to_path_buf(),
         })
+    }
+
+    #[tokio::test]
+    async fn report_commits_while_dashboard_keeps_its_snapshot() {
+        let path = std::env::temp_dir().join(format!("ao-snapshot-{}-{}.db", std::process::id(), now()));
+        let st = state(std::path::Path::new("."), path.to_str().unwrap());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let dashboard = st.clone();
+        let task = tokio::spawn(async move {
+            read_dashboard(&dashboard, move |c| {
+                assert!(!db::host_exists(c, "LAB01"));
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert!(!db::host_exists(c, "LAB01"));
+                StatusCode::OK.into_response()
+            }).await
+        });
+        ready.await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {}", st.token).parse().unwrap());
+        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), headers,
+            Bytes::from_static(br#"{"hostname":"LAB01"}"#));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        finish.send(()).unwrap();
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+        assert!(db::host_exists(&*st.reader.lock().await, "LAB01"));
+        drop(st);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -547,7 +831,7 @@ mod downloads {
         std::fs::write(dir.join("ao-agent.exe"), b"MZ-test").unwrap();
         std::fs::write(dir.join("ao-agent.version"), "3.0.0+abc\n").unwrap();
         std::fs::write(dir.join("server.env"), "AO_TOKEN=secret").unwrap();
-        let st = state(&dir);
+        let st = state(&dir, ":memory:");
         assert_eq!(st.available_agent().as_deref(), Some("3.0.0+abc"));
         let ok = p_download(State(st.clone()), Path("ao-agent.exe".into())).await;
         assert_eq!(ok.status(), StatusCode::OK);
@@ -568,7 +852,7 @@ mod downloads {
         }
         assert!(web::agent_banner(&c, Some("3.0.0+new"), t).contains("2 stanic má jinou verzi"));
         assert!(web::agent_banner(&c, None, t).contains("není"));
-        let page = web::with_banner(web::hosts(&c, t, Some("3.0.0+new")), "<p>B</p>");
+        let page = web::with_banner(web::hosts(&c, &View::new(&c, &Default::default(), "/hosts", t), Some("3.0.0+new")), "<p>B</p>");
         assert!(page.contains("<main><p>B</p>"));
         assert_eq!(page.matches("jiná verze").count(), 2);
     }

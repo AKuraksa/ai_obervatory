@@ -1,0 +1,263 @@
+//! Shared GET filters and server-side table navigation.
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use rusqlite::{params_from_iter, Connection, Row, ToSql};
+
+use crate::web::{enc, esc};
+
+pub type Query = HashMap<String, String>;
+
+const PERIODS: [(i64, &str); 5] = [
+    (0, "Celé období"), (1, "24 hodin"), (7, "7 dní"), (30, "30 dní"), (90, "90 dní"),
+];
+pub const PAGE_SIZE: i64 = 25;
+
+// Reuse the same filtered relations for summaries, counts, charts and details.
+// Inventory and MCP are snapshots as of the station's last report.
+// Daily aggregates only have a local calendar date.
+const FILTERS: &str = "
+WITH
+installs AS (
+    SELECT i.* FROM main.installs i LEFT JOIN main.hosts h USING(hostname)
+    WHERE (?1=0 OR h.last_seen>=?1) AND (?3='' OR tool=?3)
+      AND (?5='' OR instr(lower(i.hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+),
+findings AS (
+    SELECT * FROM main.findings WHERE active=1 AND last_seen>=?1 AND severity>=?4
+      AND (?3='' OR tool=?3) AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+),
+mcp AS (
+    SELECT m.*, m.rowid AS seq FROM main.mcp m JOIN main.hosts h USING(hostname)
+    WHERE h.last_seen>=?1 AND (?3='' OR client=?3)
+      AND (?5='' OR instr(lower(m.hostname),lower(?5)) OR instr(lower(user),lower(?5))
+        OR instr(lower(command||' '||args),lower(?5)))
+),
+usage AS (
+    SELECT * FROM main.usage WHERE day>=?2 AND (?3='' OR tool=?3)
+      AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+),
+web AS (
+    SELECT * FROM main.web WHERE day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
+),
+matches AS (
+    SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
+    UNION ALL SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,user,tool FROM usage WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
+),
+hosts AS (
+    SELECT * FROM main.hosts h WHERE last_seen>=?1 AND (
+        (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
+          OR EXISTS (SELECT 1 FROM json_each(sessions) WHERE instr(lower(value->>'user'),lower(?5)))
+          OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
+        OR hostname IN (SELECT hostname FROM matches)
+    )
+),
+";
+
+pub struct View {
+    pub now: i64,
+    pub host: String,
+    pub account: String,
+    pub id: String,
+    days: i64,
+    since: i64,
+    day: String,
+    tool: String,
+    min: i64,
+    text: String,
+    table: String,
+    sort: String,
+    desc: bool,
+    page: i64,
+    path: String,
+    overview: bool,
+}
+
+impl View {
+    pub fn new(c: &Connection, query: &Query, path: &str, now: i64) -> Self {
+        let get = |key| query.get(key).map(String::as_str).unwrap_or("").trim();
+        let number = |key| get(key).parse::<i64>().ok();
+        let default_min = match path { "/activity" | "/" => 2, "/findings" => 1, _ => 0 };
+        let days = number("days").filter(|d| PERIODS.iter().any(|(n,_)| n == d)).unwrap_or(0);
+        let since = if days == 0 { 0 } else { now - days * 86400 };
+        let day = if days == 0 { String::new() } else {
+            chrono::DateTime::from_timestamp(now, 0).unwrap().with_timezone(&chrono::Local)
+                .date_naive().checked_sub_days(chrono::Days::new(days as u64 - 1)).unwrap().to_string()
+        };
+        let tool = get("tool");
+        let known = !tool.is_empty() && c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM ({TOOLS}) WHERE tool=?1)"), [tool], |r| r.get::<_, bool>(0)
+        ).unwrap_or(false);
+        let text = get("q");
+        Self {
+            now, days, since, day, overview: path == "/", path: path.into(), host: String::new(), id: String::new(),
+            account: if path == "/user" { query.get("name").cloned().unwrap_or_default() } else { String::new() },
+            tool: if known { tool.into() } else { String::new() },
+            min: if matches!(path, "/web"|"/mcp") { 0 } else {
+                number("min").filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
+            },
+            text: if text.len() <= 512 && !text.contains(['\0','\u{fffd}']) { text.into() } else { String::new() },
+            sort: get("sort").into(), desc: get("dir") == "desc", table: get("table").into(),
+            page: number("page").filter(|p| (1..=1_000_000).contains(p)).unwrap_or(1),
+        }
+    }
+
+    // ?1–?5 are common filters, ?6–?8 constrain detail tables, ?9–?10 are for KPIs.
+    fn bind(&self) -> [&dyn ToSql; 10] {
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview]
+    }
+
+    // Omit inactive predicates so SQLite can seek directly by host, user or agent.
+    // Only fixed SQL fragments go into the statement. All values stay bound.
+    fn filters(&self) -> String {
+        let mut sql = String::from(FILTERS);
+        sql.push_str("activity AS NOT MATERIALIZED (SELECT * FROM main.activity WHERE ts>=?1");
+        if self.min > 0 { sql.push_str(" AND severity>=?4"); }
+        if !self.tool.is_empty() { sql.push_str(" AND agent=?3"); }
+        if !self.host.is_empty() { sql.push_str(" AND hostname=?6"); }
+        if !self.account.is_empty() { sql.push_str(" AND user=?7"); }
+        if !self.id.is_empty() { sql.push_str(" AND agent=?8"); }
+        if !self.text.is_empty() {
+            sql.push_str(" AND (instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5))
+                OR instr(lower(cmdline),lower(?5)) OR instr(lower(process),lower(?5)) OR instr(lower(chain),lower(?5)))");
+        }
+        // The user list needs each station/account pair only once. Avoid sorting
+        // the entire event history together with the other sources.
+        sql.push_str("), matching_commands AS (");
+        sql.push_str(if self.path == "/users" {
+            "SELECT DISTINCT user,hostname,'' AS agent FROM activity WHERE user!='')"
+        } else {
+            "SELECT hostname,user,agent FROM activity)"
+        });
+        sql
+    }
+
+    pub fn first_activity_page(&self) -> bool {
+        let active = self.table.is_empty() || self.table == "activity";
+        (!active || (self.page == 1 && self.sort.is_empty()))
+            && self.host.is_empty() && self.account.is_empty() && self.id.is_empty()
+            && self.tool.is_empty() && self.text.is_empty() && self.days == 0
+    }
+
+    pub fn count(&self, c: &Connection, sql: &'static str) -> i64 {
+        c.query_row(&format!("{} {sql}", self.filters()), self.bind(), |r| r.get(0)).unwrap_or(0)
+    }
+
+    fn base(&self, min: i64) -> String {
+        let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
+        if self.path == "/user" {
+            let _ = write!(s, "&amp;name={}", enc(&self.account));
+        }
+        s
+    }
+
+    pub fn panel(&self, c: &Connection) -> String {
+        let mut s = String::from(r#"<form class="filters" method="get">"#);
+        let reset = if self.path == "/user" {
+            let _ = write!(s, r#"<input type="hidden" name="name" value="{}">"#, esc(&self.account));
+            format!("?name={}", enc(&self.account))
+        } else { "?".into() };
+        s.push_str(r#"<label>Období<select name="days">"#);
+        for (n, label) in PERIODS {
+            option(&mut s, &n.to_string(), label, self.days == n);
+        }
+        s.push_str(r#"</select></label><label>Nástroj / služba<select name="tool">"#);
+        option(&mut s, "", "Všechny", self.tool.is_empty());
+        if let Ok(mut st) = c.prepare(&format!("SELECT tool FROM ({TOOLS}) WHERE tool!='' ORDER BY tool COLLATE NOCASE")) {
+            for id in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() {
+                option(&mut s, &id, &id, id == self.tool);
+            }
+        }
+        s.push_str("</select></label>");
+        if !matches!(self.path.as_str(), "/web"|"/mcp") {
+            s.push_str(r#"<label>Závažnost<select name="min">"#);
+            for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Jen vysoká")] {
+                option(&mut s, &n.to_string(), label, self.min == n);
+            }
+            s.push_str("</select></label>");
+        }
+        let _ = write!(s, r#"<label>Hledat<input type="search" name="q" value="{}" placeholder="Stanice, uživatel, příkaz"></label><button>Filtrovat</button><a href="{reset}">Zrušit filtry</a>"#, esc(&self.text));
+        if self.path == "/activity" {
+            let (min, label) = if self.min == 0 { (2, "jen od střední") } else { (0, "zobrazit i info") };
+            let _ = write!(s, r#"<a href="{}">{label}</a>"#, self.base(min));
+        }
+        s.push_str("</form>");
+        s.push_str(r#"<p class="muted">U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Závažnost se vztahuje na rizika a příkazy.</p>"#);
+        s
+    }
+
+    // Only static expressions from the column definitions can enter ORDER BY.
+    pub fn table(
+        &self, c: &Connection, id: &'static str, sql: &str,
+        columns: &[(&'static str, &'static str, &'static str)], default: &'static str,
+        empty: &str, mut render: impl FnMut(&Row, &mut String) -> rusqlite::Result<()>,
+    ) -> String {
+        let active = self.table.is_empty() || self.table == id;
+        let page = if active { self.page } else { 1 };
+        let base = format!("{}&amp;table={id}", self.base(self.min));
+        let mut head = String::new();
+        let mut order = default.to_string();
+        let mut link = base.clone();
+        for &(key, label, expr) in columns {
+            let selected = active && self.sort == key;
+            let arrow = if selected {
+                let dir = if self.desc { "desc" } else { "asc" };
+                order = format!("{expr} {dir}, {default}");
+                let _ = write!(link, "&amp;sort={key}&amp;dir={dir}");
+                if self.desc { " ↓" } else { " ↑" }
+            } else { "" };
+            let next = if selected && !self.desc { "desc" } else { "asc" };
+            let _ = write!(head, r#"<th><a href="{base}&amp;sort={key}&amp;dir={next}#{id}">{label}{arrow}</a></th>"#);
+        }
+        let mut read = || -> rusqlite::Result<_> {
+            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ?11 OFFSET ?12", self.filters()))?;
+            let limit = PAGE_SIZE + 1;
+            let offset = (page - 1) * PAGE_SIZE;
+            let paging: [&dyn ToSql; 2] = [&limit, &offset];
+            let mut rows = st.query(params_from_iter(self.bind().into_iter().chain(paging)))?;
+            let mut body = String::new();
+            for _ in 0..PAGE_SIZE {
+                let Some(row) = rows.next()? else { break };
+                render(row, &mut body)?;
+            }
+            Ok((body, rows.next()?.is_some()))
+        };
+        let Ok((body, more)) = read() else { return crate::web::empty("Chyba dotazu.") };
+        let mut out = format!(r#"<div class="results" id="{id}">"#);
+        if body.is_empty() {
+            out.push_str(&crate::web::empty(empty));
+        } else {
+            let _ = write!(out, "<table><tr>{head}</tr>{body}</table>");
+        }
+        if more || page > 1 {
+            out.push_str("<nav class=\"pager\">");
+            if page > 1 {
+                let _ = write!(out, r#"<a href="{link}&amp;page=1#{id}">První</a><a href="{link}&amp;page={}#{id}">Předchozí</a>"#, page-1);
+            }
+            let _ = write!(out, "Strana {page}");
+            if more {
+                let _ = write!(out, r#"<a href="{link}&amp;page={}#{id}">Další</a>"#, page+1);
+            }
+            out.push_str("</nav>");
+        }
+        out.push_str("</div>");
+        out
+    }
+}
+
+// Seek to the next distinct key instead of reading every event for each filter panel.
+const TOOLS: &str = "WITH RECURSIVE agents(name) AS (
+    SELECT MIN(agent) FROM activity
+    UNION ALL SELECT (SELECT MIN(agent) FROM activity WHERE agent>name) FROM agents WHERE name IS NOT NULL
+)
+SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
+    UNION SELECT name FROM agents WHERE name IS NOT NULL UNION SELECT client FROM mcp
+    UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web";
+
+fn option(out: &mut String, value: &str, label: &str, selected: bool) {
+    let attr = if selected { " selected" } else { "" };
+    let _ = write!(out, r#"<option value="{}"{attr}>{}</option>"#, esc(value), esc(label));
+}
