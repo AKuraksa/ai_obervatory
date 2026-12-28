@@ -165,8 +165,8 @@ async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -
         web::overview(c, &v)
     }).await
 }
-async fn p_coverage(State(st): State<Shared>) -> Response {
-    read_dashboard(&st, |c| match coverage::page(c, now()) {
+async fn p_coverage(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    read_dashboard(&st, move |c| match coverage::page(c, now(), q.get("ou").map(String::as_str).unwrap_or("")) {
         Ok(html) => Html(html).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Pokrytí nelze načíst.").into_response(),
     })
@@ -434,6 +434,67 @@ mod tests {
             web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3 }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ou_snapshot_limits_legacy_and_non_domain_reports() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(false);
+        r.computer_dn = "Ž".repeat(1025);
+        r.computer_ou = "Ř".repeat(513);
+        r.user_ous = (0..205).map(|i| UserOu { user: i.to_string(), dn: r.computer_dn.clone(), ou: r.computer_ou.clone() }).collect();
+        db::ingest(&mut c, &r, "127.0.0.1", 1).unwrap();
+        let sizes = |c: &Connection| c.query_row("SELECT length(computer_dn),length(computer_ou),
+            (SELECT count(*) FROM user_ous WHERE length(dn)=1024 AND length(ou)=512) FROM hosts", [],
+            |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?))).unwrap();
+        assert_eq!(sizes(&c), (1024,512,200));
+        for json in [r#"{"hostname":"LAB-PC01"}"#, r#"{"hostname":"LAB-PC01","computer_dn":"","computer_ou":"","user_ous":[]}"#] {
+            db::ingest(&mut c, &serde_json::from_str(json).unwrap(), "127.0.0.1", 2).unwrap();
+            assert_eq!(sizes(&c), (0,0,0));
+            assert_eq!(c.query_row("SELECT count(*) FROM user_ous", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn ou_filter_is_literal_and_covers_all_dashboard_sources() {
+        let mut c = db::open(":memory:").unwrap();
+        for (i, path) in ["Firma/Praha", "Firma/Praha/IT", "Firma/Prahax", "Firma/%_/IT"].iter().enumerate() {
+            let mut r = sample(true);
+            r.hostname = format!("LAB{i}");
+            r.computer_ou = path.to_string();
+            db::ingest(&mut c, &r, "127.0.0.1", 100).unwrap();
+        }
+        let v = filtered(&c, "/hosts?ou=Firma%2FPraha");
+        for sql in ["SELECT count(*) FROM hosts", "SELECT count(*) FROM findings", "SELECT count(*) FROM activity",
+                    "SELECT count(*) FROM mcp", "SELECT count(*) FROM usage", "SELECT count(*) FROM installs", "SELECT count(*) FROM web"] {
+            assert_eq!(v.count(&c, sql), 2, "{sql}");
+        }
+        let html = web::hosts(&c, &v);
+        assert!(html.contains("LAB1") && !html.contains("LAB2") && html.contains("amp;ou=Firma%2FPraha"));
+        let v = filtered(&c, "/hosts?ou=Firma%2F%25_");
+        assert_eq!(v.count(&c, "SELECT count(*) FROM hosts"), 1);
+    }
+
+    #[test]
+    fn latest_user_ou_is_global_and_escaped_in_html_and_csv() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(false);
+        r.computer_ou = "=IT<&>".into();
+        r.computer_dn = "+CN=\"Lab\"".into();
+        r.user_ous.push(UserOu { user: "LAB\\alice".into(), dn: r"CN=Novák\, Jan,OU=Účetnictví".into(), ou: "Old".into() });
+        db::ingest(&mut c, &r, "127.0.0.1", 1).unwrap();
+        r.hostname = "NEW".into();
+        r.computer_ou = "Other".into();
+        r.user_ous[0].ou = "@Účetnictví<script>".into();
+        db::ingest(&mut c, &r, "127.0.0.1", 2).unwrap();
+        let v = filtered(&c, "/users?ou=%3DIT%3C%26%3E");
+        let html = web::users(&c, &v);
+        assert!(html.contains(r"CN=Novák\, Jan") && html.contains("@Účetnictví&lt;script&gt;"));
+        assert!(web::hosts(&c, &v).contains("+CN=&quot;Lab&quot;"));
+        assert!(web::export(&c,"hosts").unwrap().contains("\"'=IT<&>\";\"'+CN=\"\"Lab\"\"\""));
+        assert!(web::export(&c,"users").unwrap().contains("\"'@Účetnictví"));
+        db::delete_host(&mut c, "NEW").unwrap();
+        assert!(web::users(&c, &v).contains(">Old</span>"));
     }
 
     fn filtered(c: &Connection, url: &str) -> View {
@@ -735,8 +796,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ao-test-upgrade-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
-            let mut c = db::open(path.to_str().unwrap()).unwrap();
-            db::ingest(&mut c, &sample(false), "10.0.0.5", now()).unwrap();
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(db::SCHEMA).unwrap();
+            c.execute("INSERT INTO hosts(hostname,first_seen,last_seen) VALUES ('LAB-PC01',1,1)", []).unwrap();
             c.execute("DROP TABLE reports", []).unwrap();
             // Databases from before numbered migrations carry user_version 0.
             c.pragma_update(None, "user_version", 0).unwrap();

@@ -152,29 +152,42 @@ struct Coverage {
     stale: Vec<(String, i64, String)>,
 }
 
-fn read(c: &Connection, now: i64) -> rusqlite::Result<Coverage> {
-    let total = c.query_row("SELECT COUNT(*) FROM ad_computers WHERE active=1", [], |r| r.get(0))?;
+fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
+    let mut total = 0;
+    let mut missing = Vec::new();
     let mut st = c.prepare(
-        "SELECT a.hostname, a.distinguished_name, a.last_logon_date FROM ad_computers a
-         WHERE a.active=1 AND NOT EXISTS (SELECT 1 FROM hosts h WHERE a.hostname=h.hostname COLLATE NOCASE)
-         ORDER BY a.hostname"
+        "SELECT a.hostname, a.distinguished_name, a.last_logon_date, h.computer_ou FROM ad_computers a
+         LEFT JOIN hosts h ON a.hostname=h.hostname COLLATE NOCASE WHERE a.active=1 ORDER BY a.hostname"
     )?;
-    let missing = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let dn: String = row.get(1)?;
+        let reported: Option<String> = row.get(3)?;
+        if !ou.is_empty() {
+            let path = reported.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| proto::ou_path(&dn));
+            if path != ou && !path.starts_with(&format!("{ou}/")) { continue; }
+        }
+        total += 1;
+        if reported.is_none() { missing.push((row.get(0)?, dn, row.get(2)?)); }
+    }
     let mut st = c.prepare(
-        "SELECT hostname, last_seen, agent_version FROM hosts WHERE last_seen < ?1 ORDER BY last_seen, hostname"
+        "SELECT hostname, last_seen, agent_version FROM hosts WHERE last_seen < ?1
+         AND (?2='' OR computer_ou=?2 OR instr(computer_ou, ?2 || '/')=1) ORDER BY last_seen, hostname"
     )?;
-    let stale = st.query_map([now - DAY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let stale = st.query_map(rusqlite::params![now - DAY, ou], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Coverage { total, missing, stale })
 }
 
-pub fn page(c: &Connection, now: i64) -> rusqlite::Result<String> {
-    let Coverage { total, missing, stale } = read(c, now)?;
+pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
+    let Coverage { total, missing, stale } = read(c, now, ou)?;
     let week = stale.iter().filter(|(_, last, _)| *last < now - 7 * DAY).count();
     let seen = total - missing.len() as i64;
     let pct = if total == 0 { "–".to_string() } else {
         format!("{:.1} %", 100.0 * seen as f64 / total as f64).replace('.', ",")
     };
-    let mut b = String::from("<h1>Pokrytí</h1><div class=\"kpis\">");
+    let mut b = format!(r#"<h1>Pokrytí</h1><form class="filters" method="get">{}<button>Filtrovat</button><a href="/coverage">Zrušit filtry</a></form>
+        <p>U počítačů bez známé OU použijeme DN z AD. Import vždy nahrazuje celý seznam.</p><div class="kpis">"#,
+        crate::filters::ou_select(c, ou, true));
     for (number, label, class) in [
         (stale.len().to_string(), "Bez hlášení déle než 24 h", ""),
         (week.to_string(), "Z toho déle než 7 dní", if week > 0 { "high" } else { "" }),
@@ -266,7 +279,7 @@ mod tests {
         for (host, age) in [("A", DAY), ("B", DAY+1), ("C", 7*DAY), ("D", 7*DAY+1)] {
             report(&mut c, host, age);
         }
-        let html = page(&c, NOW).unwrap();
+        let html = page(&c, NOW, "").unwrap();
         assert!(!html.contains("/host/A"));
         assert!(html.contains("/host/B") && html.contains("/host/C") && html.contains("/host/D"));
         assert_eq!(html.matches("Déle než 7 dní</span>").count(), 1);
@@ -282,17 +295,17 @@ mod tests {
         report(&mut c, "lab-1", 8*DAY);
         report(&mut c, "Lab-2", 0);
         import(&mut c, parse("Name,DistinguishedName\nLAB-1,\nlab-1,\nlAb-2,\nLAB-3,<test>").unwrap()).unwrap();
-        let data = read(&c, NOW).unwrap();
+        let data = read(&c, NOW, "").unwrap();
         assert_eq!(data.total, 3);
         assert_eq!(data.missing.len(), 1);
         assert_eq!(data.missing[0].0, "LAB-3");
-        let html = page(&c, NOW).unwrap();
+        let html = page(&c, NOW, "").unwrap();
         assert!(html.contains("66,7 %") && html.contains("&lt;test&gt;"));
         report(&mut c, "lab-3", 0);
-        assert!(page(&c, NOW).unwrap().contains("100,0 %"));
+        assert!(page(&c, NOW, "").unwrap().contains("100,0 %"));
         import(&mut c, parse("Name\nLAB-4").unwrap()).unwrap();
-        assert_eq!(read(&c, NOW).unwrap().total, 1);
-        assert!(page(&c, NOW).unwrap().contains("0,0 %"));
+        assert_eq!(read(&c, NOW, "").unwrap().total, 1);
+        assert!(page(&c, NOW, "").unwrap().contains("0,0 %"));
         assert!(db::host_exists(&c, "LAB-1") && db::host_exists(&c, "OUTSIDE"));
     }
 
@@ -303,22 +316,24 @@ mod tests {
         c.execute_batch("CREATE TRIGGER reject_test BEFORE INSERT ON ad_computers
             WHEN NEW.hostname='ZZ' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
         assert!(import(&mut c, parse("Name\nAA\nZZ").unwrap()).is_err());
-        let data = read(&c, NOW).unwrap();
+        let data = read(&c, NOW, "").unwrap();
         assert_eq!(data.total, 1);
         assert_eq!(data.missing[0].0, "OLD");
     }
 
     #[test]
     fn migration_keeps_legacy_reports_and_is_idempotent() {
-        for version in [0, 1] {
+        for version in [0, 1, 2] {
             let mut c = Connection::open_in_memory().unwrap();
             c.execute_batch(db::SCHEMA).unwrap();
             c.pragma_update(None, "user_version", version).unwrap();
-            report(&mut c, "LAB", DAY+1);
+            if version == 2 { c.execute_batch(db::MIGRATIONS[1]).unwrap(); }
+            c.execute("INSERT INTO hosts(hostname, first_seen, last_seen) VALUES ('LAB',1,?1)", [DAY+1]).unwrap();
             assert_eq!(db::migrate(&mut c).unwrap(), db::MIGRATIONS.len() as i64);
+            assert_eq!(c.query_row("SELECT computer_dn||computer_ou FROM hosts", [], |r| r.get::<_, String>(0)).unwrap(), "");
             import(&mut c, parse("Name\nLab").unwrap()).unwrap();
             db::migrate(&mut c).unwrap();
-            let data = read(&c, NOW).unwrap();
+            let data = read(&c, NOW, "").unwrap();
             assert_eq!(data.total, 1);
             assert!(data.missing.is_empty());
             assert_eq!(data.stale[0].0, "LAB");

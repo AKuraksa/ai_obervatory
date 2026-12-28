@@ -124,6 +124,14 @@ pub const MIGRATIONS: &[&str] = &[
         last_logon_date TEXT NOT NULL DEFAULT '',
         active INTEGER NOT NULL DEFAULT 1
     );",
+    "ALTER TABLE hosts ADD COLUMN computer_dn TEXT NOT NULL DEFAULT '';
+     ALTER TABLE hosts ADD COLUMN computer_ou TEXT NOT NULL DEFAULT '';
+     CREATE TABLE user_ous (
+        hostname TEXT NOT NULL, user TEXT NOT NULL, dn TEXT NOT NULL DEFAULT '',
+        ou TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL,
+        PRIMARY KEY (hostname, user)
+     );
+     CREATE INDEX user_ous_latest ON user_ous(user, last_seen DESC, hostname);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -185,12 +193,22 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
     let host = r.hostname.to_uppercase();
 
     tx.execute(
-        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1)
+        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1, ?10, ?11)
          ON CONFLICT(hostname) DO UPDATE SET domain=?2, os=?3, agent_version=?4, ip=?5, last_seen=?6,
-            sessions=?7, profiles=?8, errors=?9, reports=reports+1",
-        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors)],
+            sessions=?7, profiles=?8, errors=?9, reports=reports+1, computer_dn=?10, computer_ou=?11",
+        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors),
+            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>()],
     )?;
+
+    tx.execute("DELETE FROM user_ous WHERE hostname=?1", [&host])?;
+    {
+        let mut st = tx.prepare("INSERT OR REPLACE INTO user_ous(hostname,user,dn,ou,last_seen) VALUES (?,?,?,?,?)")?;
+        for entry in r.user_ous.iter().take(200) {
+            st.execute(params![host, entry.user, entry.dn.chars().take(1024).collect::<String>(),
+                entry.ou.chars().take(512).collect::<String>(), now])?;
+        }
+    }
 
     // Inventory is a snapshot: keep first_seen for items that stay.
     let mut first: std::collections::HashMap<(String, String, String), i64> = std::collections::HashMap::new();
@@ -320,7 +338,7 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     tx.commit()

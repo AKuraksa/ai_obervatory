@@ -18,27 +18,30 @@ pub const PAGE_SIZE: i64 = 25;
 // Daily aggregates only have a local calendar date.
 const FILTERS: &str = "
 WITH
+ou_hosts AS (
+    SELECT hostname FROM main.hosts WHERE computer_ou=?12 OR instr(computer_ou, ?12 || '/')=1
+),
 installs AS (
     SELECT i.* FROM main.installs i LEFT JOIN main.hosts h USING(hostname)
-    WHERE (?1=0 OR h.last_seen>=?1) AND (?3='' OR tool=?3)
+    WHERE (?12='' OR i.hostname IN ou_hosts) AND (?1=0 OR h.last_seen>=?1) AND (?3='' OR tool=?3)
       AND (?5='' OR instr(lower(i.hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 findings AS (
-    SELECT * FROM main.findings WHERE active=1 AND last_seen>=?1 AND severity>=?4
+    SELECT * FROM main.findings WHERE (?12='' OR hostname IN ou_hosts) AND active=1 AND last_seen>=?1 AND severity>=?4
       AND (?3='' OR tool=?3) AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 mcp AS (
     SELECT m.*, m.rowid AS seq FROM main.mcp m JOIN main.hosts h USING(hostname)
-    WHERE h.last_seen>=?1 AND (?3='' OR client=?3)
+    WHERE (?12='' OR m.hostname IN ou_hosts) AND h.last_seen>=?1 AND (?3='' OR client=?3)
       AND (?5='' OR instr(lower(m.hostname),lower(?5)) OR instr(lower(user),lower(?5))
         OR instr(lower(command||' '||args),lower(?5)))
 ),
 usage AS (
-    SELECT * FROM main.usage WHERE day>=?2 AND (?3='' OR tool=?3)
+    SELECT * FROM main.usage WHERE (?12='' OR hostname IN ou_hosts) AND day>=?2 AND (?3='' OR tool=?3)
       AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 web AS (
-    SELECT * FROM main.web WHERE day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
+    SELECT * FROM main.web WHERE (?12='' OR hostname IN ou_hosts) AND day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
 ),
 matches AS (
     SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
@@ -48,7 +51,7 @@ matches AS (
     UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
 ),
 hosts AS (
-    SELECT * FROM main.hosts h WHERE last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
+    SELECT * FROM main.hosts h WHERE (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
         (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
           OR EXISTS (SELECT 1 FROM json_each(sessions) WHERE instr(lower(value->>'user'),lower(?5)))
           OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
@@ -67,6 +70,7 @@ pub struct View {
     days: i64,
     since: i64,
     day: String,
+    pub ou: String,
     tool: String,
     min: i64,
     text: String,
@@ -99,6 +103,7 @@ impl View {
             other_agent: path == "/hosts" && get("agent") == "other",
             now, days, since, day, overview: path == "/", path: path.into(), host: String::new(), id: String::new(),
             account: if path == "/user" { query.get("name").cloned().unwrap_or_default() } else { String::new() },
+            ou: query.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default(),
             tool: if known { tool.into() } else { String::new() },
             min: if matches!(path, "/web"|"/mcp") { 0 } else {
                 number("min").filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
@@ -111,9 +116,9 @@ impl View {
 
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
     // ?11 excludes the offered build when listing stations with a different version.
-    fn bind(&self) -> [&dyn ToSql; 11] {
+    fn bind(&self) -> [&dyn ToSql; 12] {
         let exclude: &dyn ToSql = if self.other_agent { &self.available_agent } else { &rusqlite::types::Null };
-        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude]
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -121,6 +126,7 @@ impl View {
     fn filters(&self) -> String {
         let mut sql = String::from(FILTERS);
         sql.push_str("activity AS NOT MATERIALIZED (SELECT * FROM main.activity WHERE ts>=?1");
+        if !self.ou.is_empty() { sql.push_str(" AND hostname IN ou_hosts"); }
         if self.min > 0 { sql.push_str(" AND severity>=?4"); }
         if !self.tool.is_empty() { sql.push_str(" AND agent=?3"); }
         if !self.host.is_empty() { sql.push_str(" AND hostname=?6"); }
@@ -145,7 +151,7 @@ impl View {
         let active = self.table.is_empty() || self.table == "activity";
         (!active || (self.page == 1 && self.sort.is_empty()))
             && self.host.is_empty() && self.account.is_empty() && self.id.is_empty()
-            && self.tool.is_empty() && self.text.is_empty() && self.days == 0
+            && self.ou.is_empty() && self.tool.is_empty() && self.text.is_empty() && self.days == 0
     }
 
     pub fn count(&self, c: &Connection, sql: &'static str) -> i64 {
@@ -154,6 +160,7 @@ impl View {
 
     fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
+        if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if self.other_agent {
             s.push_str("&amp;agent=other");
         }
@@ -181,6 +188,7 @@ impl View {
             }
         }
         s.push_str("</select></label>");
+        s.push_str(&ou_select(c, &self.ou, false));
         if !matches!(self.path.as_str(), "/web"|"/mcp") {
             s.push_str(r#"<label>Závažnost<select name="min">"#);
             for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Jen vysoká")] {
@@ -200,7 +208,7 @@ impl View {
             let _ = write!(s, r#"<a href="{}">{label}</a>"#, self.base(min));
         }
         s.push_str("</form>");
-        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Závažnost se vztahuje na rizika a příkazy.</details>"#);
+        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost se vztahuje na rizika a příkazy.</details>"#);
         s
     }
 
@@ -228,7 +236,7 @@ impl View {
             let _ = write!(head, r#"<th><a href="{base}&amp;sort={key}&amp;dir={next}#{id}">{label}{arrow}</a></th>"#);
         }
         let mut read = || -> rusqlite::Result<_> {
-            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ?12 OFFSET ?13", self.filters()))?;
+            let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ? OFFSET ?", self.filters()))?;
             let limit = PAGE_SIZE + 1;
             let offset = (page - 1) * PAGE_SIZE;
             let paging: [&dyn ToSql; 2] = [&limit, &offset];
@@ -275,4 +283,33 @@ SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
 fn option(out: &mut String, value: &str, label: &str, selected: bool) {
     let attr = if selected { " selected" } else { "" };
     let _ = write!(out, r#"<option value="{}"{attr}>{}</option>"#, esc(value), esc(label));
+}
+
+pub fn ou_select(c: &Connection, selected: &str, include_ad: bool) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    let mut add_path = |path: String| {
+        for (end, _) in path.match_indices('/') {
+            if end > 0 { paths.insert(path[..end].to_owned()); }
+        }
+        paths.insert(path);
+    };
+    if let Ok(mut st) = c.prepare("SELECT DISTINCT computer_ou FROM hosts WHERE computer_ou!=''") {
+        for path in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() {
+            add_path(path);
+        }
+    }
+    if include_ad {
+        if let Ok(mut st) = c.prepare("SELECT DISTINCT distinguished_name FROM ad_computers WHERE active=1 AND distinguished_name!=''") {
+            for dn in st.query_map([], |r| r.get::<_, String>(0)).into_iter().flatten().flatten() {
+                let path = proto::ou_path(&dn);
+                if !path.is_empty() { add_path(path); }
+            }
+        }
+    }
+    if !selected.is_empty() { paths.insert(selected.into()); }
+    let mut s = String::from(r#"<label>Oddělení/OU stanice<select name="ou">"#);
+    option(&mut s, "", "Všechna", selected.is_empty());
+    for path in paths { option(&mut s, &path, &path, path == selected); }
+    s.push_str("</select></label>");
+    s
 }

@@ -378,6 +378,10 @@ fn downloads(available: Option<&str>) -> String {
         <a href="/download/Uninstall-AOAgent.ps1">Odinstalace pro GPO (.ps1)</a></div></details>"#, esc(version))
 }
 
+fn department(ou: &str, dn: &str) -> String {
+    format!(r#"<span title="{}">{}</span>"#, esc(dn), if ou.is_empty() { "–".into() } else { esc(ou) })
+}
+
 pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
@@ -390,6 +394,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let now = v.now;
     let columns = &[
         ("host", "Stanice", "1"),
+        ("ou", "Oddělení/OU", "12"),
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
         ("user", "Přihlášení", "7"),
@@ -402,7 +407,8 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category!='model'),
                 (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','ide-extension') LIMIT 6)),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.severity=3),
-                (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.severity=2)
+                (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.severity=2),
+                h.computer_ou,h.computer_dn
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "10 DESC,11 DESC,8 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, names, high, med) = (
@@ -421,15 +427,15 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             None => "",
         };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
-            <td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div></td>
+            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div></td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td><td>{}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
-            host_link(&h), esc(&dom), esc(&ver), ago(last, now), ts(last),
+            host_link(&h), esc(&dom), department(&r.get::<_, String>(11)?, &r.get::<_, String>(12)?), esc(&ver), ago(last, now), ts(last),
             esc(&names.unwrap_or_default().replace(',', ", ")), esc(&os), esc(&ip));
         Ok(())
     });
     let export = r#"<details class="exports"><summary>Export všech dat do CSV</summary><div class="actions">
-        <a href="/export/hosts.csv">Stanice</a><a href="/export/installs.csv">Inventář</a>
+        <a href="/export/hosts.csv">Stanice</a><a href="/export/users.csv">OU uživatelů</a><a href="/export/installs.csv">Inventář</a>
         <a href="/export/findings.csv">Rizika</a><a href="/export/activity.csv">Příkazy</a>
         <a href="/export/usage.csv">Doba běhu</a></div></details>"#;
     let title = if v.other_agent { "Stanice s jinou nebo neuvedenou verzí" } else { "Seznam stanic" };
@@ -441,6 +447,7 @@ pub fn users(c: &Connection, v: &View) -> String {
     let panel = v.panel(c);
     let columns = &[
         ("user", "Uživatel", "1"),
+        ("ou", "Oddělení/OU", "8"),
         ("host", "Stanice", "2"),
         ("count", "AI nástrojů", "3"),
         ("tools", "Nástroje", "4"),
@@ -452,8 +459,10 @@ pub fn users(c: &Connection, v: &View) -> String {
            (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.user=u.user AND category NOT IN ('model') LIMIT 8)),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND severity=3),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND severity=2),
-           (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user)
-         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname) AS hosts FROM matches WHERE user!='' GROUP BY user) u";
+           (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
+           COALESCE(o.ou,''),COALESCE(o.dn,'')
+         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname) AS hosts FROM matches WHERE user!='' GROUP BY user) u
+         LEFT JOIN user_ous o ON o.rowid=(SELECT rowid FROM user_ous WHERE user=u.user ORDER BY last_seen DESC, hostname LIMIT 1)";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
             r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?,
@@ -462,7 +471,7 @@ pub fn users(c: &Connection, v: &View) -> String {
         );
         let hosts = hosts.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(host_link).collect::<Vec<_>>().join(", ");
         let risk = format!("{}{}", if high > 0 { format!("<span class=\"b high\">{high} vys.</span> ") } else { String::new() }, if med > 0 { format!("<span class=\"b medium\">{med} stř.</span>") } else { String::new() });
-        let _ = write!(body, "<tr><td>{}</td><td>{hosts}</td><td class=\"num\">{n}</td><td>{}</td><td>{risk}</td><td class=\"num\">{}</td></tr>", user_link(&u), esc(&names.unwrap_or_default().replace(',', ", ")), dur(secs));
+        let _ = write!(body, "<tr><td>{}</td><td>{}</td><td>{hosts}</td><td class=\"num\">{n}</td><td>{}</td><td>{risk}</td><td class=\"num\">{}</td></tr>", user_link(&u), department(&r.get::<_, String>(7)?, &r.get::<_, String>(8)?), esc(&names.unwrap_or_default().replace(',', ", ")), dur(secs));
         Ok(())
     });
     layout("Uživatelé", "/users", &format!("<h1>Uživatelé</h1>{panel}{table}"))
@@ -522,22 +531,23 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
     let row = c.query_row(
-        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports FROM hosts WHERE hostname=?1",
+        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn FROM hosts WHERE hostname=?1",
         [h],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?)),
+                r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?,
+                r.get::<_, String>(10)?, r.get::<_, String>(11)?)),
     ).ok()?;
-    let (dom, os, ver, ip, first, last, sess, profs, errs, reports) = row;
+    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn) = row;
     let sessions: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
     let profiles: Vec<String> = serde_json::from_str(&profs).unwrap_or_default();
     let errors: Vec<String> = serde_json::from_str(&errs).unwrap_or_default();
     let mut b = format!(r#"<a href="/hosts">← Stanice</a><h1>{}</h1>"#, esc(h));
     let _ = write!(b, r#"<dl class="facts">
-         <div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
+         <div><dt>Oddělení/OU</dt><dd>{}</dd></div><div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
          <div><dt>Přihlášeni</dt><dd>{}</dd></div><div><dt>Profily</dt><dd>{}</dd></div>
          <div><dt>Verze agenta</dt><dd>{}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
          <div><dt>Poslední hlášení</dt><dd>{} ({})</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
-        esc(&dom), esc(&os), esc(&ip),
+        department(&ou, &dn), esc(&dom), esc(&os), esc(&ip),
         sessions.iter().map(|s| format!("{} <span class=\"muted\">({})</span>", user_link(&s.user), esc(&s.state))).collect::<Vec<_>>().join(", "),
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),
         esc(&ver), ts(first), ts(last), ago(last, now)
@@ -599,6 +609,10 @@ pub fn confirm_delete(host: &str, mismatch: bool) -> String {
 pub fn user(c: &Connection, v: &View) -> String {
     let u = v.account.as_str();
     let mut b = format!("<h1>{}</h1>", esc(u));
+    if let Ok((ou,dn)) = c.query_row("SELECT ou,dn FROM user_ous WHERE user=?1 ORDER BY last_seen DESC, hostname LIMIT 1",
+        [u], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        let _ = write!(b, "<p>Oddělení/OU · {}</p>", department(&ou, &dn));
+    }
     b.push_str(&v.panel(c));
     b.push_str("<h2>Rizikové nastavení</h2>");
     b.push_str(&findings_table(c, v));
@@ -652,13 +666,14 @@ pub fn mcp(c: &Connection, v: &View) -> String {
 
 fn csv_cell(s: &str) -> String {
     // Leading =,+,-,@ would be evaluated as formulas by Excel.
-    let s = if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
+    let s = if s.trim_start().starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 pub fn export(c: &Connection, kind: &str) -> Option<String> {
     let sql = match kind {
-        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions FROM hosts ORDER BY hostname",
+        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
+        "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
         "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
         "findings" => "SELECT hostname, user, tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active FROM findings ORDER BY severity DESC, hostname",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
