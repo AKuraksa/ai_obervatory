@@ -8,6 +8,7 @@
 //!   AO_ADMIN_PASSWORD  dashboard password (required)
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
 
+pub mod charts;
 mod db;
 mod web;
 

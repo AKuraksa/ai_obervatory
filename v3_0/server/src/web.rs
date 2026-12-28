@@ -6,6 +6,7 @@ use chrono::TimeZone;
 use rusqlite::{types::ToSql, Connection};
 
 use proto::{tool_name, Severity};
+use crate::charts::{bar_chart, Orientation};
 
 pub const CSS: &str = r#"
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--muted:#667085;--line:#e4e7ec;--accent:#2f5bea;
@@ -31,6 +32,9 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .b.low{background:var(--low-bg);color:var(--low)}.b.info{background:#f2f4f7;color:var(--muted)}
 .tag{display:inline-block;background:#f2f4f7;border-radius:4px;padding:0 6px;margin:1px 2px 1px 0;font-size:12px}
 .muted{color:var(--muted)}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.grid2>div{min-width:0;overflow-x:auto}
+.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow-x:auto;margin-bottom:12px}
+.chart svg{display:block;width:100%;min-width:480px;max-width:760px;margin:auto;font-variant-numeric:tabular-nums}
 @media(max-width:1000px){.grid2{grid-template-columns:1fr}}
 .filters a{margin-right:12px}.empty{padding:14px;color:var(--muted);background:var(--card);border:1px dashed var(--line);border-radius:10px}
 form.inline{display:inline}button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:6px;padding:3px 10px;cursor:pointer}
@@ -308,19 +312,22 @@ pub fn overview(c: &Connection, now: i64) -> String {
     let sql = format!(
         "SELECT i.tool, MIN(i.name), i.category, COUNT(DISTINCT i.hostname), COUNT(DISTINCT NULLIF(i.user,'')),
                 (SELECT COALESCE(SUM(seconds),0) FROM usage u WHERE u.tool=i.tool AND u.day>='{week}')
-         FROM installs i WHERE i.category!='model' GROUP BY i.tool ORDER BY 4 DESC, 5 DESC LIMIT 25"
+         FROM installs i WHERE i.category!='model' GROUP BY i.tool ORDER BY 4 DESC, 5 DESC, i.tool LIMIT 25"
     );
+    let mut reach = Vec::new();
     let mut t = String::new();
     if let Ok(mut st) = c.prepare(&sql) {
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?)));
         for (id, name, cat, h, u, secs) in rows.into_iter().flatten().flatten() {
             let _ = write!(t, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td></tr>", tool_link(&id, &name), esc(&cat), dur(secs));
+            reach.push((name, h as u64));
         }
     }
     if t.is_empty() {
         b.push_str(&empty("Zatím žádná data. Nainstalujte agenta na stanice."));
     } else {
-        let _ = write!(b, "<table><tr><th>Nástroj</th><th>Typ</th><th>Stanic</th><th>Uživatelů</th><th>Běh 7 dní</th></tr>{t}</table>");
+        let chart = bar_chart("Nejrozšířenější nástroje", "Nástroj", "Počet stanic", &reach, Orientation::Horizontal);
+        let _ = write!(b, "<div class=\"chart\">{chart}</div><table><tr><th>Nástroj</th><th>Typ</th><th>Stanic</th><th>Uživatelů</th><th>Běh 7 dní</th></tr>{t}</table>");
     }
     b.push_str("</div><div><h2>Webové AI služby (DNS, 7 dní)</h2>");
     let sql = format!("SELECT service, COUNT(DISTINCT hostname), SUM(samples) FROM web WHERE day>='{week}' GROUP BY service ORDER BY 2 DESC, 3 DESC LIMIT 25");
