@@ -16,7 +16,7 @@ static COMMAND_RULES: &[Rule] = &[
         severity: Severity::High,
         needles: &[
             "nmap", "masscan", "zmap", "rustscan", "angryip", "ipscan", "advanced_ip_scanner", "netscan",
-            "test-netconnection", "tnc ", "portqry", "get-netneighbor", "arp -a", "arp.exe -a", "nbtstat",
+            "test-netconnection", "tnc ", "portqry", "get-netneighbor", "arp -a", "arp.exe", "nbtstat",
             "net view", "net.exe view", "netdiscover", "fping", "1..254", "for /l", "test-connection -computername",
             "invoke-portscan", "nc -z", "ncat", "netcat",
         ],
@@ -258,6 +258,59 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Mask secrets in a whole command line (a watched process). Tokens are
+/// split on whitespace, so the original spacing is not kept. Beyond
+/// `redact_args`, masks `name=value` and `name: value` pairs whose name
+/// sounds secret (`$env:API_KEY="..."`, `Authorization: Bearer ...`).
+pub fn redact_cmdline(cmd: &str) -> String {
+    const SECRET: &[&str] = &["token", "key", "secret", "password", "passwd", "pwd", "auth", "bearer", "credential", "cookie"];
+    let secretish = |s: &str| {
+        let l = s.to_lowercase();
+        SECRET.iter().any(|k| l.contains(k))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut mask_next = false;
+    for raw in cmd.split_whitespace() {
+        let token = raw.trim_matches(['"', '\'', '`']);
+        let lower = token.to_lowercase();
+        if mask_next {
+            // Keep the scheme word of an Authorization header, mask what follows.
+            if lower == "bearer" || lower == "basic" {
+                out.push(raw.to_string());
+            } else {
+                out.push("***".into());
+                mask_next = false;
+            }
+            continue;
+        }
+        let is_flag = token.starts_with('-') || (token.starts_with('/') && token.len() < 24 && !token[1..].contains('/'));
+        if let Some((name, value)) = token.split_once('=').or_else(|| token.split_once(':').filter(|(n, _)| !n.contains(['\\', '/']) && n.len() > 1)) {
+            if secretish(name) && !name.contains(['\\', '/']) {
+                if value.is_empty() {
+                    mask_next = true;
+                    out.push(raw.to_string());
+                } else {
+                    out.push(format!("{name}=***"));
+                }
+                continue;
+            }
+        }
+        if (is_flag || token.ends_with(':')) && secretish(token) {
+            out.push(raw.to_string());
+            mask_next = true;
+            continue;
+        }
+        if looks_like_secret(token) {
+            out.push("***".into());
+        } else if let Some(stripped) = strip_url_secrets(token) {
+            out.push(stripped);
+        } else {
+            out.push(raw.to_string());
+        }
+    }
+    out.join(" ")
+}
+
 fn looks_like_secret(s: &str) -> bool {
     const PREFIXES: &[&str] = &["sk-", "sk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "glpat-", "ya29.", "akia", "eyj"];
     let lower = s.to_lowercase();
@@ -288,6 +341,17 @@ pub fn strip_url_secrets(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmdline_redaction() {
+        let r = redact_cmdline(r#"pwsh -Command "$env:OPENAI_API_KEY='sk-proj-abcdefghijklmnop'; codex --api-key k123456 --model o3""#);
+        assert!(!r.contains("sk-proj") && !r.contains("k123456"), "{r}");
+        assert!(r.contains("--model o3"), "{r}");
+        assert_eq!(redact_cmdline("git push --password=hunter2 origin"), "git push --password=*** origin");
+        assert_eq!(redact_cmdline("ping -n 1 127.0.0.1"), "ping -n 1 127.0.0.1");
+        assert_eq!(redact_cmdline(r"C:\Windows\arp.exe -a"), r"C:\Windows\arp.exe -a");
+        assert_eq!(redact_cmdline("tool eyJ2ZXJzaW9uIjo1LCJvZmZsaW5l"), "tool ***");
+    }
 
     #[test]
     fn word_matching() {

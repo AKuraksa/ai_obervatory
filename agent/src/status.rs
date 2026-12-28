@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 pub static COLLECTOR: AtomicU8 = AtomicU8::new(0);
 pub const COLLECTOR_ETW: u8 = 1;
 pub const COLLECTOR_SNAPSHOT: u8 = 2;
+pub const COLLECTOR_ETW_KERNEL: u8 = 3;
 
 pub fn collector_name(v: u8) -> &'static str {
     match v {
-        COLLECTOR_ETW => "ETW (zachytí i velmi krátké příkazy)",
+        COLLECTOR_ETW_KERNEL => "ETW jádra (zachytí i velmi krátké příkazy včetně příkazového řádku)",
+        COLLECTOR_ETW => "ETW Kernel-Process (zachytí i velmi krátké příkazy, jejich příkazový řádek může chybět)",
         COLLECTOR_SNAPSHOT => "snímkování po 2 s (ETW nedostupné, krátké příkazy mohou chybět)",
         _ => "zatím nespuštěno",
     }
