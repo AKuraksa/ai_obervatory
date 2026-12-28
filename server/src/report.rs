@@ -9,7 +9,7 @@ fn metric(value: i64, label: &str) -> String {
 
 fn tools(c: &Connection, b: &mut String) -> Result<()> {
     let mut st = c.prepare("SELECT MIN(name),COUNT(DISTINCT hostname),COUNT(DISTINCT NULLIF(user,''))
-        FROM installs WHERE category!='model' GROUP BY tool ORDER BY 2 DESC,3 DESC,tool LIMIT 5")?;
+        FROM installs WHERE category NOT IN ('model','host') GROUP BY tool ORDER BY 2 DESC,3 DESC,tool LIMIT 5")?;
     let mut rows = st.query([])?;
     let mut top = 0;
     b.push_str("<h2>Nejrozšířenější nástroje</h2><table><tr><th>Nástroj</th><th>Stanice</th><th>Uživatelé</th></tr>");
@@ -34,9 +34,28 @@ fn recommendation(text: &str) -> String {
     }).collect()
 }
 
+fn mitigations(c: &Connection, b: &mut String) -> Result<()> {
+    let mut st = c.prepare("SELECT code,COUNT(*) FROM findings WHERE active=1 AND mitigated_by!=''
+        AND code NOT IN (SELECT value FROM json_each(?1)) GROUP BY code ORDER BY 2 DESC,code")?;
+    let mut rows = st.query([db::controls()])?;
+    let mut total = 0;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let code: String = row.get(0)?;
+        let n: i64 = row.get(1)?;
+        total += n;
+        entries.push(format!("<code>{}</code> <b>× {n}</b>", esc(&code)));
+    }
+    let _ = write!(b, "<h2>Rizika zmírněná firemní politikou</h2><p>Celkem <b>{total}</b></p>");
+    if !entries.is_empty() {
+        let _ = write!(b, "<p>{}</p>", entries.join(" · "));
+    }
+    Ok(())
+}
+
 fn risks(c: &Connection, b: &mut String) -> Result<()> {
     let mut st = c.prepare("SELECT severity,COUNT(*) FROM findings JOIN finding_states USING(hostname,user,code,detail)
-        WHERE active=1 AND state='new' AND code NOT IN (SELECT value FROM json_each(?1)) GROUP BY severity")?;
+        WHERE active=1 AND mitigated_by='' AND state='new' AND code NOT IN (SELECT value FROM json_each(?1)) GROUP BY severity")?;
     let mut counts = [0;4];
     let mut rows = st.query([db::controls()])?;
     while let Some(row) = rows.next()? {
@@ -44,12 +63,15 @@ fn risks(c: &Connection, b: &mut String) -> Result<()> {
     }
     b.push_str(r#"<div class="metrics">"#);
     for (i,label) in [(3,"Vysoká"),(2,"Střední"),(1,"Nízká"),(0,"Informativní")] {
-        b.push_str(&metric(counts[i], label));
+        let n = counts[i];
+        let unit = match n { 1 => "nález", 2..=4 => "nálezy", _ => "nálezů" };
+        let _ = write!(b, "<div>{label}<strong>{n} <small>{unit}</small></strong></div>");
     }
-    b.push_str("</div><p>Počty zahrnují nové aktivní nálezy. Přijatá rizika, vyřešené nálezy a žádoucí nastavení jsou vynechány.</p>
-        <h2>Co řešit nejdřív</h2><p class=\"muted\">Nejčastější nálezy podle počtu zasažených stanic. Při shodě rozhoduje nejvyšší závažnost.</p>");
+    b.push_str("</div><p>Počítáme jen nové aktivní nálezy. Přijatá, vyřešená a zmírněná rizika ani žádoucí nastavení do počtů nezahrnujeme.</p>");
+    mitigations(c, b)?;
+    b.push_str("<h2>Co řešit nejdřív</h2><p class=\"muted\">Nejčastější nálezy podle počtu zasažených stanic. Při shodě rozhoduje nejvyšší závažnost.</p>");
     let mut st = c.prepare("SELECT code,COUNT(DISTINCT hostname) FROM findings JOIN finding_states USING(hostname,user,code,detail)
-        WHERE active=1 AND state='new' AND code NOT IN (SELECT value FROM json_each(?1))
+        WHERE active=1 AND mitigated_by='' AND state='new' AND code NOT IN (SELECT value FROM json_each(?1))
         GROUP BY code ORDER BY 2 DESC,MAX(severity) DESC,code LIMIT 3")?;
     let mut rows = st.query([db::controls()])?;
     let mut rank = 0;
@@ -71,7 +93,7 @@ pub fn page(c: &Connection, now: i64) -> Result<String> {
     let date = ts(now);
     let hosts: i64 = c.query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))?;
     let (installed, users) = c.query_row("SELECT COUNT(DISTINCT hostname),COUNT(DISTINCT NULLIF(user,''))
-        FROM installs WHERE category!='model'", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+        FROM installs WHERE category NOT IN ('model','host')", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
     let cov = coverage::summary(c, now)?;
     let mut b = format!(r#"<div class="report"><p class="print-tip">Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče.</p>
         <section><div class="folio">AI Observatory · Report pro vedení <span>01 / Adopce</span></div>
@@ -93,7 +115,7 @@ pub fn page(c: &Connection, now: i64) -> Result<String> {
     tools(c, &mut b)?;
     b.push_str(&charts::adoption(c, now, "", ""));
     let _ = write!(b, r#"</section><section><div class="folio">AI Observatory · {} <span>02 / Rizika</span></div>
-        <h1>Rizika podle závažnosti</h1>"#, date);
+        <h1>Počet nálezů podle závažnosti</h1>"#, date);
     risks(c, &mut b)?;
     b.push_str("</section></div>");
     Ok(layout("Report pro vedení", "/report", &b))
@@ -118,7 +140,7 @@ mod tests {
             "findings":[{"code":"claude.bypass-permissions","detail":"private-detail","severity":"high"}]}"#).unwrap();
         db::ingest(&mut c,&r,"127.0.0.1",now-8*86400).unwrap();
         c.execute_batch("INSERT INTO ad_computers(hostname) VALUES ('private-pc'),('other')").unwrap();
-        crate::history::refresh(&mut c,now).unwrap();
+        crate::history::refresh(&mut c,now,180).unwrap();
         let html = page(&c,now).unwrap();
         for token in ["&lt;Demo&gt;", "50,0 %", "Claude Code bez potvrzování", "<polyline", "týden <b>1</b>"] {
             assert!(html.contains(token), "{token}");

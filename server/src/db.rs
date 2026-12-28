@@ -148,6 +148,8 @@ pub const MIGRATIONS: &[&str] = &[
         estimated INTEGER NOT NULL,
         PRIMARY KEY(day,tool,ou)
      ) WITHOUT ROWID;",
+    "ALTER TABLE findings ADD COLUMN mitigated_by TEXT NOT NULL DEFAULT '';
+     ALTER TABLE findings ADD COLUMN raw_severity INTEGER;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -249,11 +251,14 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
         }
     }
 
+    // Replace the active set atomically, even for reports in the same second.
+    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [&host])?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1)
-             ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1",
+            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11)
+             ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1,
+                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity",
         )?;
         let mut state = tx.prepare(
             "INSERT INTO finding_states(hostname,user,code,detail,changed_at) VALUES (?,?,?,?,?)
@@ -262,10 +267,16 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
         )?;
         for f in &r.findings {
             state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
-            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now])?;
+            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
+                f.mitigated_by, f.raw_severity.map(proto::Severity::rank)])?;
         }
     }
-    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND last_seen<?2", params![host, now])?;
+    // A decision is shared across tool names. Resolve once the entire key disappears.
+    tx.execute("UPDATE finding_states AS s SET state='resolved',changed_at=?2
+        WHERE s.hostname=?1 AND s.state='new' AND NOT EXISTS (
+            SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
+            AND f.code=s.code AND f.detail=s.detail AND f.active=1
+        )", params![host, now])?;
 
     // Reports without an id come from older agents and are always counted.
     let fresh = r.report_id.is_empty()
@@ -347,6 +358,7 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     let cutoff_day = day_of(cutoff);
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
     conn.execute("DELETE FROM finding_states AS s WHERE NOT EXISTS (
@@ -371,11 +383,12 @@ pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
 
 pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64) -> rusqlite::Result<bool> {
     let note = note.trim();
-    if !matches!(state, "new" | "accepted" | "resolved") || (state == "accepted" && note.is_empty())
+    if !matches!(state, "new" | "accepted") || (state == "accepted" && note.is_empty())
         || note.chars().count() > 2000 {
         return Ok(false);
     }
-    let code = c.query_row("SELECT code FROM finding_states WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional()?;
+    let code = c.query_row("SELECT code FROM finding_states s JOIN findings f USING(hostname,user,code,detail)
+        WHERE s.id=?1 AND f.active=1 AND f.mitigated_by=''", [id], |r| r.get::<_, String>(0)).optional()?;
     if code.is_none_or(|key| proto::advice::finding(&key).is_some_and(|a| a.control)) {
         return Ok(false);
     }

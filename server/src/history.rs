@@ -15,15 +15,17 @@ WITH RECURSIVE paths(hostname,ou,rest) AS (
 ),
 facts(hostname,user,tool,risk) AS (
     SELECT hostname,user,tool,NULL FROM installs
-    WHERE category!='model' AND date(first_seen,'unixepoch','localtime')<=?1
+    WHERE category NOT IN ('model','host') AND date(first_seen,'unixepoch','localtime')<=?1
     UNION ALL
-    SELECT hostname,user,tool,NULL FROM usage WHERE ?2 AND day=?1 AND seconds>0
+    SELECT hostname,user,tool,NULL FROM usage u WHERE day=?1 AND seconds>0
+      AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.hostname=u.hostname AND i.tool=u.tool
+                      AND i.category IN ('host','model'))
     UNION ALL
     SELECT hostname,user,tool,severity FROM findings JOIN finding_states USING(hostname,user,code,detail)
     WHERE date(first_seen,'unixepoch','localtime')<=?1
       AND (active=1 OR (?2 AND date(last_seen,'unixepoch','localtime')>=?1))
       AND (state='new' OR date(changed_at,'unixepoch','localtime')>?1)
-      AND code NOT IN (SELECT value FROM json_each(?3))
+      AND mitigated_by='' AND code NOT IN (SELECT value FROM json_each(?3))
 ),
 scopes AS (SELECT DISTINCT hostname,ou FROM paths),
 expanded AS (
@@ -45,11 +47,12 @@ fn date(ts: i64) -> NaiveDate {
     chrono::DateTime::from_timestamp(ts, 0).unwrap().with_timezone(&chrono::Local).date_naive()
 }
 
-pub fn refresh(c: &mut Connection, now: i64) -> Result<()> {
+pub fn refresh(c: &mut Connection, now: i64, retention_days: i64) -> Result<()> {
     let today = date(now);
-    let start = today - Days::new(89);
+    // Only fill chart gaps. Older snapshots survive until the regular retention cleanup.
+    let start = (today - Days::new(89)).max(date(now - retention_days * 86400));
     let tx = c.transaction()?;
-    tx.execute("DELETE FROM daily_summary WHERE day<?1 OR day=?2", params![start.to_string(),today.to_string()])?;
+    tx.execute("DELETE FROM daily_summary WHERE day=?1", [today.to_string()])?;
     // Never reconstruct a closed day that already has an observed snapshot.
     let first: Option<i64> = tx.query_row("SELECT MIN(first_seen) FROM hosts", [], |r| r.get(0))?;
     if let Some(first) = first {
@@ -124,7 +127,7 @@ mod tests {
         b.computer_ou = "Firma/Prahax".into();
         db::ingest(&mut c, &b, "127.0.0.1", NOW-DAY).unwrap();
         c.execute("INSERT INTO usage VALUES ('LAB0','a','gone',?1,10)", [date(NOW-DAY).to_string()]).unwrap();
-        refresh(&mut c, NOW).unwrap();
+        refresh(&mut c, NOW, 180).unwrap();
         let all = trend(&c, NOW, "", "").unwrap();
         assert_eq!(all.stations, [1,2,2]);
         assert_eq!(all.users, [1,2,1]);
@@ -139,17 +142,17 @@ mod tests {
         assert!(db::change_finding(&c, 1, "accepted", "test", NOW).unwrap());
         a.installs.clear();
         db::ingest(&mut c, &a, "127.0.0.1", NOW).unwrap();
-        refresh(&mut c, NOW).unwrap();
+        refresh(&mut c, NOW, 180).unwrap();
         assert_eq!(highs(&c), 2);
         assert_eq!(trend(&c, NOW, "", "").unwrap().stations, [1,2,1]);
     }
 
     #[test]
-    fn repeated_refresh_is_idempotent_and_limited_to_ninety_days() {
+    fn repeated_refresh_is_idempotent_and_chart_spans_ninety_days() {
         let mut c = db::open(":memory:").unwrap();
         db::ingest(&mut c, &station(1), "127.0.0.1", NOW-110*DAY).unwrap();
         for _ in 0..2 {
-            refresh(&mut c, NOW).unwrap();
+            refresh(&mut c, NOW, 180).unwrap();
             let trend = trend(&c, NOW, "", "").unwrap();
             assert_eq!(trend.first, date(NOW)-Days::new(89));
             assert_eq!(trend.stations, vec![1;90]);
@@ -158,9 +161,51 @@ mod tests {
     }
 
     #[test]
+    fn hourly_maintenance_updates_today_and_keeps_closed_days_until_retention() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = station(2);
+        let baseline = NOW-110*DAY;
+        db::ingest(&mut c, &r, "127.0.0.1", baseline).unwrap();
+        crate::maintain(&mut c, baseline, 180);
+        crate::maintain(&mut c, NOW, 180);
+        assert_eq!(trend(&c, NOW, "", "").unwrap().stations, vec![1;90]);
+
+        r.installs.clear();
+        db::ingest(&mut c, &r, "127.0.0.1", NOW+100).unwrap();
+        crate::maintain(&mut c, NOW+3600, 180);
+        let data = trend(&c, NOW+3600, "", "").unwrap();
+        assert_eq!(data.stations[..89], [1;89]);
+        assert_eq!(data.stations[89], 0);
+        let oldest = |c: &Connection| c.query_row("SELECT count(*) FROM daily_summary
+            WHERE day=?1 AND tool='' AND ou='' AND stations=1", [date(baseline).to_string()],
+            |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(oldest(&c), 1);
+        crate::maintain(&mut c, NOW+3600, 100);
+        assert_eq!(oldest(&c), 0);
+        crate::maintain(&mut c, NOW+3600, 7);
+        assert_eq!(trend(&c, NOW+3600, "", "").unwrap().stations.len(), 8);
+    }
+
+    #[test]
+    fn usage_is_counted_identically_for_estimated_and_measured_days() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = station(3);
+        r.installs.clear();
+        r.usage.push(proto::Usage { tool: "demo".into(), user: Some("alice".into()), seconds: 30 });
+        for at in [NOW-DAY, NOW] {
+            db::ingest(&mut c, &r, "127.0.0.1", at).unwrap();
+        }
+        refresh(&mut c, NOW, 180).unwrap();
+        let data = trend(&c, NOW, "demo", "Firma/Praha").unwrap();
+        assert!(data.estimated);
+        assert_eq!(data.stations, [1,1]);
+        assert_eq!(data.users, [1,1]);
+    }
+
+    #[test]
     fn empty_database_has_no_fabricated_history() {
         let mut c = db::open(":memory:").unwrap();
-        refresh(&mut c, NOW).unwrap();
+        refresh(&mut c, NOW, 180).unwrap();
         assert!(trend(&c, NOW, "", "").unwrap().users.is_empty());
         assert!(crate::charts::adoption(&c, NOW, "", "").contains("první denní souhrn"));
     }
@@ -172,7 +217,7 @@ mod tests {
         for i in 0..300 { db::ingest(&mut c, &station(i), "127.0.0.1", NOW-89*DAY).unwrap(); }
         for label in ["backfill", "daily"] {
             let start = std::time::Instant::now();
-            refresh(&mut c, NOW).unwrap();
+            refresh(&mut c, NOW, 180).unwrap();
             eprintln!("{label}: {:?}", start.elapsed());
             let data = trend(&c, NOW, "", "").unwrap();
             assert_eq!(data.stations, vec![300;90]);

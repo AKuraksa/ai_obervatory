@@ -152,6 +152,7 @@ textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius
 .report .metrics>div {flex:1 1 95px}
 .report strong {display:block; font-size:2em; color:var(--accent); line-height:1.2}
 .report section+section strong {color:var(--ink)}
+.report strong small {font-size:.52em; font-weight:500; color:var(--muted)}
 .report section+section .metrics>div:first-child strong {color:var(--red)}
 .report table {font-size:.96em}
 .report td,.report th {padding:5px 8px; min-width:0; font-size:inherit}

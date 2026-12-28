@@ -142,11 +142,22 @@ fn findings_table(c: &Connection, v: &View) -> String {
         ("source", "Soubor", "7"),
         ("first", "Poprvé", "8"),
     ];
-    let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 ELSE severity END,title,detail,source,first_seen,last_seen,finding_id,state,control FROM findings
+    let sql = "SELECT hostname,user,tool,CASE WHEN control OR mitigated_by!='' THEN 0 ELSE severity END,
+        title,detail,source,first_seen,last_seen,finding_id,state,control,changed_at,mitigated_by,raw_severity,active FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
     v.table(c, "findings", sql, columns, "4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
-        let state = crate::risks::status(&r.get::<_, String>(10)?, r.get(11)?);
+        let decision: String = r.get(10)?;
+        let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
+        if decision == "resolved" {
+            let _ = write!(state, "<div>Zmizel {}</div>", ts(r.get(12)?));
+        } else if !r.get::<_, bool>(15)? {
+            state.push_str("<div>Už není hlášen</div>");
+        }
+        let policy: String = r.get(13)?;
+        if !policy.is_empty() {
+            state.push_str(&crate::risks::policy(&policy, r.get(14)?));
+        }
         let (h, u, tool, s, title, detail, source, first, _last) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
@@ -286,10 +297,11 @@ fn usage_table(c: &Connection, v: &View) -> String {
 pub fn overview(c: &Connection, v: &View) -> String {
     let hosts = v.count(c, "SELECT COUNT(*) FROM hosts");
     let online = v.count(c, "SELECT COUNT(*) FROM hosts WHERE last_seen>=?9-86400");
-    let ai_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM installs WHERE category!='model'");
-    let ai_users = v.count(c, "SELECT COUNT(DISTINCT user) FROM installs WHERE user!='' AND category!='model'");
+    let ai_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM installs WHERE category NOT IN ('model','host')");
+    let ai_users = v.count(c, "SELECT COUNT(DISTINCT user) FROM installs WHERE user!='' AND category NOT IN ('model','host')");
     let high = v.count(c, "SELECT COUNT(*) FROM findings WHERE state='new' AND control=0 AND severity=3");
     let high_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM findings WHERE state='new' AND control=0 AND severity=3");
+    let mitigated = v.count(c, "SELECT COUNT(*) FROM finding_rows WHERE state='mitigated' AND control=0 AND last_seen>=?1");
     let cmds = v.count(c, "SELECT COALESCE(SUM(count),0) FROM activity WHERE severity=3");
 
     let mut b = format!(r#"<div class="heading"><h1>Přehled používání AI</h1>{}</div>"#, agent_notice(c, v));
@@ -301,6 +313,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
         (format!("{ai_hosts}"), format!("Stanice s AI ({pct} %)"), ""),
         (format!("{ai_users}"), "Uživatelé s AI nástrojem".to_string(), ""),
         (format!("{high}"), format!("Vysoká rizika · stanic {high_hosts}"), if high > 0 { "high" } else { "" }),
+        (format!("{mitigated}"), "Rizika zmírněná firemní politikou".to_string(), ""),
         (format!("{cmds}"), "Vysoce rizikové příkazy".to_string(), if cmds > 0 { "high" } else { "" }),
     ] {
         let _ = write!(b, "<div class=\"kpi {cls}\"><div class=\"v\">{v}</div><div class=\"l\">{}</div></div>", esc(&l));
@@ -321,7 +334,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
     ];
     let sql = "SELECT i.tool, MIN(i.name), i.category, COUNT(DISTINCT i.hostname), COUNT(DISTINCT NULLIF(i.user,'')),
                 (SELECT COALESCE(SUM(seconds),0) FROM usage u WHERE u.tool=i.tool)
-         FROM installs i WHERE i.category!='model' GROUP BY i.tool";
+         FROM installs i WHERE i.category NOT IN ('model','host') GROUP BY i.tool";
     let tools = v.table(c, "overview", sql, columns, "4 DESC,5 DESC,1", "Zatím žádná data. Nainstalujte agenta na stanice.", |r, body| {
         let (id, name, cat, h, u, secs) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
@@ -411,8 +424,8 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         ("os", "Systém", "3"),
     ];
     let sql = "SELECT h.hostname, h.domain, h.os, h.agent_version, h.ip, h.last_seen, h.sessions,
-                (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category!='model'),
-                (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','ide-extension') LIMIT 6)),
+                (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host')),
+                (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host') LIMIT 6)),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn
@@ -462,8 +475,8 @@ pub fn users(c: &Connection, v: &View) -> String {
         ("seconds", "Běh", "7"),
     ];
     let sql = "SELECT u.user, u.hosts,
-           (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.user=u.user AND category!='model'),
-           (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.user=u.user AND category NOT IN ('model') LIMIT 8)),
+           (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.user=u.user AND category NOT IN ('model','host')),
+           (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.user=u.user AND category NOT IN ('model','host') LIMIT 8)),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=3),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
@@ -498,7 +511,7 @@ pub fn tools(c: &Connection, v: &View) -> String {
     let sql = "SELECT i.tool, MIN(i.name), i.category, COUNT(DISTINCT i.hostname), COUNT(DISTINCT NULLIF(i.user,'')), GROUP_CONCAT(DISTINCT NULLIF(i.version,'')),
             (SELECT COALESCE(SUM(seconds),0) FROM usage u WHERE u.tool=i.tool),
             (SELECT COUNT(*) FROM findings f WHERE f.tool=i.tool AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity>=2)
-         FROM installs i WHERE (?4=0 OR i.tool IN (SELECT tool FROM matches)) GROUP BY i.tool";
+         FROM installs i WHERE i.category!='host' AND (?4=0 OR i.tool IN (SELECT tool FROM matches)) GROUP BY i.tool";
     let table = v.table(c, "tools", sql, columns, "i.category='model',4 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (id, name, cat, h, u, vers, secs, risks) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
@@ -682,7 +695,7 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
         "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
-        "findings" => "SELECT hostname, user, tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at FROM findings JOIN finding_states USING(hostname,user,code,detail) ORDER BY severity DESC, hostname",
+        "findings" => "SELECT hostname, user, tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity FROM findings JOIN finding_states USING(hostname,user,code,detail) ORDER BY severity DESC, hostname",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname",

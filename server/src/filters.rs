@@ -26,12 +26,22 @@ installs AS (
     WHERE (?12='' OR i.hostname IN ou_hosts) AND (?1=0 OR h.last_seen>=?1) AND (?3='' OR tool=?3)
       AND (?5='' OR instr(lower(i.hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
-findings AS (
-    SELECT f.*,s.id AS finding_id,s.state,code IN (SELECT value FROM json_each(?14)) AS control
+finding_rows AS (
+    SELECT f.*,s.id AS finding_id,s.changed_at,code IN (SELECT value FROM json_each(?14)) AS control,
+           CASE WHEN active=1 AND mitigated_by!='' THEN 'mitigated' ELSE s.state END AS state
     FROM main.findings f JOIN finding_states s USING(hostname,user,code,detail)
-    WHERE (?12='' OR hostname IN ou_hosts) AND (active=1 OR (state='resolved' AND ?13='resolved'))
-      AND (?13='all' OR state=?13) AND last_seen>=?1 AND (CASE WHEN control THEN 0 ELSE severity END)>=?4
-      AND (?3='' OR tool=?3) AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+    WHERE (?12='' OR hostname IN ou_hosts) AND (?3='' OR tool=?3)
+      AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+      AND (active=1 OR (?13 IN ('resolved','accepted') AND s.state=?13 AND f.rowid=(
+          SELECT rowid FROM main.findings x WHERE x.hostname=s.hostname AND x.user=s.user
+            AND x.code=s.code AND x.detail=s.detail ORDER BY active DESC,last_seen DESC,tool LIMIT 1
+      )))
+),
+findings AS (
+    SELECT * FROM finding_rows
+    WHERE (?13='all' OR state=?13 OR (?13='open' AND state IN ('new','mitigated')))
+      AND (CASE WHEN state='resolved' THEN changed_at ELSE last_seen END)>=?1
+      AND (CASE WHEN control THEN 0 WHEN mitigated_by!='' THEN COALESCE(raw_severity,severity) ELSE severity END)>=?4
 ),
 mcp AS (
     SELECT m.*, m.rowid AS seq FROM main.mcp m JOIN main.hosts h USING(hostname)
@@ -91,7 +101,7 @@ impl View {
     pub fn new(c: &Connection, query: &Query, path: &str, now: i64) -> Self {
         let get = |key| query.get(key).map(String::as_str).unwrap_or("").trim();
         let number = |key| get(key).parse::<i64>().ok();
-        let default_min = match path { "/activity" | "/" => 2, "/findings" => 1, _ => 0 };
+        let default_min = match path { "/findings" if get("state") == "mitigated" => 0, "/activity" | "/" => 2, "/findings" => 1, _ => 0 };
         let days = number("days").filter(|d| PERIODS.iter().any(|(n,_)| n == d)).unwrap_or(0);
         let since = if days == 0 { 0 } else { now - days * 86400 };
         let day = if days == 0 { String::new() } else {
@@ -112,8 +122,8 @@ impl View {
             tool: if known { tool.into() } else { String::new() },
             controls: crate::db::controls(),
             state: match (path, get("state")) {
-                ("/findings", state @ ("accepted" | "resolved" | "all")) => state,
-                ("/findings" | "/", _) => "new",
+                ("/findings", state @ ("new" | "mitigated" | "accepted" | "resolved" | "all")) => state,
+                ("/findings" | "/", _) => "open",
                 _ => "all",
             }.into(),
             min: if matches!(path, "/web"|"/mcp") { 0 } else {
@@ -210,7 +220,7 @@ impl View {
         }
         if self.path == "/findings" {
             s.push_str(r#"<label>Stav nálezu<select name="state">"#);
-            for (key, name) in [("new","Nové"),("accepted","Přijaté"),("resolved","Vyřešené"),("all","Všechny hlášené")] {
+            for (key, name) in [("open","Nové a zmírněné"),("new","Nové"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("all","Všechny hlášené")] {
                 option(&mut s, key, name, self.state == key);
             }
             s.push_str("</select></label>");

@@ -341,6 +341,15 @@ fn connections(path: &str) -> rusqlite::Result<(Database, Database)> {
     Ok((writer.clone(), reader.unwrap_or(writer)))
 }
 
+fn maintain(c: &mut Connection, at: i64, retention_days: i64) {
+    if let Err(e) = history::refresh(c, at, retention_days) {
+        eprintln!("Výpočet historie selhal: {e}");
+    }
+    if let Err(e) = db::cleanup(c, at, retention_days) {
+        eprintln!("cleanup: {e}");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
@@ -366,30 +375,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // Backfill before retention removes any available evidence.
-    {
-        let mut writer = db.lock().await;
-        if let Err(e) = history::refresh(&mut writer, now()) {
-            eprintln!("Výpočet historie při startu selhal: {e}");
-        }
-        let _ = db::cleanup(&writer, now(), retention_days);
-    }
-    {
-        let writer = db.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
-                let mut c = writer.clone().lock_owned().await;
-                let result = tokio::task::spawn_blocking(move || history::refresh(&mut c, now())).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    eprintln!("Výpočet denního souhrnu selhal: {result:?}");
-                }
-            }
-        });
-    }
+    maintain(&mut *db.lock().await, now(), retention_days);
     let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
 
-    // Hourly retention cleanup.
+    // Refresh today's snapshot and enforce retention together every hour.
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -397,13 +386,11 @@ async fn main() {
             every.tick().await; // Startup already ran cleanup.
             loop {
                 every.tick().await;
-                let c = st.db.clone().lock_owned().await;
+                let mut c = st.db.clone().lock_owned().await;
                 let days = st.retention_days;
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = db::cleanup(&c, now(), days) {
-                        eprintln!("cleanup: {e}");
-                    }
-                }).await;
+                if let Err(e) = tokio::task::spawn_blocking(move || maintain(&mut c, now(), days)).await {
+                    eprintln!("maintenance: {e}");
+                }
             }
         });
     }
@@ -551,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_decision_survives_reports_but_resolution_reopens() {
+    fn accepted_decision_survives_tool_changes_absence_and_return() {
         let mut c = db::open(":memory:").unwrap();
         let mut r = sample(true);
         db::ingest(&mut c, &r, "127.0.0.1", 1).unwrap();
@@ -569,14 +556,108 @@ mod tests {
         assert!(overview.contains("Vysoká rizika · stanic 0"));
         let accepted = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
         assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
-        assert!(db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
+        assert!(!db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
         db::ingest(&mut c, &sample(false), "127.0.0.1", 123459).unwrap();
-        assert!(web::findings(&c, &filtered(&c, "/findings?state=resolved")).contains("/finding/1"));
+        let missing = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
+        assert!(missing.contains("/finding/1") && missing.contains("Už není hlášen"));
+        assert!(!web::findings(&c, &filtered(&c, "/findings?state=resolved")).contains("/finding/1"));
         db::ingest(&mut c, &r, "127.0.0.1", 123460).unwrap();
+        assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Přijatý</strong>"));
+        assert!(db::change_finding(&c, 1, "new", "", 123461).unwrap());
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
         assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 1"));
         db::delete_host(&mut c, &r.hostname).unwrap();
         assert!(risks::detail(&c, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn disappearance_resolves_once_even_in_the_same_second_and_return_reopens() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        db::ingest(&mut c, &r, "127.0.0.1", 123000).unwrap();
+        assert!(!risks::detail(&c, 1).unwrap().unwrap().contains("Označit jako vyřešený"));
+        r.findings[0].tool = "renamed".into();
+        db::ingest(&mut c, &r, "127.0.0.1", 123456).unwrap();
+        assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
+        for at in [123456,123600] {
+            db::ingest(&mut c, &sample(false), "127.0.0.1", at).unwrap();
+        }
+        let html = web::findings(&c, &filtered(&c, "/findings?state=resolved"));
+        assert_eq!(html.matches("/finding/1").count(), 1);
+        assert!(html.contains(&format!("Zmizel {}", web::ts(123456))));
+        assert!(!db::change_finding(&c, 1, "accepted", "late", 123601).unwrap());
+        db::ingest(&mut c, &r, "127.0.0.1", 123700).unwrap();
+        assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 1"));
+    }
+
+    #[test]
+    fn editor_host_only_counts_through_ai_extensions() {
+        let mut c = db::open(":memory:").unwrap();
+        let t = 1_800_000_000;
+        let mut r: Report = serde_json::from_str(r#"{"hostname":"LAB01",
+            "installs":[{"tool":"vscode","name":"Visual Studio Code","category":"host","user":"editor"}],
+            "usage":[{"tool":"vscode","user":"editor","seconds":60}]}"#).unwrap();
+        db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
+        let html = web::overview(&c, &filtered(&c, "/"));
+        assert!(html.contains("Stanice s AI (0") && !html.contains("Visual Studio Code"));
+        assert!(report::page(&c,t).unwrap().contains("<strong>0</strong>Uživatelé s AI"));
+        r.hostname = "LAB02".into();
+        r.installs.push(Install { name: "GitHub Copilot".into(), tool: "ext-copilot".into(),
+            category: "ide-extension".into(), user: Some("developer".into()), ..Default::default() });
+        db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
+        maintain(&mut c, t, 180);
+        let all = history::trend(&c,t,"","").unwrap();
+        assert_eq!((all.stations, all.users), (vec![1],vec![1]));
+        assert_eq!(history::trend(&c,t,"vscode","").unwrap().stations, [0]);
+        let report = report::page(&c,t).unwrap();
+        assert!(report.contains("<strong>1</strong>Stanice s AI") && report.contains("<strong>1</strong>Uživatelé s AI"));
+        let overview = web::overview(&c, &filtered(&c, "/"));
+        assert!(overview.contains("Stanice s AI (50"));
+        for html in [report, overview, web::tools(&c, &filtered(&c, "/tools")), web::hosts(&c, &filtered(&c, "/hosts"))] {
+            assert!(html.contains("GitHub Copilot") && !html.contains("Visual Studio Code"));
+        }
+    }
+
+    #[test]
+    fn policy_columns_preserve_legacy_records_and_clear_on_unmitigated_reports() {
+        let mut c = Connection::open_in_memory().unwrap();
+        for sql in &db::MIGRATIONS[..5] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("PRAGMA user_version=5;
+            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
+            VALUES ('OLD','one','x','A',3,'X',10,20)").unwrap();
+        db::migrate(&mut c).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM findings WHERE mitigated_by='' AND raw_severity IS NULL",
+            [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        let t = 1_800_000_000;
+        let legacy: Report = serde_json::from_str(r#"{"hostname":"LAB","findings":[{"code":"codex.yolo","severity":"high"}]}"#).unwrap();
+        db::ingest(&mut c,&legacy,"127.0.0.1",t).unwrap();
+        let mut r = legacy.clone();
+        let f = &mut r.findings[0];
+        f.severity = Severity::Info;
+        f.raw_severity = Some(Severity::High);
+        f.mitigated_by = "=Policy<&>".into();
+        db::ingest(&mut c,&r,"127.0.0.1",t+1).unwrap();
+        maintain(&mut c,t+1,180);
+        let detail = risks::detail(&c,1).unwrap().unwrap();
+        assert!(!detail.contains("Přijmout riziko") && !db::change_finding(&c,1,"accepted","test",t+1).unwrap());
+        for html in [detail, web::findings(&c,&filtered(&c,"/findings?state=mitigated")), web::findings(&c,&filtered(&c,"/findings"))] {
+            assert!(html.contains("Zmírněno politikou") && html.contains("=Policy&lt;&amp;&gt;"));
+            assert!(html.contains("Původní závažnost") && html.contains("vysoké"));
+        }
+        let overview = web::overview(&c,&filtered(&c,"/"));
+        assert!(overview.contains("Vysoká rizika · stanic 0") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
+        let report = report::page(&c,t+1).unwrap();
+        assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
+        assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
+        assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        assert!(web::export(&c,"findings").unwrap().contains("\"'=Policy"));
+        db::ingest(&mut c,&legacy,"127.0.0.1",t+2).unwrap();
+        let detail = risks::detail(&c,1).unwrap().unwrap();
+        assert!(!detail.contains("Zmírněno politikou") && detail.contains("Přijmout riziko"));
+        assert!(web::overview(&c,&filtered(&c,"/")).contains("Vysoká rizika · stanic 1"));
+        assert_eq!(c.query_row("SELECT count(*) FROM findings WHERE hostname='LAB' AND mitigated_by='' AND raw_severity IS NULL",
+            [], |r| r.get::<_,i64>(0)).unwrap(), 1);
     }
 
     #[test]
