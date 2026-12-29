@@ -215,6 +215,8 @@ Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích otevře počítače, k
 
 Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `https://SERVER:8080/health` při nové instalaci.
 
+Časem v buildu je čas commitu, ne čas sestavení, takže dvě sestavení stejného commitu mají stejnou verzi i stejné bajty (viz [Ověření binárek](#ověření-binárek-otisky-sbom-podpis)).
+
 Databáze se při spuštění nového serveru sama převede na nové schéma (číslované migrace). Starší server novější databázi odmítne otevřít, místo aby ji poškodil.
 
 ## Nástěnka
@@ -244,6 +246,68 @@ Menší grafy jsou vidět přímo pod tabulkami. Sloupce odpovídají právě zo
 
 Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data stanice…**. Na potvrzovací stránce opište název stanice. Smazání je nevratné. Agent zůstane nainstalovaný a při dalším hlášení vznikne nový záznam.
 
+## Ověření binárek (otisky, SBOM, podpis)
+
+Správce může ověřit, že `ao-agent.exe` na stanicích vznikl z určitého commitu. `.\build.ps1 All` i `bash build.sh` zapíšou vedle balíčků:
+
+- `release/SHA256SUMS`: SHA-256 všech výstupů ve tvaru `sha256sum` (`windows/ao-agent.exe`, `debian/ao-server`, oba archivy, skripty, SBOM),
+- `release/sbom.json`: seznam všech knihoven (SBOM) ve formátu CycloneDX 1.5.
+
+**Otisky.** Na Debianu `cd release && sha256sum -c SHA256SUMS`, ve Windows `Get-FileHash .\release\windows\ao-agent.exe` (PowerShell vypíše velká písmena, hodnota je stejná). Na stanici vypíše `ao-agent.exe status` cestu programu a jeho SHA-256:
+
+```
+AI Observatory agent 3.0.0-alpha.1+724b3c8.20261229T1622
+  program:       C:\Program Files\AIObservatory\ao-agent.exe
+  SHA-256:       <64 hex znaků, malými písmeny>
+```
+
+Hodnota musí odpovídat řádku `windows/ao-agent.exe` v `SHA256SUMS` daného sestavení. Nástěnka otisk zatím neukazuje, hlášení ho neobsahuje.
+
+**Reprodukovatelné sestavení.** Stejný commit sestavený stejnou verzí Rustu dá bajtově shodné `ao-agent.exe` a `ao-server`, v jakékoli složce a pod jakýmkoli účtem. Čas ve verzi, v hlavičce PE (`SOURCE_DATE_EPOCH`) i v archivech je čas commitu. Cesty ke zdrojům a ke složce cargo se v binárce nahradí pevnými `/build` a `/cargo` (`--remap-path-prefix`), takže binárka neobsahuje ani jméno uživatele, který ji sestavil. Postup ověření:
+
+```powershell
+git checkout 724b3c8                     # commit z verze agenta (část za „+“ před tečkou)
+$env:AO_RUST_TOOLCHAIN = '1.101.0'       # verze rustc ze sbom.json (metadata.tools)
+.\build.ps1 All                          # pak porovnejte release\SHA256SUMS
+.\build.ps1 Reproduce                    # nebo: sestaví commit podruhé v jiné složce a porovná všechny soubory
+```
+
+Na Debianu totéž dělá `bash build.sh reproduce` a verzi Rustu volí stejná proměnná `AO_RUST_TOOLCHAIN`. Zig a cargo-zigbuild má `build.ps1` pevně dané (verze a SHA-256). Na Debianu se verze `musl-tools` a `gcc-mingw-w64-x86-64` zapíšou do SBOM.
+
+Sestavení ve Windows a na Debianu se **liší** a lišit budou. Windows překládá a linkuje přes Zig (clang, lld), Debian přes gcc, musl-gcc, mingw a GNU ld. Jiný linker a jiný překladač C (pro *ring*) dávají jiné bajty i ze stejného kódu. V binárce jsou navíc cesty ke zdrojům z hlášení o pádu programu s oddělovači dané platformy (`agent\src\main.rs` a `agent/src/main.rs`), přemapování mění jen jejich začátek. Shoda proto platí v rámci jedné platformy. Porovnávejte sestavení z Windows s Windows a z Debianu s Debianem. Ve Windows je shoda ověřená (viz *Stav ověření*), na Debianu zatím ne.
+
+**SBOM.** `release/sbom.json` obsahuje každý balíček z `Cargo.lock` s verzí, licencí (z manifestu balíčku přes `cargo metadata`), SHA-256 staženého balíčku `.crate` (stejná hodnota jako `checksum` v `Cargo.lock`), odkazem ke stažení a stromem závislostí. Uvádí i verzi rustc a dalších nástrojů, které sestavení vytvořily. Vytváří ho malý program `buildtools/`, který se na stanice nedostane. Přehled licencí:
+
+```powershell
+(Get-Content .\release\sbom.json -Raw | ConvertFrom-Json).components |
+    Select-Object name, version, @{n='licence'; e={ $_.licenses[0].expression }} | Format-Table
+```
+
+Shodu s crates.io ověříte stažením balíčku z `externalReferences` a porovnáním jeho SHA-256 s `hashes`.
+
+**Podpis (volitelný).** Bez certifikátu se nic nepodepisuje a sestavení proběhne beze změny. S certifikátem pro podpis kódu (`.pfx` s klíčem) ho `build.ps1` podepíše:
+
+```powershell
+$env:AO_SIGN_PFX = 'D:\podpis\firma-code-signing.pfx'
+$env:AO_SIGN_PASSWORD = Read-Host 'Heslo k PFX'         # jen proměnná prostředí, nikdy parametr
+$env:AO_SIGN_TIMESTAMP_URL = 'http://timestamp.digicert.com'   # volitelně: podpis platí i po vypršení certifikátu
+.\build.ps1 All
+Get-AuthenticodeSignature .\release\windows\ao-agent.exe | Format-List Status, SignerCertificate
+```
+
+Použije se `signtool.exe` nebo `osslsigncode`, pokud jsou v PATH (nebo v `AO_SIGNTOOL`), jinak vestavěný `Set-AuthenticodeSignature`. Pozor, `signtool` a `osslsigncode` dostanou heslo jako argument, na sdíleném počítači ho tak uvidí jiní správci v seznamu procesů. Podpis změní soubor, proto `release/windows/` obsahuje navíc `ao-agent-unsigned.exe`. Ten se nenasazuje a slouží k porovnání se sestavením ze zdrojů. Oba soubory jsou v `SHA256SUMS`. `status` na stanici ukáže otisk podepsaného souboru.
+
+Instalační skript umí nepodepsanou binárku odmítnout. Kontrola proběhne na místní kopii, kterou pak skript spustí:
+
+```powershell
+# Jen binárka podepsaná tímto certifikátem (otisk SHA-1, při výměně certifikátu více otisků oddělených čárkou)
+.\Install-AOAgent.ps1 -SignerThumbprint 0123456789ABCDEF0123456789ABCDEF01234567
+# Jakýkoli platný podpis, kterému Windows důvěřuje
+.\Install-AOAgent.ps1 -RequireSignature
+```
+
+Parametr předejte i ve skriptu po spuštění v GPO. Skript ho uloží do naplánované úlohy aktualizace, takže kontrolou projde i každá další verze ze sdílené složky. Certifikátu musí stanice důvěřovat: veřejná certifikační autorita, firemní CA, nebo vlastní certifikát rozeslaný přes GPO do *Důvěryhodní vydavatelé* a *Důvěryhodné kořenové certifikační autority*. Podpis certifikátem, kterému stanice nedůvěřuje, skript odmítne i se správným otiskem. Otisk certifikátu zjistíte příkazem `(Get-AuthenticodeSignature .\ao-agent.exe).SignerCertificate.Thumbprint`.
+
 ## Omezení, o kterých je dobré vědět
 
 - **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code; agent ukazuje, kde je nasazená), AppLocker a firewall.
@@ -261,21 +325,22 @@ Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data sta
 Ve Windows spouštějte skript v 64bitovém PowerShellu. Používá systémové `curl.exe` a `tar.exe`, připraví Rust GNU přes rustup a stáhne Zig a cargo-zigbuild do `target/tools/`. U obou balíčků ověří SHA-256.
 
 ```powershell
-.\build.ps1 Test     # všechny testy agenta, serveru a protokolu
-.\build.ps1 Agent    # balíček pro Windows
-.\build.ps1 Server   # balíček pro Debian
-.\build.ps1 All      # oba balíčky a release/SHA256SUMS
+.\build.ps1 Test       # všechny testy agenta, serveru, protokolu a SBOM, testy podpisu a -RequireSignature
+.\build.ps1 Agent      # balíček pro Windows
+.\build.ps1 Server     # balíček pro Debian
+.\build.ps1 All        # oba balíčky, release/SHA256SUMS a release/sbom.json
+.\build.ps1 Reproduce  # dvě sestavení commitu v různých složkách a porovnání (trvá asi 10 minut)
 ```
 
-Na Debianu použijte `bash build.sh server` pro sestavení serveru a `bash build.sh test` pro testy serveru a protokolu.
+Na Debianu použijte `bash build.sh server` pro sestavení serveru, `bash build.sh test` pro testy serveru, protokolu a SBOM a `bash build.sh reproduce` pro kontrolu shody dvou sestavení.
 
-V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQLite a nástěnka) a `deploy/` (Debian a GPO). Výstupy v `target/` a `release/` zůstávají lokální.
+V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQLite a nástěnka), `buildtools/` (SBOM a kontrola hlavičky PE při sestavení) a `deploy/` (Debian, GPO a v `deploy/release/` podpis a jeho testy). Výstupy v `target/` a `release/` zůstávají lokální.
 
 ### Stav ověření
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu a serveru | 199 testů prošlo (96 agent, 7 protokol, 96 server) |
+| Automatické testy agenta, protokolu, serveru a sestavení | 206 testů prošlo (97 agent, 7 protokol, 96 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |
@@ -293,3 +358,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 | Firemní politiky Claude Code (`HKLM\SOFTWARE\Policies\ClaudeCode`) a Codexu (`requirements.toml`) | ověřeno ve VM: agent politiku rozpozná, rizikové nastavení uživatele označí jako zmírněné a nástěnka ukáže původní závažnost. Odmítnutí režimu bez potvrzování samotným Claude Code zatím neověřeno |
 | Politiky AI v prohlížečích (Copilot v Edge, Gemini v Chrome) | ověřeno ve VM: politika počítače, politika přihlášeného uživatele čtená agentem pod SYSTEM a přednost politiky počítače před uživatelem, shoda s `edge://policy` |
 | Nasazení a aktualizace přes GPO (naplánovaná úloha), druhá stanice | **zatím neověřeno** |
+| Reprodukovatelné sestavení ve Windows (`build.ps1 Reproduce`) | ověřeno: dvě sestavení jednoho commitu ve dvou různých složkách dala bajtově shodných všech 7 souborů z `SHA256SUMS` (agent, server, oba archivy, skripty, SBOM), razítko PE = čas commitu. Na jiném počítači a pod jiným účtem zatím neověřeno, v binárce už ale nejsou cesty s účtem |
+| Reprodukovatelné sestavení na Debianu (`bash build.sh reproduce`), shoda razítka PE z mingw | **zatím neověřeno** (skript zkontrolován jen syntakticky) |
+| SBOM (`release/sbom.json`) | ověřeno testem: všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem z lockfile |
+| Podpis `ao-agent.exe` a `Install-AOAgent.ps1 -RequireSignature` / `-SignerThumbprint` | ověřeno testy na syntetických souborech a certifikátech podepsaných samy sebou: podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. Instalace s platným podpisem důvěryhodné CA, `signtool`, `osslsigncode` a časové razítko podpisu **zatím neověřeny** |
+| SHA-256 programu v `ao-agent status` | ověřeno testem a ručním `status` na vývojové stanici |

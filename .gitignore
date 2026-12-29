@@ -12,6 +12,7 @@
 !/agent/
 !/server/
 !/proto/
+!/buildtools/
 !/deploy/
 !/*/Cargo.toml
 !/*/README.md
@@ -23,9 +24,11 @@
 !/agent/src/testdata/README.md
 !/deploy/debian/
 !/deploy/gpo/
+!/deploy/release/
 !/deploy/debian/*.sh
 !/deploy/debian/*.service
 !/deploy/gpo/*.ps1
+!/deploy/release/*.ps1
 !/deploy/*/README.md
 
 # Local only, never published: AI developer rules, project brief, status log, prompts.
