@@ -168,6 +168,15 @@ pub const MIGRATIONS: &[&str] = &[
             SELECT rowid FROM findings x WHERE x.hostname=s.hostname AND x.user=s.user
                 AND x.code=s.code AND x.detail=s.detail ORDER BY active DESC,last_seen DESC,tool LIMIT 1
         );",
+    "CREATE TABLE webhook_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, hostname TEXT NOT NULL, payload TEXT NOT NULL,
+        due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX webhook_due ON webhook_queue(due,id);
+     CREATE TABLE digest_schedule (id INTEGER PRIMARY KEY CHECK(id=1), last_sent INTEGER NOT NULL);
+     ALTER TABLE finding_periods ADD COLUMN initial_level INTEGER NOT NULL DEFAULT 0;
+     UPDATE finding_periods SET initial_level=level;
+     CREATE INDEX opened_periods ON finding_periods(opened_at);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -221,12 +230,18 @@ fn json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
 
-/// Store a report. Returns false when its event batch was already counted
-/// (same `report_id` from the same host): the station state is still updated,
-/// the events are not added again.
+#[cfg(test)]
 pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<bool> {
+    ingest_with_notifications(conn, r, ip, now, None)
+}
+
+/// A duplicate event batch still updates station state. Only actual transitions
+/// to a new finding enqueue alerts, in the same transaction as the report.
+pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, now: i64,
+    config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let host = r.hostname.to_uppercase();
+    let mut alert = crate::notify::Alert::default();
 
     tx.execute(
         "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou)
@@ -284,13 +299,16 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
              WHERE finding_states.state='resolved'"
         )?;
         let mut period = tx.prepare(
-            "INSERT INTO finding_periods(decision,opened_at,tool,level)
-             SELECT id,?5,?6,?7 FROM finding_states WHERE hostname=?1 AND user=?2 AND code=?3 AND detail=?4
+            "INSERT INTO finding_periods(decision,opened_at,tool,level,initial_level)
+             SELECT id,?5,?6,?7,?7 FROM finding_states WHERE hostname=?1 AND user=?2 AND code=?3 AND detail=?4
              ON CONFLICT(decision) WHERE closed_at IS NULL DO UPDATE SET tool=excluded.tool,level=excluded.level
              WHERE tool!=excluded.tool OR level!=excluded.level"
         )?;
         for f in &r.findings {
-            state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            let opened = state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            if opened == 1 {
+                if let Some(config) = config { alert.record(config, f); }
+            }
             period.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now,
                 f.tool, if f.is_mitigated() { 0 } else { f.severity.rank() }])?;
             st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
@@ -343,6 +361,9 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
 
     if fresh {
         add_events(&tx, &host, r, now)?;
+    }
+    if let Some(config) = config {
+        alert.enqueue(&tx, config, &host, now)?;
     }
     tx.commit()?;
     Ok(fresh)
@@ -402,6 +423,7 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     )", [])?;
     // Ids are only needed while an agent may still resend; keep them as long as the data.
     conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM webhook_queue WHERE due < ?1", [cutoff])?;
     Ok(())
 }
 
@@ -411,7 +433,7 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     tx.commit()

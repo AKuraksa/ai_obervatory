@@ -63,6 +63,25 @@ Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai
 
 Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
 
+#### Volitelná upozornění ze serveru
+
+Bez `AO_WEBHOOK_URL` server nic neposílá. V souboru `/etc/ai-observatory/server.env` lze nastavit například
+
+```ini
+AO_WEBHOOK_URL=https://example.invalid/webhook
+AO_WEBHOOK_FORMAT=teams
+AO_WEBHOOK_MIN=high
+AO_DAILY_DIGEST=08:00
+AO_DASHBOARD_URL=http://SERVER:8080
+```
+
+Nahraďte ukázkovou URL adresou příjemce a `SERVER` názvem dostupným správcům. Adresu webhooku chraňte jako heslo. Po úpravě použijte `sudo systemctl restart ai-observatory`. Bez `AO_DASHBOARD_URL` server vychází z `AO_LISTEN`. Při naslouchání na všech rozhraních použije jméno počítače ze služby systemd, mimo službu název `localhost`.
+
+- Výchozí `teams` odesílá Adaptive Card pro [webhook Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received). Použijte tok přijímající POST na URL bez dalšího přihlašování. Volba `json` posílá přímo objekt typu `findings` nebo `digest`.
+- Okamžité upozornění seskupí nové a znovu otevřené nálezy z jednoho hlášení. Práh `AO_WEBHOOK_MIN` má možnosti `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Zpráva obsahuje stanici, uživatele, počty podle závažnosti a odkaz na detail stanice. Obsah nastavení, příkazy a poznámky se neposílají.
+- Bez `AO_DAILY_DIGEST` denní souhrn nechodí. Čas `HH:MM` platí v místním čase serveru. Souhrn počítá od minulého souhrnu (poprvé za 24 h) nová a opětovná otevření, zmizení a z nich výskyty kratší než 24 hodin od nízké závažnosti bez ohledu na práh okamžitých upozornění. Zvlášť uvádí počet známých stanic bez hlášení déle než 24 h a počet počítačů z AD, které se dosud neohlásily.
+- Zpráva čeká ve frontě SQLite i po zmizení nálezu nebo restartu. Doručení běží na pozadí s časovým limitem 5 sekund. Po chybě následují nejvýše dvě opakování za 5 a 30 sekund. Chyby zaznamenává služba do logu. Při změně cílové adresy se čekající zprávy doručí na novou adresu.
+
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
 V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte na výzvu.
@@ -161,7 +180,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 118 testů prošlo (56 agent, 4 protokol, 58 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 123 testů prošlo (56 agent, 4 protokol, 63 server) |
+| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, skutečný Teams Workflows a nové nastavení služby na Debianu zatím neověřeny |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

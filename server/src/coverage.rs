@@ -365,6 +365,7 @@ mod tests {
 
         let (db, reader) = crate::connections(":memory:").unwrap();
         let state = Arc::new(crate::AppState {
+            notifications: None,
             db,
             reader,
             token: "test-token-1234567890".into(),

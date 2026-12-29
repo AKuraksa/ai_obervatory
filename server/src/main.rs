@@ -16,6 +16,7 @@ mod filters;
 mod risks;
 mod history;
 mod report;
+mod notify;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -38,6 +39,7 @@ use proto::{Ack, Report};
 type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
+    notifications: Option<notify::Config>,
     db: Database,
     reader: Database,
     token: String,
@@ -100,7 +102,9 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|fresh| (report, fresh))
+        let at = now();
+        db::ingest_with_notifications(&mut conn, &report, &ip, at, st.notifications.as_ref())
+            .map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
     match res {
@@ -377,7 +381,11 @@ async fn main() {
         }
     };
     maintain(&mut *db.lock().await, now(), retention_days);
-    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
+    let notifications = notify::Config::from_env(&listen).unwrap_or_else(|e| {
+        eprintln!("Upozornění vypnuta. {e}");
+        None
+    });
+    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -401,7 +409,7 @@ async fn main() {
         .route("/health", get(health))
         .merge(dashboard(state.clone()))
         .layer(DefaultBodyLimit::max(16 << 20))
-        .with_state(state);
+        .with_state(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
@@ -410,6 +418,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(config) = &state.notifications {
+        notify::start(state.db.clone(), config.clone());
+    }
     println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", proto::version());
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1200,6 +1211,7 @@ mod downloads {
     fn state(dir: &std::path::Path, path: &str) -> Shared {
         let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
+            notifications: None,
             db, reader,
             token: "t".repeat(16),
             admin_user: "admin".into(),
