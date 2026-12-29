@@ -12,6 +12,7 @@
 //!   AO_ADMIN_PASSWORD  first administrator password, required on bootstrap
 //!   AO_BASIC_AUTH      opt in to preemptive Basic for scripts (1)
 //!   AO_SESSION_IDLE_SECONDS  idle session lifetime, default 28800
+//!   AO_LDAP_URL        optional LDAPS controller (see README for domain, groups and trust)
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
 
 pub mod charts;

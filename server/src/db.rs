@@ -244,6 +244,8 @@ pub const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX audit_time ON audit_log(at);
      CREATE INDEX login_failures ON audit_log(ip,at) WHERE action='login.failed';",
+    "ALTER TABLE accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'local' CHECK(kind IN ('local','ad'));
+     ALTER TABLE dashboard_sessions ADD COLUMN hard_expires INTEGER;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.

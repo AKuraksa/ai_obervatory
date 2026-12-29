@@ -1,3 +1,4 @@
+mod ad;
 use super::*;
 use std::sync::Arc;
 
@@ -65,8 +66,17 @@ impl Client {
 }
 
 async fn with_server(basic: bool, test: impl FnOnce(Client) + Send + 'static) {
+    with_directory(basic, None, test).await;
+}
+
+async fn with_directory(
+    basic: bool,
+    directory: Option<ldap::Directory>,
+    test: impl FnOnce(Client) + Send + 'static,
+) {
     let mut st = crate::downloads::state(std::path::Path::new("."), ":memory:");
     Arc::get_mut(&mut st).unwrap().auth = Config {
+        directory,
         disabled: false,
         basic,
         idle: IDLE,
@@ -355,7 +365,7 @@ fn upgrade_existing_database_bootstraps_once_and_cleanup_keeps_accounts() {
     c.execute("UPDATE audit_log SET at=?1", [at - 8 * 86400]).unwrap();
     audit(&c, "original", "127.0.0.1", "login", "").unwrap();
     c.execute(
-        "INSERT INTO dashboard_sessions VALUES(zeroblob(32),'original',?1)",
+        "INSERT INTO dashboard_sessions(id_hash,username,expires) VALUES(zeroblob(32),'original',?1)",
         [at],
     )
     .unwrap();

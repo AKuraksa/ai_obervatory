@@ -81,6 +81,40 @@ Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`)
 
 V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní) se mažou při startu a poté každou hodinu.
 
+#### Přihlášení účtem Active Directory přes LDAPS
+
+Volitelně lze vedle místních účtů použít jednu doménu AD. Bez `AO_LDAP_URL` zůstává přihlášení pouze místní. Server se připojí k řadiči přímo jako přihlašovaný uživatel. Nepotřebuje servisní účet ani členství Debianu v doméně. Uživatel musí mít právo vyhledat vlastní účet a ověřit členství ve skupinách. Ponechte si funkčního místního správce pro případ výpadku AD.
+
+V `/etc/ai-observatory/server.env` upravte příklad podle své domény. `AO_LDAP_DOMAIN` obsahuje název NetBIOS a příponu UPN oddělené čárkou. Pro obě skupiny použijte úplná DN. Základ vyhledávání musí zahrnovat uživatelské účty v této doméně.
+
+```ini
+AO_LDAP_URL=ldaps://dc01.firma.example:636
+AO_LDAP_DOMAIN=FIRMA,firma.example
+AO_LDAP_BASE_DN=DC=firma,DC=example
+AO_LDAP_ADMIN_GROUP=CN=AO-Admins,OU=Groups,DC=firma,DC=example
+AO_LDAP_READER_GROUP=CN=AO-Readers,OU=Groups,DC=firma,DC=example
+AO_LDAP_CA=/etc/ai-observatory/firma-ca.pem
+AO_LDAP_MAX_SESSION=28800
+```
+
+**Ověření TLS na Debianu.** Soubor s firemní CA ve formátu PEM musí být čitelný pro službu. Zkontrolujte důvěryhodnost řetězce i shodu názvu serveru. Pouhé zobrazení certifikátu úspěšné ověření nepotvrzuje. Přepínač [`-verify_return_error` v OpenSSL](https://docs.openssl.org/3.0/man1/openssl-s_client/) ukončí spojení při chybě ověření.
+
+```bash
+dc=dc01.firma.example
+openssl s_client -connect "$dc:636" -servername "$dc" -verify_hostname "$dc" \
+  -verify_return_error -CAfile /etc/ai-observatory/firma-ca.pem -brief </dev/null
+```
+
+Při úspěchu čekejte `Verification: OK`. Alternativně nahraďte `AO_LDAP_CA` proměnnou `AO_LDAP_PIN` s otiskem SHA-256 koncového certifikátu řadiče (64 hexadecimálních číslic, případně s dvojtečkami). Otisk získejte důvěryhodnou cestou od správce AD. U jeho kopie certifikátu v PEM jej vypíšete příkazem `openssl x509 -in dc01.pem -noout -fingerprint -sha256`. Při ověřování otiskem rozhoduje přesná shoda certifikátu a prokázání držení klíče, jméno a doba platnosti se samostatně nekontrolují. Při obnově certifikátu vyměňte i otisk.
+
+Povoleno je jen `ldaps://` (výchozí port 636). Při neplatné konfiguraci, včetně nastavení obou způsobů ověření najednou, server odmítne start. Po změně restartujte službu příkazem `sudo systemctl restart ai-observatory`. Přihlášení otestujte přes HTTPS na `/login` a zkontrolujte roli v nabídce a účet v auditu.
+
+- Přihlaste se jako `novak`, `FIRMA\novak` nebo `novak@firma.example`. Jméno před zavináčem musí odpovídat `sAMAccountName`. Přesná shoda s místním účtem má přednost. Při shodě krátkých jmen použijte pro AD tvar s doménou. Server po neúspěchu místního přihlášení heslo do AD nepošle.
+- Server odmítne prázdné heslo a přes TLS provede simple bind s UPN. Ověří [identitu přihlášeného uživatele](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/faf0b8c6-8c59-439f-ac62-dc4c078ed715) a vyhledá účet podle `sAMAccountName` s [kontrolou vnořeného členství](https://learn.microsoft.com/en-us/windows/win32/adsi/search-filter-syntax) přes `memberOf` a pravidlo `1.2.840.113556.1.4.1941`. Správce má přednost před čtenářem. Bez potvrzeného členství přístup nevznikne. Na celé ověření má server 5 sekund.
+- Heslo AD se neukládá. V auditu se zobrazí například `FIRMA\novak (AD)`. Místní správce nemůže změnit heslo ani roli doménového účtu. Tyto účty se spravují v AD. V nástěnce uvidíte výsledek posledního ověření.
+- Role se zjišťuje při každém přihlášení. Zjištěná změna role nebo ztráta členství ukončí dosavadní relace účtu. Nezávisle na aktivitě vyprší relace AD nejpozději po `AO_LDAP_MAX_SESSION` sekundách (výchozí hodnota 8 hodin). Platí i kratší limit nečinnosti. Restart serveru ukončí relace AD, místní relace zachová.
+- Neúspěšná přihlášení sdílejí limit místních účtů podle IP. Odmítnutí kvůli limitu se do auditu zapíše nejvýše jednou za minutu z každé IP. Při nedostupnosti řadiče nebo chybě ověření jeho certifikátu zůstávají místní účty dostupné.
+
 #### HTTPS a přechod ze starších verzí
 
 Pro instalaci z balíčku potřebujete OpenSSL. Při prvním spuštění instalátor vygeneruje certifikát s vlastním podpisem na 3 650 dní. Do SAN zahrne jméno serveru, dostupné plné jméno, IP adresy a místní smyčku. Zobrazí SHA-256 otisk certifikátu pro `--pin`. Před přihlášením ověřte v prohlížeči otisk proti výpisu na serveru. Aktualizace původní dvojici souborů zachová. Klíč musí být čitelný pro službu, chraňte ho stejně jako konfiguraci.
@@ -340,7 +374,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 206 testů prošlo (97 agent, 7 protokol, 96 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Automatické testy agenta, protokolu, serveru a sestavení | 215 testů prošlo (97 agent, 7 protokol, 105 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |
