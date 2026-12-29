@@ -395,8 +395,11 @@ pub fn overview(c: &Connection, v: &View) -> String {
         Ok(())
     });
     b.push_str(&dns);
-    b.push_str(r#"</div></div><details class="graphs"><summary>Grafy a vývoj za 90 dní</summary>
-        <p class="muted">Sloupce porovnávají položky na aktuální stránce tabulek.</p><div class="grid2">"#);
+    b.push_str(r#"</div></div><section class="graphs" aria-label="Grafy a vývoj za 90 dní">"#);
+    if !reach.is_empty() || !services.is_empty() {
+        b.push_str(r#"<p class="muted">Sloupce porovnávají položky na aktuální stránce tabulek.</p>"#);
+    }
+    b.push_str(r#"<div class="grid2">"#);
     for (title, label, series) in [
         ("Nejrozšířenější nástroje", "Nástroj", &reach),
         ("Webové AI služby", "Služba", &services),
@@ -408,7 +411,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
     }
     b.push_str("</div>");
     b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
-    b.push_str("</details></div>");
+    b.push_str("</section></div>");
     layout("Přehled", "/", &b)
 }
 

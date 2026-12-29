@@ -118,7 +118,7 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 Na **Přehledu** najdete hned pod souhrnnými počty riziková nastavení a poslední příkazy s názvy stanic. Kliknutím na počet vysokých rizik, vysoce rizikových příkazů nebo zmírněných nálezů otevřete odpovídající seznam. Tabulky na Přehledu ukazují vždy pět řádků na stránku. Dlouhý příkaz lze rozbalit. Výchozí filtry jsou sbalené, po změně zůstanou viditelné.
 
-Pod tabulkami otevřete **Grafy a vývoj za 90 dní**. Sloupce odpovídají právě zobrazeným nástrojům a službám. Při jediném denním souhrnu se zobrazí počty, po druhém přibude časový graf.
+Menší grafy jsou vidět přímo pod tabulkami. Sloupce odpovídají právě zobrazeným nástrojům a službám. Při jediném denním souhrnu se zobrazí počty, po druhém přibude časový graf za posledních 90 dní.
 
 - **Filtry na všech stránkách:** období, OU stanice včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
 - Do počtů stanic a uživatelů s AI vstupují instalace AI nástrojů včetně rozšíření. Samotný VS Code je jen hostitel. V inventáři stanice zůstává, do adopce se nezapočítává. Totéž platí pro samostatné záznamy modelů.

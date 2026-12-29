@@ -821,7 +821,9 @@ mod tests {
     fn overview_prioritizes_findings_and_preserves_filters_in_links() {
         let c = fixture();
         let html = web::overview(&c, &filtered(&c, "/"));
-        let (top, graphs) = html.split_once(r#"<details class="graphs">"#).unwrap();
+        let (top, graphs) = html.split_once(r#"<section class="graphs""#).unwrap();
+        assert!(top.contains(r#"id="overview_dns""#));
+        assert!(!graphs.contains("<details") && !graphs.contains("<summary"));
         assert!(top.contains(r#"<details class="overview-filters">"#));
         assert!(top.contains("/finding/") && top.contains("/host/LAB-PC01"));
         assert!(top.contains("nmap -sn") && !top.contains(r#"<div class="chart">"#));
