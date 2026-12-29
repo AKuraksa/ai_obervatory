@@ -42,6 +42,36 @@ pub struct AgentStatus {
     pub watched: usize,
     /// Last extra report after a settings change.
     pub last_extra: i64,
+    /// `Report.state` of the last report the server confirmed (WP-25).
+    pub last_state: String,
+    pub last_state_at: i64,
+    /// Last confirmed report that was not a regular one (start, stop, ...).
+    pub last_transition: String,
+    pub last_transition_at: i64,
+}
+
+impl AgentStatus {
+    /// The server confirmed a report with this `Report.state`.
+    pub fn note_state(&mut self, state: &str, at: i64) {
+        self.last_state = state.into();
+        self.last_state_at = at;
+        if !state.is_empty() {
+            self.last_transition = state.into();
+            self.last_transition_at = at;
+        }
+    }
+}
+
+/// Czech description of a `Report.state` value for the console.
+pub fn state_label(s: &str) -> &'static str {
+    match s {
+        proto::state::REGULAR => "běžné hlášení",
+        proto::state::START => "start agenta",
+        proto::state::STOP => "zastavení služby",
+        proto::state::SHUTDOWN => "vypnutí nebo restart Windows",
+        proto::state::RESUME => "probuzení nebo skok hodin (např. obnova snapshotu)",
+        _ => "neznámý stav",
+    }
 }
 
 pub fn path_next_to(spool: &Path) -> PathBuf {
@@ -125,5 +155,13 @@ mod tests {
         assert_eq!(places(0), "neběží (spustí se po prvním skenu; starší verze agenta ho nemá)");
         assert_eq!(places(3), "3 místa");
         assert_eq!(places(42), "42 míst");
+    }
+
+    #[test]
+    fn every_state_has_a_label() {
+        for s in proto::state::ALL {
+            assert_ne!(state_label(s), "neznámý stav", "{s:?}");
+        }
+        assert_eq!(state_label("later-version"), "neznámý stav");
     }
 }

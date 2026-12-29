@@ -121,15 +121,24 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         computer_dn: ad.computer_dn,
         computer_ou: ad.computer_ou,
         user_ous: ad.users,
+        // The loop sets the state and interval; a one-off `send` is a regular report.
+        state: String::new(),
+        interval_s: 0,
+        boot_time: win::boot_time(),
     }
 }
 
 pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
+    send_within(cfg, report, Duration::from_secs(10), Duration::from_secs(30))
+}
+
+/// `send` with explicit limits for connecting and for the whole request.
+fn send_within(cfg: &Config, report: &Report, connect: Duration, total: Duration) -> Result<(), String> {
     if cfg.server.is_empty() {
         return Err("není nastaven server (ServerUrl)".into());
     }
     let url = format!("{}/api/v1/report", cfg.server.trim_end_matches('/'));
-    let client = net::Client::new(cfg, Duration::from_secs(10), Duration::from_secs(30))?;
+    let client = net::Client::new(cfg, connect, total)?;
     let mut req = client.agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token));
     // Without a key (older install, or `send` run without admin rights) the server sees an agent "bez klíče".
     // The key goes only to ServerUrl from the registry, never to a server named by --server or AO_SERVER.
@@ -160,11 +169,87 @@ fn ensure_station_key() {
     }
 }
 
-/// How long a stop may wait for a delivery already in flight.
-const STOP_WAIT_SEND: Duration = Duration::from_secs(2);
+/// How long a stop may wait for a delivery already in flight; the stop report
+/// (`STOP_SEND`) follows it, both within `STOP_BUDGET`.
+const STOP_WAIT_SEND: Duration = Duration::from_secs(1);
 /// Total time from a stop request to the spool being written.
 const STOP_BUDGET: Duration = Duration::from_secs(3);
+/// Limit for the stop or shutdown report.
+const STOP_SEND: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(200);
+/// A wall clock that moved this much more (or less) than the monotonic clock
+/// means the station was resumed, e.g. a virtual machine from a snapshot.
+const CLOCK_JUMP_MS: i64 = 2 * 60 * 1000;
+
+/// What the service control handler tells the main loop besides "stop".
+#[derive(Default)]
+pub struct Signals {
+    /// Windows shuts down or restarts, not only the service stops.
+    shutdown: AtomicBool,
+    /// Resumed from sleep or hibernation.
+    resume: AtomicBool,
+}
+
+impl Signals {
+    pub fn shutting_down(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resumed(&self) {
+        self.resume.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Watches the wall clock against the monotonic one.
+struct ClockWatch {
+    mono: Instant,
+    wall_ms: i64,
+}
+
+impl ClockWatch {
+    fn new(mono: Instant, wall_ms: i64) -> Self {
+        ClockWatch { mono, wall_ms }
+    }
+
+    /// The jump in milliseconds since the last check, when it exceeds `CLOCK_JUMP_MS`.
+    fn jumped(&mut self, mono: Instant, wall_ms: i64) -> Option<i64> {
+        let expected = self.wall_ms + mono.duration_since(self.mono).as_millis() as i64;
+        let skew = wall_ms - expected;
+        (self.mono, self.wall_ms) = (mono, wall_ms);
+        (skew.abs() > CLOCK_JUMP_MS).then_some(skew)
+    }
+}
+
+/// Marker written by `install` just before it stops the running service to
+/// replace the binary. The new version starts seconds later and says "start",
+/// so the old one sends no stop report (the server would announce a stopped agent).
+fn upgrade_marker(spool: &std::path::Path) -> PathBuf {
+    spool.with_file_name("upgrade.flag")
+}
+
+/// A marker older than this is left over from an install that failed.
+const UPGRADE_MARKER_AGE: i64 = 5 * 60;
+
+pub fn mark_upgrade() {
+    let p = upgrade_marker(&spool::default_path());
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&p, now().to_string()) {
+        log!("značku aktualizace {} nejde zapsat: {e}", p.display());
+    }
+}
+
+fn upgrade_pending(spool: &std::path::Path, now: i64) -> bool {
+    std::fs::read_to_string(upgrade_marker(spool))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|at| (0..=UPGRADE_MARKER_AGE).contains(&(now - at)))
+}
+
+fn wall_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
 
 /// Quiet time after the last settings change before the agent scans again.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -208,16 +293,17 @@ pub struct LoopOpts {
     pub build: BuildFn,
     /// Create the station key in HKLM when it is missing (service and `run`).
     pub station_key: bool,
+    /// Stop reason and resume, from the service control handler.
+    pub signals: Arc<Signals>,
+    /// Wall clock in Unix milliseconds, compared with `Instant` to notice a resume.
+    pub wall_ms: Box<dyn Fn() -> i64 + Send>,
 }
 
 impl LoopOpts {
     pub fn service(verbose: bool) -> Self {
-        // Spread 300 stations over the first minutes after boot.
-        let first_report = if verbose {
-            Duration::from_secs(15)
-        } else {
-            Duration::from_secs(20 + (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 100) as u64)
-        };
+        // The "start" report goes out within about 5 s (scan included), 1–3 s
+        // apart between stations so a whole floor booting at once is spread a little.
+        let first_report = Duration::from_millis(1000 + (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 2000) as u64);
         LoopOpts {
             verbose,
             first_report,
@@ -229,6 +315,8 @@ impl LoopOpts {
             config: Box::new(Config::load),
             build: Arc::new(full_report),
             station_key: true,
+            signals: Arc::new(Signals::default()),
+            wall_ms: Box::new(wall_ms),
         }
     }
 }
@@ -291,16 +379,40 @@ struct Scanned {
     plan: Option<watch::Plan>,
     fp: u64,
     sent: Result<Option<Delivered>, String>,
+    /// The scan without its events, for the stop report.
+    inventory: Option<Report>,
 }
 
 struct InFlight {
     rx: Receiver<Scanned>,
     batch: Pending,
     kind: Kind,
+    state: &'static str,
+}
+
+fn interval_s(cfg: &Config) -> u32 {
+    u32::try_from(cfg.interval_min.saturating_mul(60)).unwrap_or(u32::MAX)
+}
+
+/// Stop or shutdown report: the last scan's inventory unchanged (no new scan,
+/// and an older server keeps the station as it was), with the events of `p`.
+fn final_report(inventory: &Report, p: &Pending, state: &'static str, cfg: &Config) -> Report {
+    let mut r = inventory.clone();
+    r.state = state.into();
+    r.interval_s = interval_s(cfg);
+    r.boot_time = win::boot_time();
+    r.generated_at = now();
+    r.period_seconds = (p.until - p.since).max(0) as u64;
+    r.report_id = p.id.clone();
+    r.usage = p.usage.clone();
+    r.activity = p.activity.clone();
+    r.web = p.web.clone();
+    r.errors.extend(dropped_notes(Dropped { total: p.dropped, risky: p.dropped_risky }));
+    r
 }
 
 /// Scan and deliver aside, so a slow disk or a hanging server never delays a stop.
-fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: Option<u64>) -> Receiver<Scanned> {
+fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: Option<u64>, state: &'static str) -> Receiver<Scanned> {
     let period = (batch.until - batch.since).max(0) as u64;
     let (tx, rx) = channel();
     let job = batch.clone();
@@ -308,6 +420,17 @@ fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: O
         let started = Instant::now();
         let (mut report, reads) = watch::record(|| build(&job, period));
         report.report_id = job.id.clone();
+        report.state = state.into();
+        report.interval_s = interval_s(&cfg);
+        report.boot_time = win::boot_time();
+        let notes = dropped_notes(Dropped { total: job.dropped, risky: job.dropped_risky });
+        let inventory = Report {
+            usage: Vec::new(),
+            activity: Vec::new(),
+            web: Vec::new(),
+            errors: report.errors.iter().filter(|e| !notes.contains(e)).cloned().collect(),
+            ..report.clone()
+        };
         let scan_ms = started.elapsed().as_millis();
         let plan = watch::plan_here(&reads);
         let fp = fingerprint(&report);
@@ -318,7 +441,7 @@ fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: O
                 Some(Delivered { installs: report.installs.len(), findings: report.findings.len(), activity: report.activity.len(), scan_ms })
             })
         };
-        let _ = tx.send(Scanned { plan: Some(plan), fp, sent });
+        let _ = tx.send(Scanned { plan: Some(plan), fp, sent, inventory: Some(inventory) });
     });
     rx
 }
@@ -413,6 +536,8 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     let collected = Arc::new(Mutex::new(Collected::default()));
     let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now(), unsent: None };
 
+    // This is the new version an upgrade started, or the marker is stale.
+    let _ = std::fs::remove_file(upgrade_marker(&opts.spool));
     let saved = spool::load(&opts.spool);
     // A spool file exists until everything is delivered.
     let mut spooled = !saved.is_empty();
@@ -486,8 +611,26 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     let mut last_extra: Option<Instant> = None;
     // Fingerprint of the last report the server confirmed.
     let mut known: Option<u64> = None;
+    // State for the next report, until the server confirms one that carried it.
+    let mut pending_state: &'static str = proto::state::START;
+    // Send a full report now instead of at `next_report`.
+    let mut resume_due = false;
+    let mut clock = ClockWatch::new(Instant::now(), (opts.wall_ms)());
+    // Inventory of the last scan in this run, repeated in the stop report.
+    let mut last_scan: Option<Report> = None;
 
     while !stop.load(Ordering::SeqCst) {
+        if opts.signals.resume.swap(false, Ordering::SeqCst) {
+            log!("probuzení ze spánku, posílám hlášení");
+            resume_due = true;
+        }
+        if let Some(skew) = clock.jumped(Instant::now(), (opts.wall_ms)()) {
+            log!("systémové hodiny poskočily o {} s (obnova snapshotu nebo změna času), posílám hlášení", skew / 1000);
+            resume_due = true;
+        }
+        if resume_due {
+            pending_state = proto::state::RESUME;
+        }
         if opts.sensors && Instant::now() >= next_dns {
             dns::sample(&mut state.web);
             next_dns = Instant::now() + DNS_EVERY;
@@ -505,7 +648,8 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         }
         if inflight.is_none() {
             let t = Instant::now();
-            let kind = if t >= next_report {
+            let kind = if t >= next_report || resume_due {
+                resume_due = false;
                 Some(Kind::Regular)
             } else {
                 // After the changes settle (or a storm runs long), at most once per gap,
@@ -520,18 +664,21 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                 // The scan sees every change made until now.
                 dirty = None;
                 let batch = state.next_batch();
-                let rx = start_scan((opts.config)(), &batch, opts.build.clone(), kind, known);
-                inflight = Some(InFlight { rx, batch, kind });
+                let rx = start_scan((opts.config)(), &batch, opts.build.clone(), kind, known, pending_state);
+                inflight = Some(InFlight { rx, batch, kind, state: pending_state });
             }
         }
         if let Some(f) = &inflight {
             let result = match f.rx.try_recv() {
                 Err(TryRecvError::Empty) => None,
                 Ok(r) => Some(r),
-                Err(TryRecvError::Disconnected) => Some(Scanned { plan: None, fp: 0, sent: Err("vlákno odesílání skončilo chybou".into()) }),
+                Err(TryRecvError::Disconnected) => Some(Scanned { plan: None, fp: 0, sent: Err("vlákno odesílání skončilo chybou".into()), inventory: None }),
             };
             if let Some(result) = result {
                 let f = inflight.take().unwrap();
+                if result.inventory.is_some() {
+                    last_scan = result.inventory;
+                }
                 if let (Some(tx), Some(plan)) = (&plan_tx, result.plan) {
                     let _ = tx.send(plan);
                 }
@@ -548,9 +695,14 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                     }
                     Ok(Some(d)) => {
                         let what = if extra { "mimořádný report po změně nastavení" } else { "report" };
-                        log!("{what} odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
+                        let tag = if f.state.is_empty() { String::new() } else { format!(" (stav {})", f.state) };
+                        log!("{what}{tag} odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
                         failures = 0;
                         known = Some(result.fp);
+                        health.note_state(f.state, now());
+                        if pending_state == f.state {
+                            pending_state = proto::state::REGULAR;
+                        }
                         health.last_attempt = now();
                         health.last_ok = now();
                         health.last_error.clear();
@@ -613,24 +765,72 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     // Stop: bounded waits only, then spool whatever was not delivered.
     let deadline = Instant::now() + STOP_BUDGET;
     watcher_stop.store(true, Ordering::Relaxed);
+    let final_state = if opts.signals.shutdown.load(Ordering::SeqCst) { proto::state::SHUTDOWN } else { proto::state::STOP };
+    // A delivery in flight goes first, so the stop report is the last thing
+    // the server hears and repeats the newest inventory.
     if let Some(f) = inflight.take() {
-        match f.rx.recv_timeout(STOP_WAIT_SEND) {
-            Ok(Scanned { sent: Ok(Some(_)), .. }) => {
-                log!("report odeslán během zastavování");
-                state.unsent = None;
-            }
-            Ok(Scanned { sent: Ok(None), .. }) => {
-                if state.unsent.is_none() {
-                    state.give_back(f.batch);
+        match f.rx.recv_timeout(STOP_WAIT_SEND.min(deadline.saturating_duration_since(Instant::now()))) {
+            Ok(r) => {
+                if r.inventory.is_some() {
+                    last_scan = r.inventory;
                 }
-            }
-            Ok(Scanned { sent: Err(e), .. }) => {
-                log!("odeslání selhalo: {e}");
-                state.unsent = Some(f.batch);
+                match r.sent {
+                    Ok(Some(_)) => {
+                        log!("report odeslán během zastavování");
+                        state.unsent = None;
+                        health.note_state(f.state, now());
+                    }
+                    Ok(None) => {
+                        if state.unsent.is_none() {
+                            state.give_back(f.batch);
+                        }
+                    }
+                    Err(e) => {
+                        log!("odeslání selhalo: {e}");
+                        state.unsent = Some(f.batch);
+                    }
+                }
             }
             Err(_) => {
                 log!("odeslání nedokončeno, dávku ukládám do spoolu");
                 state.unsent = Some(f.batch);
+            }
+        }
+    }
+    // Tell the server, with the events not yet delivered. Without a scan in
+    // this run there is no inventory to repeat, and an empty one would clear
+    // the station on a server that does not know `state`.
+    let upgrade = final_state == proto::state::STOP && upgrade_pending(&opts.spool, now());
+    match &last_scan {
+        _ if upgrade => log!("zastavení kvůli aktualizaci agenta, hlášení o zastavení se neposílá"),
+        None => log!("hlášení o zastavení neodesláno: v tomto běhu zatím neproběhl sken"),
+        Some(inventory) => {
+            let batch = state.next_batch();
+            let cfg = (opts.config)();
+            let report = final_report(inventory, &batch, final_state, &cfg);
+            let limit = STOP_SEND.min(deadline.saturating_duration_since(Instant::now()));
+            let (tx, rx) = channel();
+            // Aside, so even a name lookup that ignores the timeouts cannot hold up the stop.
+            std::thread::spawn(move || {
+                let _ = tx.send(send_within(&cfg, &report, limit, limit));
+            });
+            let failed = match rx.recv_timeout(limit) {
+                Ok(Ok(())) => {
+                    log!("hlášení o zastavení odesláno (stav {final_state})");
+                    health.note_state(final_state, now());
+                    state.unsent = None;
+                    None
+                }
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some(format!("server neodpověděl do {} ms", limit.as_millis())),
+            };
+            if let Some(e) = failed {
+                log!("hlášení o zastavení neodesláno: {e}");
+                health.last_error = format!("hlášení o zastavení neodesláno: {e}").chars().take(300).collect();
+                // The server may have stored it: keep its events under the same id.
+                if !batch.is_empty() {
+                    state.unsent = Some(batch);
+                }
             }
         }
     }
@@ -745,6 +945,9 @@ fn print_status() -> i32 {
             println!("  procesy:       {}", status::collector_name(h.collector));
             println!("  poslední pokus: {}", status::age(h.last_attempt, now));
             println!("  poslední OK:   {}", status::age(h.last_ok, now));
+            for l in state_lines(&h, now) {
+                println!("{l}");
+            }
             if !h.last_error.is_empty() {
                 println!("  poslední chyba: {} (neúspěchů po sobě: {})", h.last_error, h.failures);
                 problems.push(if h.last_error.starts_with(net::PIN_MISMATCH) {
@@ -787,6 +990,19 @@ fn print_status() -> i32 {
     } else {
         1
     }
+}
+
+/// The station state the server last confirmed, for `status` (WP-25).
+fn state_lines(h: &status::AgentStatus, now: i64) -> Vec<String> {
+    if h.last_state_at <= 0 {
+        return vec!["  odeslaný stav: zatím žádný (starší verze agenta stav neposílá)".into()];
+    }
+    let mut lines = vec![format!("  odeslaný stav: {} ({})", status::state_label(&h.last_state), status::age(h.last_state_at, now))];
+    if !h.last_state.is_empty() || h.last_transition_at <= 0 {
+        return lines;
+    }
+    lines.push(format!("  poslední změna: {} ({})", status::state_label(&h.last_transition), status::age(h.last_transition_at, now)));
+    lines
 }
 
 /// Last line of `status`. A warning alone keeps the result "v pořádku" (exit 0).
@@ -1141,6 +1357,8 @@ mod loop_tests {
             config: Box::new(move || Config { server: format!("http://127.0.0.1:{port}"), token: "test-token".into(), interval_min: 15, ..Default::default() }),
             build: Arc::new(events_only),
             station_key: false,
+            signals: Arc::new(Signals::default()),
+            wall_ms: Box::new(wall_ms),
         }
     }
 
@@ -1292,6 +1510,273 @@ mod loop_tests {
         assert_eq!(unsent.activity.len(), 1, "events lost after a failed delivery");
         assert_eq!(unsent.usage[0].seconds, 90);
         assert!(kept.current.usage.is_empty(), "usage counted twice");
+    }
+
+    // ------------------------------------------------------------ station state (WP-25)
+
+    /// Answers the n-th request with `answers[n]` (the last one repeats):
+    /// `Some(status)`, or `None` to hold the connection without answering.
+    /// Every connection has its own thread, so a hanging one blocks no other.
+    fn scripted_server(answers: Vec<Option<u16>>) -> (u16, std::sync::mpsc::Receiver<(Instant, Report)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (n, conn) in listener.incoming().enumerate() {
+                let Ok(mut s) = conn else { return };
+                let answer = answers[n.min(answers.len() - 1)];
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let done = |buf: &[u8]| {
+                        let text = String::from_utf8_lossy(buf);
+                        text.find("\r\n\r\n").is_some_and(|h| {
+                            let len = text[..h]
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            buf.len() >= h + 4 + len
+                        })
+                    };
+                    while !done(&buf) {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let _ = tx.send((Instant::now(), body(&String::from_utf8_lossy(&buf))));
+                    match answer {
+                        Some(code) => {
+                            let body = if code == 200 { r#"{"ok":true}"# } else { r#"{"ok":false}"# };
+                            let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        }
+                        None => std::thread::sleep(Duration::from_secs(60)),
+                    }
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    /// Reports with one install, so a stop report can be checked for the repeated inventory.
+    fn with_install(p: &Pending, period: u64) -> Report {
+        Report { installs: vec![proto::Install { tool: "demo".into(), name: "Demo".into(), ..Default::default() }], ..events_only(p, period) }
+    }
+
+    fn state_opts(path: &std::path::Path, port: u16) -> LoopOpts {
+        let mut o = opts(path.to_path_buf(), port);
+        o.build = Arc::new(with_install);
+        o
+    }
+
+    fn run(o: LoopOpts) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        (stop, std::thread::spawn(move || agent_loop(&s, o)))
+    }
+
+    #[test]
+    fn start_report_within_5_s_and_stop_report_within_2_s() {
+        let path = tmp_spool("state-stop");
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        let mut o = state_opts(&path, port);
+        // The production delay, not a test value.
+        o.first_report = LoopOpts::service(false).first_report;
+        assert!(o.first_report <= Duration::from_secs(3), "{:?}", o.first_report);
+        let started = Instant::now();
+        let (stop, runner) = run(o);
+        let (at, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report within 5 s");
+        assert!(at - started < Duration::from_secs(5), "start report after {:?}", at - started);
+        assert_eq!(first.state, proto::state::START);
+        assert_eq!(first.interval_s, 15 * 60);
+        assert!(first.boot_time > 1_500_000_000 && first.boot_time <= now(), "{}", first.boot_time);
+        assert_eq!(first.installs.len(), 1);
+        // The state was confirmed, so it is not repeated.
+        std::thread::sleep(Duration::from_millis(600));
+        let status_path = status::path_next_to(&path);
+        assert_eq!(status::load(&status_path).unwrap().last_state, proto::state::START);
+
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let (at, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no stop report");
+        assert!(at - asked < Duration::from_secs(2), "stop report after {:?}", at - asked);
+        runner.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "stop took {:?}", asked.elapsed());
+        assert_eq!(last.state, proto::state::STOP);
+        assert_eq!((last.hostname.as_str(), last.installs.len()), ("TEST-PC", 1), "inventory must be repeated");
+        assert_eq!(last.boot_time, first.boot_time);
+        assert!(requests.try_recv().is_err(), "one stop report only");
+        let h = status::load(&status_path).unwrap();
+        assert_eq!((h.last_state.as_str(), h.last_transition.as_str(), h.pid), ("stop", "stop", 0));
+        assert!(!path.exists(), "nothing undelivered, no spool");
+    }
+
+    #[test]
+    fn shutdown_report_carries_undelivered_events_under_their_id() {
+        let path = tmp_spool("state-shutdown");
+        spool::save(&path, &synthetic("arp -a")).unwrap();
+        // The start report is refused, the shutdown report accepted.
+        let (port, requests) = scripted_server(vec![Some(500), Some(200)]);
+        let o = state_opts(&path, port);
+        let signals = o.signals.clone();
+        let (stop, runner) = run(o);
+        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        assert_eq!((first.state.as_str(), first.activity.len()), ("start", 1));
+        std::thread::sleep(Duration::from_millis(600));
+        signals.shutting_down();
+        stop.store(true, Ordering::SeqCst);
+        let (_, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no shutdown report");
+        runner.join().unwrap();
+        assert_eq!(last.state, proto::state::SHUTDOWN);
+        assert_eq!(last.report_id, first.report_id, "the undelivered batch keeps its id");
+        assert_eq!(last.activity[0].cmdline, "arp -a");
+        assert_eq!(last.usage[0].seconds, 90);
+        assert_eq!(last.installs.len(), 1);
+        assert!(!path.exists(), "events delivered with the shutdown report, no spool");
+    }
+
+    #[test]
+    fn stop_with_a_hanging_server_takes_under_5_s_and_keeps_the_spool() {
+        let path = tmp_spool("state-hang");
+        spool::save(&path, &synthetic("whoami /all")).unwrap();
+        // The start report is refused (events stay), the stop report never answered.
+        let (port, requests) = scripted_server(vec![Some(500), None]);
+        let (stop, runner) = run(state_opts(&path, port));
+        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        std::thread::sleep(Duration::from_millis(600));
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let (_, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no stop report");
+        assert_eq!(last.state, proto::state::STOP);
+        runner.join().unwrap();
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(5), "stop took {took:?}");
+        assert!(took < STOP_BUDGET + Duration::from_millis(800), "stop took {took:?}, budget {STOP_BUDGET:?}");
+        let kept = spool::load(&path);
+        let unsent = kept.unsent.expect("events lost");
+        assert_eq!((unsent.id.as_str(), unsent.activity[0].cmdline.as_str()), (first.report_id.as_str(), "whoami /all"));
+        let h = status::load(&status::path_next_to(&path)).unwrap();
+        assert!(h.last_error.starts_with("hlášení o zastavení neodesláno"), "{}", h.last_error);
+        assert_ne!(h.last_state, proto::state::STOP);
+    }
+
+    #[test]
+    fn stop_for_an_upgrade_sends_no_stop_report_but_keeps_the_events() {
+        let path = tmp_spool("state-upgrade");
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        // A marker left over from an earlier, failed install is removed at start.
+        std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
+        let (stop, runner) = run(state_opts(&path, port));
+        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        assert!(!upgrade_marker(&path).exists(), "stale marker not removed at start");
+        std::thread::sleep(Duration::from_millis(600));
+        // `install` of a new version, just before it stops the service.
+        std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert!(requests.recv_timeout(Duration::from_millis(500)).is_err(), "no stop report during an upgrade");
+
+        // A marker older than five minutes is ignored: the stop report goes out.
+        let (stop, runner) = run(state_opts(&path, port));
+        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        std::thread::sleep(Duration::from_millis(600));
+        std::fs::write(upgrade_marker(&path), (now() - 10 * 60).to_string()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).expect("no stop report").1.state, proto::state::STOP);
+        assert!(upgrade_pending(&path, now() - 10 * 60 + 1) && !upgrade_pending(&path, now()));
+        assert!(!upgrade_pending(&tmp_spool("state-no-marker"), now()));
+    }
+
+    #[test]
+    fn stop_before_the_first_scan_sends_nothing() {
+        let path = tmp_spool("state-early");
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        let mut o = state_opts(&path, port);
+        o.first_report = Duration::from_secs(60);
+        let (stop, runner) = run(o);
+        std::thread::sleep(Duration::from_millis(400));
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        // An empty inventory would clear the station on a server that ignores `state`.
+        assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn clock_jump_and_power_resume_send_a_full_resume_report() {
+        let path = tmp_spool("state-resume");
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let mut o = state_opts(&path, port);
+        let off = offset.clone();
+        o.wall_ms = Box::new(move || wall_ms() + off.load(Ordering::SeqCst));
+        let signals = o.signals.clone();
+        let (stop, runner) = run(o);
+        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        assert_eq!(first.state, proto::state::START);
+        std::thread::sleep(Duration::from_millis(600));
+
+        // A minute is ordinary clock correction: nothing is sent.
+        offset.fetch_add(60_000, Ordering::SeqCst);
+        assert!(requests.recv_timeout(Duration::from_millis(1500)).is_err(), "a small correction is not a resume");
+
+        // A virtual machine restored from a snapshot: the clock jumps ahead, also backwards.
+        for jump in [10 * 60_000, -3 * 3_600_000] {
+            let at = Instant::now();
+            offset.fetch_add(jump, Ordering::SeqCst);
+            let (got, r) = requests.recv_timeout(Duration::from_secs(5)).expect("no resume report");
+            assert!(got - at < Duration::from_secs(2), "resume report after {:?}", got - at);
+            assert_eq!(r.state, proto::state::RESUME, "jump {jump}");
+            assert_eq!(r.installs.len(), 1, "a resume report is a full one");
+            assert_ne!(r.report_id, first.report_id);
+            std::thread::sleep(Duration::from_millis(600));
+        }
+
+        // Woken from sleep.
+        signals.resumed();
+        let (_, r) = requests.recv_timeout(Duration::from_secs(5)).expect("no report after the power event");
+        assert_eq!(r.state, proto::state::RESUME);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(status::load(&status::path_next_to(&path)).unwrap().last_state, proto::state::RESUME);
+        assert!(requests.try_recv().is_err(), "one report per resume");
+
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).expect("no stop report").1.state, proto::state::STOP);
+    }
+
+    #[test]
+    fn clock_watch_tells_a_jump_from_drift() {
+        let t0 = Instant::now();
+        let mut c = ClockWatch::new(t0, 1_000_000);
+        // Both clocks advance together, or with a small correction.
+        assert_eq!(c.jumped(t0 + Duration::from_secs(10), 1_010_000), None);
+        assert_eq!(c.jumped(t0 + Duration::from_secs(20), 1_020_000 + 90_000), None);
+        // The wall clock moved 5 minutes more than the monotonic one.
+        assert_eq!(c.jumped(t0 + Duration::from_secs(21), 1_111_000 + 300_000), Some(300_000));
+        // Backwards: restored without time sync.
+        assert_eq!(c.jumped(t0 + Duration::from_secs(22), 1_412_000 - 600_000), Some(-600_000));
+        // After a jump the new clock is the reference.
+        assert_eq!(c.jumped(t0 + Duration::from_secs(23), 813_000), None);
+    }
+
+    #[test]
+    fn status_shows_the_last_state() {
+        let now = 1_800_000_000;
+        let none = status::AgentStatus::default();
+        assert_eq!(state_lines(&none, now), vec!["  odeslaný stav: zatím žádný (starší verze agenta stav neposílá)"]);
+        let mut h = status::AgentStatus::default();
+        h.note_state(proto::state::START, now - 600);
+        assert_eq!(state_lines(&h, now), vec!["  odeslaný stav: start agenta (před 10 min)"]);
+        h.note_state(proto::state::REGULAR, now - 60);
+        assert_eq!(
+            state_lines(&h, now),
+            vec!["  odeslaný stav: běžné hlášení (před 1 min)", "  poslední změna: start agenta (před 10 min)"]
+        );
+        h.note_state(proto::state::SHUTDOWN, now - 5);
+        assert_eq!(state_lines(&h, now), vec!["  odeslaný stav: vypnutí nebo restart Windows (před 5 s)"]);
     }
 
     // ------------------------------------------------------------ station key (WP-14)
@@ -1580,6 +2065,10 @@ mod loop_tests {
         assert!(st.status().last_extra > 0);
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
+        // Only the stop report follows, with the last scan's findings and no new scan.
+        let last = body(&requests.try_recv().expect("no stop report"));
+        assert_eq!(last.state, proto::state::STOP);
+        assert!(last.findings.is_empty(), "{:?}", codes(&last));
         assert!(requests.try_recv().is_err(), "no more reports expected");
     }
 
