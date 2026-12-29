@@ -10,6 +10,12 @@
 # -Pin stores the SHA-256 fingerprint of the server certificate (ServerCertSha256)
 # for an https:// server; it can also be set by Group Policy Preferences.
 # The station key is created once by the agent and kept on every later run.
+#
+# -RequireSignature installs only an ao-agent.exe with a valid Authenticode
+# signature that Windows trusts. -SignerThumbprint (SHA-1 thumbprint of the
+# signing certificate, several separated by commas while a certificate is being
+# replaced) also refuses a binary signed by anyone else and implies
+# -RequireSignature. The check runs on the local copy that is then executed.
 [CmdletBinding()]
 param(
     [string]$Share,
@@ -17,9 +23,29 @@ param(
     [string]$Server,
     [ValidatePattern('^[0-9A-Fa-f: ]{64,95}$')]
     [string]$Pin,
-    [switch]$NoTask
+    [switch]$NoTask,
+    [switch]$RequireSignature,
+    [ValidatePattern('^[0-9A-Fa-f:, ]+$')]
+    [string[]]$SignerThumbprint
 )
 $ErrorActionPreference = 'Stop'
+$signers = @($SignerThumbprint | ForEach-Object { $_ -split ',' } | ForEach-Object { ($_ -replace '[: ]', '').ToUpperInvariant() } | Where-Object { $_ })
+foreach ($t in $signers) { if ($t -notmatch '^[0-9A-F]{40}$') { throw "Otisk certifikátu $t nemá 40 hex znaků (SHA-1)." } }
+if ($signers) { $RequireSignature = $true }
+
+# Throws unless the file is signed as required. A thumbprint mismatch is
+# reported first, so a binary signed by someone else is named as such.
+function Assert-AOSignature([string]$File, [string]$Shown) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    $thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { '' }
+    if ($signers -and $thumb -and $thumb -notin $signers) {
+        throw "Instalace odmítnuta (-RequireSignature): $Shown je podepsán jiným certifikátem ($($sig.SignerCertificate.Subject), otisk $thumb), očekáváno $($signers -join ', ')."
+    }
+    if ($sig.Status -ne 'Valid') {
+        throw "Instalace odmítnuta (-RequireSignature): $Shown nemá platný podpis ($($sig.Status)). $($sig.StatusMessage)"
+    }
+    if ($signers -and !$thumb) { throw "Instalace odmítnuta (-RequireSignature): u $Shown chybí certifikát podpisu." }
+}
 if (!$Share) {
     $Share = $PSScriptRoot
     if (!(Test-Path -LiteralPath (Join-Path $Share 'ao-agent.exe'))) {
@@ -34,6 +60,7 @@ $tmp = Join-Path $env:TEMP ("ao-agent-" + [guid]::NewGuid().ToString('N') + '.ex
 $oldToken = $env:AO_TOKEN
 try {
     Copy-Item -LiteralPath $src -Destination $tmp
+    if ($RequireSignature) { Assert-AOSignature $tmp $src }
     $extra = @()
     if ($Pin) { $extra = @('--pin', ($Pin -replace '[: ]', '')) }
     if ($Server) {
@@ -59,6 +86,7 @@ if ($isSystem -and !$Server -and !$NoTask) {
     $taskName = 'Update'
     $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -Share `"$Share`""
     if ($Pin) { $arguments += " -Pin $($Pin -replace '[: ]', '')" }
+    if ($signers) { $arguments += " -SignerThumbprint $($signers -join ',')" } elseif ($RequireSignature) { $arguments += ' -RequireSignature' }
     $existing = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue
     $current = if ($existing) { ($existing.Actions | Select-Object -First 1).Arguments } else { $null }
     if ($current -ne $arguments) {

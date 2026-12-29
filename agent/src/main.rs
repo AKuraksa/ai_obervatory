@@ -704,10 +704,34 @@ fn connection_lines(cfg: &Config, found: &stationkey::Found) -> (Vec<String>, Ve
     (lines, problems, warnings)
 }
 
+/// SHA-256 of a file as lowercase hex, the same form as `SHA256SUMS` and
+/// `Get-FileHash` (there upper case). Reads the whole file (the agent is ~2.5 MB).
+fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    Ok(proto::station::hex(&proto::station::sha256(&std::fs::read(path)?)))
+}
+
+/// `status` lines naming this program and its SHA-256, so an administrator can
+/// compare the binary on the station with `SHA256SUMS` of a reproduced build.
+fn binary_lines(exe: std::io::Result<PathBuf>) -> Vec<String> {
+    match exe {
+        Ok(p) => vec![
+            format!("  program:       {}", p.display()),
+            match file_sha256(&p) {
+                Ok(h) => format!("  SHA-256:       {h}"),
+                Err(e) => format!("  SHA-256:       nelze spočítat ({e})"),
+            },
+        ],
+        Err(e) => vec![format!("  program:       cestu nelze zjistit ({e})")],
+    }
+}
+
 fn print_status() -> i32 {
     let cfg = Config::load();
     let now = now();
     println!("AI Observatory agent {}", proto::version());
+    for l in binary_lines(std::env::current_exe()) {
+        println!("{l}");
+    }
     println!("  služba:        {}", service::status());
     let found = stationkey::read(&stationkey::Store::machine());
     let (lines, mut problems, warnings) = connection_lines(&cfg, &found);
@@ -1383,6 +1407,26 @@ mod loop_tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(warnings, vec!["nešifrované spojení"]);
         assert!(text.contains("šifrování:     NEŠIFROVANÉ SPOJENÍ"), "{text}");
+    }
+
+    #[test]
+    fn status_shows_sha256_of_the_program() {
+        let dir = std::env::temp_dir().join(format!("ao-binhash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ao-agent.exe");
+        std::fs::write(&exe, b"abc").unwrap();
+        let lines = binary_lines(Ok(exe.clone()));
+        assert_eq!(lines[0], format!("  program:       {}", exe.display()));
+        // Known answer, the same value as `sha256sum` and `Get-FileHash` print.
+        assert_eq!(lines[1], "  SHA-256:       ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::remove_file(&exe).unwrap();
+        assert!(binary_lines(Ok(exe)).join("\n").contains("nelze spočítat"));
+        let gone = binary_lines(Err(std::io::Error::other("x")));
+        assert_eq!(gone, vec!["  program:       cestu nelze zjistit (x)".to_string()]);
+        // The test binary itself: what `current_exe` gives must hash.
+        let own = binary_lines(std::env::current_exe());
+        assert!(own[1].len() == "  SHA-256:       ".len() + 64, "{own:?}");
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

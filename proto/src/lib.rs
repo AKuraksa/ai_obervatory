@@ -16,7 +16,8 @@ pub mod station;
 
 pub const PROTOCOL: u32 = 1;
 
-/// Build identity set by build.sh / build.ps1 (`<commit>[-dirty].<UTC time>`), "dev" otherwise.
+/// Build identity set by build.sh / build.ps1 (`<commit>[-dirty].<UTC time of the commit>`),
+/// "dev" otherwise. The commit time, not the build time, keeps release builds reproducible.
 pub const BUILD: &str = match option_env!("AO_BUILD") {
     Some(b) => b,
     None => "dev",

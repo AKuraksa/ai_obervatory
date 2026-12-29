@@ -1,0 +1,12 @@
+[package]
+name = "ao-buildtools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Release helpers for build.ps1 and build.sh (SBOM, PE header check). Never shipped to stations."
+publish = false
+
+[dependencies]
+proto = { version = "3.0.0-alpha.1", path = "../proto", package = "ao-proto" }
+serde_json = "1.0.157"
+toml = "1.2.3"
