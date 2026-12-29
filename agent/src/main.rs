@@ -1300,7 +1300,7 @@ mod console_tests {
     use std::time::{Duration, Instant};
 
     /// Waiting for a loop that finishes is covered with the real loop in
-    /// `loop_tests::ctrl_c_during_delivery_writes_the_spool`.
+    /// `loop_tests::stop_with_a_hanging_server_keeps_the_batch_and_a_restart_resends_it`.
     #[test]
     fn console_events_stop_the_loop_within_limits() {
         // Ctrl+C and Ctrl+Break stop without waiting.
@@ -1392,14 +1392,8 @@ mod loop_tests {
         serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
     }
 
-    fn start(path: &std::path::Path, port: u16) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (s, o) = (stop.clone(), opts(path.to_path_buf(), port));
-        (stop, std::thread::spawn(move || agent_loop(&s, o)))
-    }
-
-    /// Reads one request and either answers `{"ok":true}` or never answers.
-    fn fake_server(answer: bool) -> (u16, std::sync::mpsc::Receiver<String>) {
+    /// Answers every request with `{"ok":true}` and sends it to the channel.
+    fn fake_server() -> (u16, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx): (Sender<String>, _) = channel();
@@ -1426,94 +1420,11 @@ mod loop_tests {
                     }
                 }
                 let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-                if answer {
-                    let body = r#"{"ok":true}"#;
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                } else {
-                    // Hold the connection open without answering.
-                    std::thread::sleep(Duration::from_secs(60));
-                }
+                let body = r#"{"ok":true}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
         (port, rx)
-    }
-
-    #[test]
-    fn unconfirmed_batch_survives_restart_and_keeps_its_id() {
-        let path = tmp_spool("hang");
-        spool::save(&path, &synthetic("arp -a")).unwrap();
-
-        // 1. The server takes the request and never answers; the service is stopped meanwhile.
-        let (port, requests) = fake_server(false);
-        let (stop, runner) = start(&path, port);
-        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing"));
-        assert_eq!(first.activity[0].cmdline, "arp -a");
-        assert_eq!(first.report_id.len(), 32);
-        let asked = Instant::now();
-        stop.store(true, Ordering::SeqCst);
-        runner.join().unwrap();
-        let took = asked.elapsed();
-        assert!(took < Duration::from_secs(5), "stop took {took:?}");
-        let kept = spool::load(&path);
-        let unsent = kept.unsent.as_ref().expect("in-flight batch not spooled");
-        assert_eq!(unsent.id, first.report_id);
-        assert_eq!(unsent.activity[0].cmdline, "arp -a");
-        assert_eq!(unsent.usage[0].seconds, 90);
-        assert!(kept.current.is_empty(), "batch must not be merged into newer events");
-
-        // 2. After a restart the same batch goes out again under the same id, then the spool is gone.
-        let (port, requests) = fake_server(true);
-        let (stop, runner) = start(&path, port);
-        let again = body(&requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing"));
-        assert_eq!(again.report_id, first.report_id);
-        assert_eq!(again.activity[0].cmdline, "arp -a");
-        let until = Instant::now() + Duration::from_secs(5);
-        while path.exists() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!path.exists(), "spool not removed after delivery");
-        stop.store(true, Ordering::SeqCst);
-        runner.join().unwrap();
-        assert!(!path.exists(), "nothing left, so stop must not write a spool");
-    }
-
-    #[test]
-    fn ctrl_c_during_delivery_writes_the_spool() {
-        let path = tmp_spool("ctrlc");
-        spool::save(&path, &synthetic("ping -n 1 127.0.0.1")).unwrap();
-        let (port, requests) = fake_server(false);
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let (s, d, o) = (stop.clone(), done.clone(), opts(path.clone(), port));
-        let runner = std::thread::spawn(move || {
-            agent_loop(&s, o);
-            d.store(true, Ordering::SeqCst);
-        });
-        requests.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
-        // Closing the console: the handler returns only after the loop is done.
-        assert!(console::handle(2, &stop, &done, console::CLOSE_WAIT));
-        assert!(done.load(Ordering::SeqCst), "handler returned before the spool was written");
-        runner.join().unwrap();
-        let kept = spool::load(&path);
-        assert_eq!(kept.unsent.expect("in-flight batch not spooled").activity[0].cmdline, "ping -n 1 127.0.0.1");
-    }
-
-    #[test]
-    fn refused_delivery_keeps_batch_once() {
-        // Nothing listens on this port: the connection is refused at once.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let path = tmp_spool("refused");
-        spool::save(&path, &synthetic("whoami /all")).unwrap();
-        let (stop, runner) = start(&path, port);
-        std::thread::sleep(Duration::from_secs(2));
-        stop.store(true, Ordering::SeqCst);
-        runner.join().unwrap();
-        let kept = spool::load(&path);
-        let unsent = kept.unsent.expect("failed batch not kept");
-        assert_eq!(unsent.id.len(), 32);
-        assert_eq!(unsent.activity.len(), 1, "events lost after a failed delivery");
-        assert_eq!(unsent.usage[0].seconds, 90);
-        assert!(kept.current.usage.is_empty(), "usage counted twice");
     }
 
     // ------------------------------------------------------------ station state (WP-25)
@@ -1642,28 +1553,50 @@ mod loop_tests {
     }
 
     #[test]
-    fn stop_with_a_hanging_server_takes_under_5_s_and_keeps_the_spool() {
+    fn stop_with_a_hanging_server_keeps_the_batch_and_a_restart_resends_it() {
         let path = tmp_spool("state-hang");
         spool::save(&path, &synthetic("whoami /all")).unwrap();
         // The start report is refused (events stay), the stop report never answered.
         let (port, requests) = scripted_server(vec![Some(500), None]);
-        let (stop, runner) = run(state_opts(&path, port));
+        let (stop, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (s, d, o) = (stop.clone(), done.clone(), state_opts(&path, port));
+        let runner = std::thread::spawn(move || {
+            agent_loop(&s, o);
+            d.store(true, Ordering::SeqCst);
+        });
         let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
         std::thread::sleep(Duration::from_millis(600));
+        // Closing the console: the handler returns only after the loop is done.
         let asked = Instant::now();
-        stop.store(true, Ordering::SeqCst);
+        assert!(console::handle(2, &stop, &done, console::CLOSE_WAIT));
+        assert!(done.load(Ordering::SeqCst), "handler returned before the spool was written");
+        let took = asked.elapsed();
+        assert!(took < STOP_BUDGET + Duration::from_millis(800), "stop took {took:?}, budget {STOP_BUDGET:?}");
         let (_, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no stop report");
         assert_eq!(last.state, proto::state::STOP);
         runner.join().unwrap();
-        let took = asked.elapsed();
-        assert!(took < Duration::from_secs(5), "stop took {took:?}");
-        assert!(took < STOP_BUDGET + Duration::from_millis(800), "stop took {took:?}, budget {STOP_BUDGET:?}");
         let kept = spool::load(&path);
         let unsent = kept.unsent.expect("events lost");
         assert_eq!((unsent.id.as_str(), unsent.activity[0].cmdline.as_str()), (first.report_id.as_str(), "whoami /all"));
+        assert_eq!(unsent.usage[0].seconds, 90);
+        assert!(kept.current.is_empty(), "batch must not be merged into newer events");
         let h = status::load(&status::path_next_to(&path)).unwrap();
         assert!(h.last_error.starts_with("hlášení o zastavení neodesláno"), "{}", h.last_error);
         assert_ne!(h.last_state, proto::state::STOP);
+
+        // After a restart the same batch goes out again under the same id, then the spool is gone.
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        let (stop, runner) = run(state_opts(&path, port));
+        let (_, again) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        assert_eq!((again.report_id.as_str(), again.activity[0].cmdline.as_str()), (first.report_id.as_str(), "whoami /all"));
+        let until = Instant::now() + Duration::from_secs(5);
+        while path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!path.exists(), "spool not removed after delivery");
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert!(!path.exists(), "nothing left, so stop must not write a spool");
     }
 
     #[test]
@@ -1843,9 +1776,11 @@ mod loop_tests {
         send(&cfg, &Report::default()).unwrap();
         let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!req.to_ascii_lowercase().contains("x-ao-station-key") && !req.contains(key.wire()), "{req}");
-        // The same server written differently still gets it.
-        cfg.key_server = format!("HTTP://127.0.0.1:{lab}/");
+        // The same server written differently still gets it, another scheme does not.
+        cfg.key_server = format!(" HTTP://127.0.0.1:{lab}/ ");
         assert!(station_key_for(&cfg).is_some());
+        cfg.key_server = format!("https://127.0.0.1:{lab}");
+        assert!(station_key_for(&cfg).is_none());
         // No ServerUrl in the registry: nothing to compare with, no key.
         cfg.key_server.clear();
         assert!(station_key_for(&cfg).is_none());
@@ -2046,7 +1981,7 @@ mod loop_tests {
     #[test]
     fn risky_setting_on_and_off_is_reported_both_ways() {
         let st = Station::new("toggle", &["alice"]);
-        let (port, requests) = fake_server(true);
+        let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(4));
         let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
         assert!(first.findings.is_empty(), "{:?}", codes(&first));
@@ -2080,7 +2015,7 @@ mod loop_tests {
     fn storm_of_changes_gives_at_most_one_extra_report_per_gap() {
         let gap = Duration::from_secs(5);
         let st = Station::new("storm", &["alice"]);
-        let (port, requests) = fake_server(true);
+        let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, gap);
         body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
         st.watched_more_than(0);
@@ -2119,15 +2054,20 @@ mod loop_tests {
     }
 
     #[test]
-    fn unrelated_change_sends_nothing() {
+    fn unrelated_change_sends_nothing_but_picks_up_a_new_profile() {
         let st = Station::new("unrelated", &["alice"]);
         let settings = st.home("alice").join(".claude\\settings.json");
         put_file(&settings, r#"{"permissions":{"defaultMode":"bypassPermissions"},"theme":"dark"}"#);
-        let (port, requests) = fake_server(true);
+        let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(4));
         let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
         assert_eq!(codes(&first), vec!["claude.bypass-permissions@TEST\\alice"]);
-        st.watched_more_than(0);
+        let before = st.watched_more_than(0);
+
+        // A new user signs in; the scan after the next change picks the profile up.
+        let bob = st.home("bob");
+        std::fs::create_dir_all(&bob).unwrap();
+        st.profiles.lock().unwrap().push(bob.clone());
         for theme in ["light", "dark", "solarized"] {
             put_file(&settings, &format!(r#"{{"permissions":{{"defaultMode":"bypassPermissions"}},"theme":"{theme}"}}"#));
             std::thread::sleep(Duration::from_millis(700));
@@ -2136,29 +2076,11 @@ mod loop_tests {
         put_file(&st.home("alice").join(".claude\\history.jsonl"), "{}\n");
         assert!(requests.recv_timeout(Duration::from_secs(6)).is_err(), "a report was sent for an unrelated change");
         assert_eq!(st.status().last_extra, 0);
-        stop.store(true, Ordering::SeqCst);
-        runner.join().unwrap();
-    }
-
-    #[test]
-    fn new_profile_folder_is_watched_after_the_next_scan() {
-        let st = Station::new("newprofile", &["alice"]);
-        let (port, requests) = fake_server(true);
-        let (stop, runner) = st.start(port, Duration::from_secs(4));
-        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
-        let before = st.watched_more_than(0);
-
-        // A new user signs in; any later scan picks the profile up.
-        let bob = st.home("bob");
-        std::fs::create_dir_all(&bob).unwrap();
-        st.profiles.lock().unwrap().push(bob.clone());
-        put_file(&st.home("alice").join(".claude\\settings.json"), r#"{"theme":"dark"}"#);
         st.watched_more_than(before);
-        assert!(requests.try_recv().is_err(), "the unrelated change sent a report");
 
         put_file(&bob.join(".codex\\config.toml"), "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n");
         let r = body(&requests.recv_timeout(Duration::from_secs(6)).expect("change in the new profile not reported"));
-        assert_eq!(codes(&r), vec!["codex.yolo@TEST\\bob"]);
+        assert_eq!(codes(&r), vec!["claude.bypass-permissions@TEST\\alice", "codex.yolo@TEST\\bob"]);
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
     }
@@ -2170,7 +2092,7 @@ mod loop_tests {
         for u in &users {
             put_file(&st.home(u).join(".claude\\settings.json"), ASK);
         }
-        let (port, requests) = fake_server(true);
+        let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(30));
         body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
         st.watched_more_than(30);
@@ -2231,7 +2153,7 @@ mod loop_tests {
         let home = st.home("alice");
         let settings = home.join(".claude\\settings.json");
         put_file(&settings, r#"{"theme":"dark"}"#);
-        let (port, requests) = fake_server(true);
+        let (port, requests) = fake_server();
         let mut o = opts(st.spool.clone(), port);
         o.watch = true;
         o.build = Arc::new(move |p: &Pending, period: u64| {

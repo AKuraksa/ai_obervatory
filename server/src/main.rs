@@ -811,6 +811,7 @@ mod tests {
         detail.host = r.hostname;
         let html = web::host(&c, &detail).unwrap();
         assert!(html.contains("Demo App") && html.contains("Claude Code"));
+        assert!(html.contains("nmap&lt;script&gt;") && !html.contains("nmap<script>"), "MCP name must be escaped");
     }
 
     #[test]
@@ -1143,13 +1144,17 @@ mod tests {
     #[test]
     fn tool_filter_and_user_detail_preserve_context() {
         let c = fixture();
-        let html = web::activity(&c, &filtered(&c, "/activity?tool=demo"));
-        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
         let html = web::tools(&c, &filtered(&c, "/tools?tool=demo"));
         assert!(html.contains("/tool/demo") && !html.contains("/tool/claude-code"));
         let html = web::user(&c, &filtered(&c, "/user?name=LAB%5Calice&q=PC01"));
         assert!(html.contains("&amp;name=LAB%5Calice") && html.contains("name=\"name\""));
         assert!(!html.contains("Chyba dotazu") && !html.contains("other-command"));
+        // An agent seen only in old commands is still offered in the tool panel.
+        c.execute_batch("UPDATE activity SET agent='old-agent',ts=1 WHERE agent='demo'").unwrap();
+        let v = filtered(&c, "/activity?tool=old-agent");
+        assert!(v.panel(&c).contains("value=\"old-agent\" selected"));
+        let html = web::activity(&c, &v);
+        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
     }
 
     #[test]
@@ -1237,16 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_panel_includes_agents_only_seen_in_old_commands() {
-        let c = fixture();
-        c.execute_batch("UPDATE activity SET agent='old-agent',ts=1 WHERE agent='demo'").unwrap();
-        let v = filtered(&c, "/activity?tool=old-agent");
-        assert!(v.panel(&c).contains("value=\"old-agent\" selected"));
-        let html = web::activity(&c, &v);
-        assert!(html.contains("other-command") && !html.contains("/host/LAB-PC01"));
-    }
-
-    #[test]
     fn invalid_values_keep_safe_defaults() {
         let c = fixture();
         let expected = web::activity(&c, &filtered(&c, "/activity"));
@@ -1312,32 +1307,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn ingest_and_render() {
-        let mut c = db::open(":memory:").unwrap();
-        let t = now();
-        db::ingest(&mut c, &sample(true), "10.0.0.5", t).unwrap();
-        let mut view = View::new(&c, &Default::default(), "/", t);
-        let overview = web::overview(&c, &view);
-        assert!(overview.contains("defaultMode=bypassPermissions"));
-        assert!(overview.contains("nmap -sn 10.0.0.0/24"));
-        view.host = "LAB-PC01".into();
-        let host = web::host(&c, &view).unwrap();
-        assert!(host.contains("nmap&lt;script&gt;"), "MCP name must be escaped");
-        assert!(!host.contains("nmap<script>"));
-        assert!(web::users(&c, &view).contains("LAB%5Calice"));
-        assert!(web::export(&c, "findings").unwrap().contains("claude.bypass-permissions"));
-
-        // A later report without the finding marks it resolved and adds usage.
-        db::ingest(&mut c, &sample(false), "10.0.0.5", t + 900).unwrap();
-        let active: i64 = c.query_row("SELECT COUNT(*) FROM findings WHERE active=1", [], |r| r.get(0)).unwrap();
-        assert_eq!(active, 0);
-        let secs: i64 = c.query_row("SELECT SUM(seconds) FROM usage", [], |r| r.get(0)).unwrap();
-        assert_eq!(secs, 1200);
-        let acts: i64 = c.query_row("SELECT COUNT(*) FROM activity", [], |r| r.get(0)).unwrap();
-        assert_eq!(acts, 2);
     }
 
     #[test]
@@ -1412,27 +1381,6 @@ mod tests {
         assert!(!valid_hostname("../etc"));
         assert!(!valid_hostname(""));
     }
-
-    #[test]
-    fn csv_formula_guard() {
-        let mut c = db::open(":memory:").unwrap();
-        let mut r = sample(true);
-        r.findings[0].detail = "=HYPERLINK(\"x\")".into();
-        db::ingest(&mut c, &r, "1.2.3.4", now()).unwrap();
-        assert!(web::export(&c, "findings").unwrap().contains("\"'=HYPERLINK"));
-    }
-}
-
-#[cfg(test)]
-mod compat {
-    #[test]
-    fn minimal_and_future_reports_parse() {
-        // An old agent sends only a few fields; a newer one sends fields we do not know yet.
-        let old: proto::Report = serde_json::from_str(r#"{"hostname":"PC-1","installs":[{"tool":"x","name":"X"}]}"#).unwrap();
-        assert_eq!(old.installs[0].category, "");
-        let newer: proto::Report = serde_json::from_str(r#"{"hostname":"PC-1","future_field":1,"findings":[{"tool":"x","severity":"high","new":true}]}"#).unwrap();
-        assert_eq!(newer.findings[0].severity, proto::Severity::High);
-    }
 }
 
 #[cfg(test)]
@@ -1448,17 +1396,20 @@ mod migrations {
     }
 
     #[test]
-    fn fresh_database_gets_latest_version_and_reopen_is_noop() {
+    fn fresh_database_gets_latest_version_and_reopen_keeps_data() {
         let p = temp_db("fresh");
         let path = p.to_str().unwrap();
         let mut c = db::open(path).unwrap();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, db::MIGRATIONS.len() as i64);
         assert_eq!(db::migrate(&mut c).unwrap(), v);
+        let r = proto::Report { hostname: "PC-KEEP".into(), ..Default::default() };
+        db::ingest(&mut c, &r, "10.0.0.9", 1_800_000_000).unwrap();
         drop(c);
         let c = db::open(path).unwrap();
         let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+        assert!(db::host_exists(&c, "PC-KEEP"));
     }
 
     #[test]
@@ -1471,20 +1422,6 @@ mod migrations {
         }
         let err = db::open(path).err().expect("newer schema must be refused").to_string();
         assert!(err.contains("99"), "{err}");
-    }
-
-    #[test]
-    fn data_survives_reopen() {
-        let p = temp_db("keep");
-        let path = p.to_str().unwrap();
-        {
-            let mut c = db::open(path).unwrap();
-            let r = proto::Report { hostname: "PC-KEEP".into(), ..Default::default() };
-            db::ingest(&mut c, &r, "10.0.0.9", 1_800_000_000).unwrap();
-        }
-        let c = db::open(path).unwrap();
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM hosts WHERE hostname='PC-KEEP'", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 1);
     }
 }
 

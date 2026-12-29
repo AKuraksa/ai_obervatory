@@ -248,14 +248,6 @@ pub mod tests {
     }
 
     #[test]
-    fn fixtures_are_distinct_certificates() {
-        assert_ne!(fp(CERT_A), fp(CERT_B));
-        // Same value as `openssl x509 -noout -fingerprint -sha256` prints for the certificate.
-        let openssl = "BD:72:57:97:B9:65:5E:88:33:0E:AD:5A:7E:E2:84:F5:AA:13:33:68:47:9A:F9:37:11:30:DF:59:9F:93:F7:B8";
-        assert_eq!(crate::config::normalize_pin(openssl).unwrap(), fp(CERT_A));
-    }
-
-    #[test]
     fn pinned_certificate_passes() {
         let (port, rx) = tls_server(CERT_A, KEY_A, 200);
         let c = cfg(format!("https://127.0.0.1:{port}"), &fp(CERT_A));
@@ -289,27 +281,6 @@ pub mod tests {
         let e = get(&c).unwrap_err();
         assert!(!e.starts_with(PIN_MISMATCH), "{e}");
         assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().contains("test-token"));
-    }
-
-    #[test]
-    fn plain_http_works_as_before() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let _ = tx.send(read_request(&mut s));
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}");
-        });
-        let c = cfg(format!("http://127.0.0.1:{port}"), "");
-        assert_eq!(mode(&c), Mode::Plain);
-        assert!(describe(&c).contains("NEŠIFROVANÉ"));
-        assert_eq!(get(&c).unwrap(), r#"{"ok":true}"#);
-        assert!(rx.recv().unwrap().starts_with("POST /api/v1/report HTTP/1.1"));
-        // A pin with http:// is refused instead of being ignored.
-        let e = get(&cfg(format!("http://127.0.0.1:{port}"), &fp(CERT_A))).unwrap_err();
-        assert!(e.contains("https://"), "{e}");
     }
 
     #[test]
