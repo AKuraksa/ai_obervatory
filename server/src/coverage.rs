@@ -130,8 +130,14 @@ pub fn parse(csv: &str) -> Input<Inventory> {
 }
 
 // A new snapshot only changes membership in the AD list, never station data.
-pub fn import(c: &mut Connection, computers: Inventory) -> rusqlite::Result<()> {
+#[cfg(test)]
+fn import(c: &mut Connection, computers: Inventory) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
+    replace(&tx, computers)?;
+    tx.commit()
+}
+
+pub fn replace(tx: &rusqlite::Transaction, computers: Inventory) -> rusqlite::Result<()> {
     tx.execute("UPDATE ad_computers SET active=0 WHERE active=1", [])?;
     {
         let mut insert = tx.prepare(
@@ -143,7 +149,7 @@ pub fn import(c: &mut Connection, computers: Inventory) -> rusqlite::Result<()> 
             insert.execute(params![host, pc.dn, pc.logon])?;
         }
     }
-    tx.commit()
+    Ok(())
 }
 
 struct Coverage {
@@ -244,6 +250,7 @@ pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
             b.push_str("</table></div>");
         }
     }
+    if !crate::auth::show_controls() { return Ok(layout("Pokrytí", "/coverage", &b)); }
     b.push_str(r#"<h2>Import seznamu z AD</h2><div class="banner">
         <p>V PowerShellu s modulem ActiveDirectory spusťte tento příkaz a vyberte vytvořený soubor.</p><code>"#);
     b.push_str(&esc(EXPORT));
@@ -368,15 +375,14 @@ mod tests {
             require_station_key: false,
             tls_install: None,
             notifications: None,
+            auth: crate::auth::Config::scripts(&db),
             db,
             reader,
             token: "test-token-1234567890".into(),
-            admin_user: "admin".into(),
-            admin_password: "test".into(),
             retention_days: 180,
             agent_dir: Default::default(),
         });
-        let app = crate::dashboard(state.clone()).with_state(state);
+        let app = crate::dashboard(state.clone()).with_state(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -404,7 +410,7 @@ mod tests {
             };
             let upload = "POST /coverage/import";
             let page = "GET /coverage";
-            assert!(request(page, false, "").starts_with("HTTP/1.1 401"));
+            assert!(request(page, false, "").starts_with("HTTP/1.1 303"));
             assert!(request(upload, false, "Name\nDENIED").starts_with("HTTP/1.1 401"));
             assert!(!request(page, true, "").contains("DENIED"));
             let ok = request(upload, true, "\u{feff}Name;LastLogonDate\r\nlab-http;2026");

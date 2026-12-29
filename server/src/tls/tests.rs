@@ -57,13 +57,15 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
     fs::write(dir.join("ao-agent.exe"),[]).unwrap();
     fs::write(dir.join("ao-agent.version"),"test").unwrap();
     let mut st = crate::downloads::state(&dir,":memory:");
+    let auth = crate::auth::Config::scripts(&st.db);
+    Arc::get_mut(&mut st).unwrap().auth = auth;
     Arc::get_mut(&mut st).unwrap().tls_install = Some((secure.clone(),fingerprint.clone()));
     let (tx,rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(crate::serve(st,socket,Some(identity),Some(legacy),async { let _ = rx.await; }));
     // A client that never starts TLS must not stall others.
     let slow = TcpStream::connect(addr).await.unwrap();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(client)).timeout(Duration::from_secs(5)).build();
+        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(client)).timeout(Duration::from_secs(5)).redirects(0).build();
         let send = |base: &str| {
             let mut request = agent.post(&format!("{base}/api/v1/report"))
                 .set("Authorization","Bearer tttttttttttttttt").set("X-Forwarded-Proto","https");
@@ -73,7 +75,12 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
             let response = request.send_string(r#"{"hostname":"LAB"}"#).unwrap();
             assert_eq!(response.status(),200);
         };
-        let page = |path: &str| agent.get(&format!("{secure}{path}")).call().unwrap().into_string().unwrap();
+        assert!(matches!(agent.get(&format!("{http}/login")).call(),Err(ureq::Error::Status(404,_))));
+        let login = agent.post(&format!("{secure}/login")).set("Origin",&secure)
+            .send_form(&[("username","admin"),("password","test")]).unwrap();
+        assert_eq!(login.status(),303);
+        let cookie = login.header("Set-Cookie").unwrap().split(';').next().unwrap();
+        let page = |path: &str| agent.get(&format!("{secure}{path}")).set("Cookie",cookie).call().unwrap().into_string().unwrap();
         assert!(page("/health").contains("version"));
         assert!(matches!(agent.get(&format!("{http}/hosts")).call(),Err(ureq::Error::Status(404,_))));
         send(&http);

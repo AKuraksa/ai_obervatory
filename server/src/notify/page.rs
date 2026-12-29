@@ -50,14 +50,14 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
             <span>Test odešle všem zapnutým kanálům zprávu bez údajů o stanicích a uživatelích.</span>
             <button type="submit">Odeslat zkušební zprávu</button></form>"#);
     } else {
-        html.push_str("<p>Test je dostupný jen při zapnutém přihlašování.</p>");
+        html.push_str("<p>Test může odeslat jen přihlášený správce.</p>");
     }
     Ok(layout("Upozornění", "/notifications", &html))
 }
 
 pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let config = st.notifications.clone();
-    let authenticated = !st.admin_password.is_empty();
+    let authenticated = !st.auth.disabled && crate::auth::show_controls();
     crate::read_dashboard(&st, move |c| {
         match render(c,config.as_ref(),q.get("test").is_some_and(|s| s=="queued"),authenticated) {
             Ok(html) => Html(html).into_response(),
@@ -66,20 +66,12 @@ pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>
     }).await
 }
 
-pub async fn test_message(State(st): State<Shared>) -> Response {
-    if st.admin_password.is_empty() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+pub async fn test_message(State(st): State<Shared>, axum::Extension(actor): axum::Extension<crate::Actor>) -> Response {
     let Some(config) = st.notifications.clone() else { return StatusCode::CONFLICT.into_response() };
-    let mut db = st.db.clone().lock_owned().await;
-    let result = tokio::task::spawn_blocking(move || -> Result<()> {
-        let tx = db.transaction()?;
+    crate::auth::admin_write(&st, actor, move |tx, actor| {
         let at = crate::now();
-        config.queue(&tx, "", at, Message::Test { at, text: "Zkušební zpráva z AI Observatory.".into() })?;
-        tx.commit()
-    }).await;
-    match result {
-        Ok(Ok(())) => Redirect::to("/notifications?test=queued").into_response(),
-        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+        config.queue(tx, "", at, Message::Test { at, text: "Zkušební zpráva z AI Observatory.".into() })?;
+        actor.log(tx,"notifications.test","")?;
+        Ok(Redirect::to("/notifications?test=queued").into_response())
+    }).await
 }

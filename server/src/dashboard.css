@@ -18,6 +18,13 @@ header svg {width:19px; height:19px; fill:none; stroke:currentColor; stroke-widt
 .brand {font-size:17px; font-weight:700; letter-spacing:-.4px; padding:2px 6px 26px; gap:8px; color:white}
 .brand svg {width:34px; height:34px; color:#68e0ce}
 header nav {display:grid; gap:5px}
+.identity {border-top:1px solid #395164; padding:14px 12px 0; color:#d5e0ea}
+header form button {width:100%}
+body.signin {padding:20px; display:grid; min-height:100vh; place-items:center}
+.signin main.banner {width:min(100%,400px); padding:28px; margin:auto}
+.signin main strong {color:var(--accent)}
+.signin h1 {margin-top:12px}
+.signin .banner form {display:grid; gap:16px; margin-top:16px}
 header nav a:hover {background:#203d52; color:white; text-decoration:none}
 header [aria-current] {background:#174d54; color:#adfff0; box-shadow:inset 3px 0 #5dd9c3}
 main,footer {max-width:1640px; margin:auto; padding:30px clamp(16px,2.4vw,44px)}

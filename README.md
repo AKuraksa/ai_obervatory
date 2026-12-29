@@ -64,6 +64,23 @@ Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai
 
 Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
 
+#### Přihlášení, role a audit
+
+Při prvním spuštění nad databází bez účtů vytvoří server správce z `AO_ADMIN_USER` (výchozí `admin`) a `AO_ADMIN_PASSWORD`. Platí to i po aktualizaci ze sdíleného hesla. Pro vzdálený přístup k nástěnce zapněte HTTPS podle následující části. V prohlížeči otevřete `/login` a po přihlášení zvolte **Změnit heslo**. Pak můžete původní heslo ze `server.env` odstranit. Změna proměnných při dalším startu existující účty ani hesla nepřepíše.
+
+| Role | Oprávnění |
+|---|---|
+| Čtenář (`reader`) | Prohlížení dat a reportů, export CSV, změna vlastního hesla a odhlášení |
+| Správce (`admin`) | Navíc správa účtů, audit, import z AD, změny stavu rizik, stažení agenta, mazání stanic, rušení vazby klíče a test upozornění |
+
+Na stránce **Účty** (`/accounts`) založte každému vlastní účet. Po vytvoření nebo resetu musí uživatel dočasné heslo nahradit vlastním a znovu se přihlásit. Nové heslo má alespoň 12 znaků a nejvýše 1 024 bajtů. Změna role, blokace, odblokování i změna hesla ukončí všechny relace daného účtu. Posledního aktivního správce nelze zablokovat ani převést na čtenáře. Pro případ ztráty hesla mějte druhého správce.
+
+Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`). Tlačítko **Odhlásit se** ji zruší okamžitě. Cookie má příznaky `HttpOnly`, `Secure` a `SameSite=Strict`. Server ukládá jen otisk ID relace a pro hesla používá PBKDF2-HMAC-SHA256 s náhodnou solí a 600 000 iteracemi. Po chybě se odezva prodlouží. Po pěti chybách ze stejné IP za poslední minutu server další pokusy dočasně odmítá (HTTP 429).
+
+**Skripty** mohou po nastavení `AO_BASIC_AUTH=1` poslat hlavičku Basic rovnou s požadavkem přes HTTPS. Výchozí stav je vypnuto. Platí stejná hesla, role a omezení pokusů. Dočasné heslo nejprve změňte v prohlížeči. Přepínač `AO_NO_AUTH=1` slouží pouze k místním testům na `127.0.0.1`. Správa účtů, audit, test upozornění a rušení vazby jsou v tomto režimu nedostupné. Přihlašování agentů se nemění.
+
+V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní) se mažou při startu a poté každou hodinu.
+
 #### HTTPS a přechod ze starších verzí
 
 Pro instalaci z balíčku potřebujete OpenSSL. Při prvním spuštění instalátor vygeneruje certifikát s vlastním podpisem na 3 650 dní. Do SAN zahrne jméno serveru, dostupné plné jméno, IP adresy a místní smyčku. Zobrazí SHA-256 otisk certifikátu pro `--pin`. Před přihlášením ověřte v prohlížeči otisk proti výpisu na serveru. Aktualizace původní dvojici souborů zachová. Klíč musí být čitelný pro službu, chraňte ho stejně jako konfiguraci.
@@ -258,7 +275,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 191 testů prošlo (92 agent, 7 protokol, 92 server) |
+| Automatické testy agenta, protokolu a serveru | 195 testů prošlo (92 agent, 7 protokol, 96 server) |
+| Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |
 | Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení jen pro server z `ServerUrl`, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. |
