@@ -147,6 +147,7 @@ Bez nastaveného kanálu server nic neposílá. V `/etc/ai-observatory/server.en
 # AO_WEBHOOK_URL=https://example.invalid/webhook
 AO_NOTIFY_DETAIL=hosts
 AO_NOTIFY_BATCH=60
+AO_NOTIFY_STOP_DELAY=600
 AO_WEBHOOK_MIN=high
 # AO_NOTIFY_OFFLINE_HOURS=8
 # AO_DAILY_DIGEST=08:00
@@ -165,7 +166,8 @@ Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
 
 Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a celkový počet zahozených zpráv. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
 
-- **Stav stanice** se oznamuje stejnými kanály jako nálezy. Zastavení agenta bez vypnutí počítače má vysokou závažnost (`station.stop`). Při řádném vypnutí se upozornění neposílá. Pro jedno upozornění po více než osmi hodinách ve stavu **Nedostupná** nastavte `AO_NOTIFY_OFFLINE_HOURS=8` a `AO_WEBHOOK_MIN=medium` nebo nižší. Tato událost má střední závažnost (`station.missing`). Počet hodin je celé číslo, výchozí `0` upozornění na nedostupnost vypíná.
+- **Agent zastaven** se na nástěnce a v historii objeví ihned. S upozorněním `station.stop` (vysoká závažnost) server počká standardně 10 minut. Prodlevu nastavíte v sekundách přes `AO_NOTIFY_STOP_DELAY`. Pokud před jejím uplynutím přijde start, obnovení, běžné hlášení nebo vypnutí počítače, server upozornění zruší. Krátký restart služby při aktualizaci tak zprávu nevyvolá. Opakované hlášení o zastavení ani restart serveru neposouvají původní termín. Po uplynutí prodlevy se upozornění zařadí do běžného slučování podle `AO_NOTIFY_BATCH`. Hodnota `AO_NOTIFY_STOP_DELAY=0` ho do slučování zařadí hned.
+- **Nedostupná stanice** může vyvolat jedno upozornění za výpadek. Například pro upozornění po více než osmi hodinách ve stavu **Nedostupná** nastavte `AO_NOTIFY_OFFLINE_HOURS=8` a `AO_WEBHOOK_MIN=medium` nebo nižší. Tato událost má střední závažnost (`station.missing`). Počet hodin je celé číslo, výchozí `0` upozornění na nedostupnost vypíná.
 - **Slučování zpráv** nastavíte v sekundách přes `AO_NOTIFY_BATCH`. První nový nebo znovu otevřený nález či upozornění na stav stanice spustí v každém kanálu okno dlouhé standardně 60 sekund. Další události okno neprodlužují. Po jeho konci odejde společná zpráva. Hodnota `0` vypíná slučování mezi hlášeními. Rozpracované okno přežije restart včetně původního času uzavření.
 - **Závažnost** vybírá `AO_WEBHOOK_MIN` s možnostmi `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Zpráva ukazuje počet stanic a počty nálezů podle závažnosti. Druhy rizik řadí podle počtu různých stanic. U každého uvádí název z katalogu (u neznámého kód) a nejvyšší zjištěnou závažnost.
 - **Podrobnosti** určuje `AO_NOTIFY_DETAIL` pro všechny kanály. Volba `counts` vynechá jména stanic a uživatelů. Odkaz vede na Stanice, pokud zpráva obsahuje změnu dostupnosti, jinak u nálezů na Rizika. Výchozí `hosts` přidá až deset stanic a počet dalších. Při jediné stanici vede odkaz přímo na její detail. `users` přidá i uživatele uvedených stanic. Nikdy se neposílají obsahy nastavení, detaily nálezů, příkazy ani poznámky. Adresu nástěnky lze změnit přes `AO_DASHBOARD_URL`, jinak vychází z `AO_LISTEN` a při naslouchání na všech rozhraních ze jména serveru v systemd.
@@ -380,8 +382,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 225 testů prošlo (97 agent, 8 protokol, 114 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
-| Dostupnost stanic | Na syntetických hlášeních ověřeny přechody, starý agent, migrace ze schématu 16, filtry, historie a sloučená upozornění na 127.0.0.1. Skutečné vypnutí a obnovení stanice ve VM zatím neověřeno. |
+| Automatické testy agenta, protokolu, serveru a sestavení | 229 testů prošlo (97 agent, 8 protokol, 118 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Dostupnost stanic | Na syntetických hlášeních ověřeny přechody, starý agent, migrace ze schémat 16 a 17, filtry, historie a sloučená upozornění na 127.0.0.1. Testy prodlevy zahrnují návrat po minutě, hromadný restart služeb na 300 stanicích a opětovné otevření databáze při čekání na upozornění. Skutečné vypnutí a obnovení stanice ve VM zatím neověřeno. |
 | Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |

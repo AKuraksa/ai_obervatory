@@ -90,7 +90,10 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
     let now = clock_ms();
     let at = now / 1000;
     let (id,attempts,part,payload,events,created) = {
-        let c = db.blocking_lock();
+        let mut c = db.blocking_lock();
+        let tx = c.transaction()?;
+        config.flush_stops(&tx, at)?;
+        tx.commit()?;
         super::flush_station_summary(&c, channel, at, config.detail)?;
         // Inspect the head BEFORE testing due time so a delayed retry cannot be overtaken.
         let head = c.query_row("SELECT id,attempts,part,created_at,due,batch_until IS NOT NULL,

@@ -64,6 +64,7 @@ pub struct Config {
     dashboard: String,
     min: i64,
     batch: i64,
+    stop_delay: u32,
     offline_hours: u32,
     detail: Detail,
     digest: Option<NaiveTime>,
@@ -139,6 +140,8 @@ impl Config {
         let batch = get("AO_NOTIFY_BATCH","60").parse::<i64>().ok()
             .filter(|seconds| (0..86400).contains(seconds))
             .ok_or("AO_NOTIFY_BATCH vyžaduje 0 až 86 399 sekund.")?;
+        let stop_delay = get("AO_NOTIFY_STOP_DELAY", "600").parse::<u32>()
+            .map_err(|_| "AO_NOTIFY_STOP_DELAY vyžaduje celé nezáporné číslo sekund.")?;
         let offline_hours = get("AO_NOTIFY_OFFLINE_HOURS", "0").parse::<u32>()
             .map_err(|_| "AO_NOTIFY_OFFLINE_HOURS vyžaduje celé nezáporné číslo.")?;
         let digest = match get("AO_DAILY_DIGEST", "").as_str() {
@@ -147,7 +150,31 @@ impl Config {
                 .map_err(|_| "AO_DAILY_DIGEST vyžaduje čas HH:MM.")?),
             _ => return Err("AO_DAILY_DIGEST vyžaduje čas HH:MM."),
         };
-        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, offline_hours, detail, digest }))
+        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, stop_delay, offline_hours, detail, digest }))
+    }
+
+    pub fn schedule_stop(&self, tx: &rusqlite::Transaction, host: &str, at: i64) -> Result<()> {
+        tx.execute("INSERT INTO pending_stops(hostname,due,include_host) VALUES (?1,?2,?3)",
+            params![host,at+i64::from(self.stop_delay),self.detail != Detail::Counts])?;
+        if self.stop_delay == 0 { self.flush_stops(tx, at)?; }
+        Ok(())
+    }
+
+    // The first delivery worker to see a mature stop enqueues it for all
+    // channels. Claim and enqueue atomically, outside the per-channel FIFO.
+    pub fn flush_stops(&self, tx: &rusqlite::Transaction, at: i64) -> Result<()> {
+        let mut due = tx.prepare_cached("SELECT hostname,include_host FROM pending_stops WHERE due<=?1 ORDER BY due")?;
+        let hosts = due.query_map([at], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))?
+            .collect::<Result<Vec<_>>>()?;
+        if hosts.is_empty() { return Ok(()); }
+        tx.execute("DELETE FROM pending_stops WHERE due<=?1", [at])?;
+        for (host, visible) in hosts {
+            let mut alert = Alert::default();
+            alert.add(self, STOPPED.into(), proto::Severity::High);
+            alert.include_host &= visible;
+            alert.enqueue(tx, self, &host, at)?;
+        }
+        Ok(())
     }
 
     pub fn offline_delay(&self) -> Option<i64> {
@@ -223,10 +250,6 @@ pub struct Alert {
 }
 
 impl Alert {
-    pub fn stopped(&mut self, config: &Config) {
-        self.add(config, STOPPED.into(), proto::Severity::High);
-    }
-
     pub fn offline(&mut self, config: &Config) {
         self.add(config, OFFLINE.into(), proto::Severity::Medium);
     }

@@ -264,6 +264,12 @@ pub const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX station_events_host ON station_events(hostname,at,id);
      CREATE INDEX station_events_time ON station_events(at);",
+    "CREATE TABLE pending_stops (
+        hostname TEXT PRIMARY KEY NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+        due INTEGER NOT NULL,
+        include_host INTEGER NOT NULL
+     );
+     CREATE INDEX pending_stops_due ON pending_stops(due);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -396,9 +402,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
     };
     // A duplicate event batch still updates station state.
     let mut alert = crate::notify::Alert::default();
-    if crate::availability::record(&tx, &host, r, now, ip, https)? {
-        if let Some(config) = config { alert.stopped(config); }
-    }
+    crate::availability::record(&tx, &host, r, now, ip, https, config)?;
 
     if let Some(fp) = binding {
         tx.execute("UPDATE hosts SET station_fingerprint=?2,bound_at=?3 WHERE hostname=?1",

@@ -19,8 +19,8 @@ fn event(tx: &Transaction, host: &str, at: i64, state: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return true only on entry into the stopped state.
-pub fn record(tx: &Transaction, host: &str, report: &proto::Report, now: i64, ip: &str, https: bool) -> Result<bool> {
+pub fn record(tx: &Transaction, host: &str, report: &proto::Report, now: i64, ip: &str,
+    https: bool, config: Option<&Config>) -> Result<()> {
     let previous = tx.query_row(
         "SELECT state,deadline,missing_recorded,boot_time FROM station_clock WHERE hostname=?1",
         [host], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<i64>>(1)?,
@@ -30,6 +30,13 @@ pub fn record(tx: &Transaction, host: &str, report: &proto::Report, now: i64, ip
         _ => REGULAR,
     };
     let transition = if let Some((old, deadline, recorded, boot)) = previous {
+        // Only accepted reports reach this point. A duplicate stop neither
+        // cancels the alert nor extends the original grace period.
+        if old == STOP && state != STOP {
+            // Honor the deadline even if the worker has not polled since it passed.
+            if let Some(config) = config { config.flush_stops(tx, now)?; }
+            tx.execute("DELETE FROM pending_stops WHERE hostname=?1", [host])?;
+        }
         // A station may return between checks, or just after a server restart.
         let expired = deadline.filter(|&at| at <= now);
         if let Some(at) = expired.filter(|_| !recorded) {
@@ -56,7 +63,10 @@ pub fn record(tx: &Transaction, host: &str, report: &proto::Report, now: i64, ip
     if let Some(kind) = transition {
         event(tx, host, now, kind)?;
     }
-    Ok(transition == Some(STOP))
+    if transition == Some(STOP) {
+        if let Some(config) = config { config.schedule_stop(tx, host, now)?; }
+    }
+    Ok(())
 }
 
 /// Persist the exact deadline once per gap, even if the check runs late.
