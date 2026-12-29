@@ -452,28 +452,26 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let now = v.now;
     let columns = &[
         ("host", "Stanice", "1"),
-        ("ou", "Oddělení/OU", "12"),
+        ("ou", "Oddělení/OU", "11"),
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
         ("user", "Přihlášení", "7"),
-        ("risk", "Rizika", "10"),
+        ("risk", "Rizika", "9"),
         ("count", "AI nástrojů", "8"),
-        ("tools", "Nástroje", "9"),
         ("os", "Systém", "3"),
     ];
     let sql = "SELECT h.hostname, h.domain, h.os, h.agent_version, h.ip, h.last_seen, h.sessions,
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host')),
-                (SELECT GROUP_CONCAT(DISTINCT name) FROM (SELECT name FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host') LIMIT 6)),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn
                FROM hosts h";
-    let table = v.table(c, "hosts", sql, columns, "10 DESC,11 DESC,8 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
-        let (h, dom, os, ver, ip, last, sess, ntools, names, high, med) = (
+    let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
+        let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?,
-            r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, Option<String>>(8)?,
-            r.get::<_, i64>(9)?, r.get::<_, i64>(10)?
+            r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?, r.get::<_, i64>(9)?
         );
         let users: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
         let users = users.iter().map(|s| user_link(&s.user)).collect::<Vec<_>>().join(", ");
@@ -486,10 +484,10 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
             <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div></td>
-            <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td><td>{}</td>
+            <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
-            host_link(&h), esc(&dom), department(&r.get::<_, String>(11)?, &r.get::<_, String>(12)?), esc(&ver), ago(last, now), ts(last),
-            esc(&names.unwrap_or_default().replace(',', ", ")), esc(&os), esc(&ip));
+            host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
+            esc(&os), esc(&ip));
         Ok(())
     });
     let export = r#"<details class="exports"><summary>Export všech dat do CSV</summary><div class="actions">

@@ -614,9 +614,32 @@ mod tests {
         assert!(report.contains("<strong>1</strong>Stanice s AI") && report.contains("<strong>1</strong>Uživatelé s AI"));
         let overview = web::overview(&c, &filtered(&c, "/"));
         assert!(overview.contains("Stanice s AI (50"));
-        for html in [report, overview, web::tools(&c, &filtered(&c, "/tools")), web::hosts(&c, &filtered(&c, "/hosts"))] {
+        for html in [report, overview, web::tools(&c, &filtered(&c, "/tools"))] {
             assert!(html.contains("GitHub Copilot") && !html.contains("Visual Studio Code"));
         }
+        let hosts = web::hosts(&c, &filtered(&c, "/hosts?sort=count&dir=desc"));
+        assert!(hosts.find("/host/LAB02").unwrap() < hosts.find("/host/LAB01").unwrap());
+        assert!(hosts.contains(r#"<td class="num">1</td>"#) && hosts.contains(r#"<td class="num">0</td>"#));
+        assert!(!hosts.contains("GitHub Copilot") && !hosts.contains("Visual Studio Code"));
+    }
+
+    #[test]
+    fn station_table_counts_distinct_tools_and_keeps_names_in_detail() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        let mut duplicate = r.installs[0].clone();
+        duplicate.user = Some("LAB\\bob".into());
+        r.installs.push(duplicate);
+        r.installs.push(Install { tool: "demo".into(), name: "Demo App".into(), category: "cli".into(), ..Default::default() });
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        let html = web::hosts(&c, &filtered(&c, "/hosts"));
+        let table = html.split_once(r#"id="hosts">"#).unwrap().1;
+        assert!(table.contains("sort=count") && table.contains(r#"<td class="num">2</td>"#));
+        assert!(!table.contains("sort=tools") && !table.contains("Demo App") && !table.contains("Claude Code"));
+        let mut detail = filtered(&c, "/host");
+        detail.host = r.hostname;
+        let html = web::host(&c, &detail).unwrap();
+        assert!(html.contains("Demo App") && html.contains("Claude Code"));
     }
 
     #[test]
