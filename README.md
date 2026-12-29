@@ -64,6 +64,45 @@ Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai
 
 Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
 
+#### Volitelná upozornění ze serveru
+
+Bez nastaveného kanálu server nic neposílá. V `/etc/ai-observatory/server.env` zapněte libovolnou kombinaci kanálů. **Zprávy pro Telegram, Slack, Discord a Teams procházejí cloudem zvolené služby.** Adresy webhooků a token bota chraňte jako hesla.
+
+```ini
+# AO_TELEGRAM_BOT_TOKEN=123456:EXAMPLE
+# AO_TELEGRAM_CHAT_ID=-1001234567890
+# AO_SLACK_WEBHOOK_URL=https://hooks.slack.com/services/EXAMPLE
+# AO_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/EXAMPLE
+# AO_TEAMS_WEBHOOK_URL=https://example.invalid/teams
+# AO_WEBHOOK_URL=https://example.invalid/webhook
+AO_NOTIFY_DETAIL=hosts
+AO_NOTIFY_BATCH=60
+AO_WEBHOOK_MIN=high
+# AO_DAILY_DIGEST=08:00
+# AO_DASHBOARD_URL=http://SERVER:8080
+```
+
+Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
+
+| Kanál | Nastavení |
+|---|---|
+| Telegram | U [@BotFather](https://core.telegram.org/bots/tutorial) vytvořte bota příkazem `/newbot` a token uložte do `AO_TELEGRAM_BOT_TOKEN`. Pošlete botovi `/start` nebo jej přidejte do skupiny a pošlete v ní příkaz adresovaný botovi. Pro nového bota bez vstupního webhooku zavolejte [getUpdates](https://core.telegram.org/bots/api#getupdates) na `https://api.telegram.org/bot<TOKEN>/getUpdates`. Z příslušné zprávy zkopírujte `result[].message.chat.id` včetně případného mínusu do `AO_TELEGRAM_CHAT_ID`. URL s tokenem neukládejte do historie. |
+| Slack | V aplikaci Slack aktivujte [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/), zvolte **Add New Webhook to Workspace**, vyberte kanál a adresu vložte do `AO_SLACK_WEBHOOK_URL`. |
+| Discord | V nastavení serveru otevřete [Integrace a webhooky](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks), vytvořte webhook pro vybraný kanál a zkopírujte jeho URL do `AO_DISCORD_WEBHOOK_URL`. |
+| Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez dalšího přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
+| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
+
+Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a počet zpráv zahozených po 24 hodinách. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
+
+- **Slučování zpráv** nastavíte v sekundách přes `AO_NOTIFY_BATCH`. První nový nebo znovu otevřený nález spustí v každém kanálu okno dlouhé standardně 60 sekund. Další nálezy okno neprodlužují. Po jeho konci odejde společná zpráva. Hodnota `0` vypíná slučování mezi hlášeními. Rozpracované okno přežije restart včetně původního času uzavření.
+- **Závažnost** vybírá `AO_WEBHOOK_MIN` s možnostmi `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Zpráva ukazuje počet stanic a počty nálezů podle závažnosti. Druhy rizik řadí podle počtu různých stanic. U každého uvádí název z katalogu (u neznámého kód) a nejvyšší zjištěnou závažnost.
+- **Podrobnosti** určuje `AO_NOTIFY_DETAIL` pro všechny kanály. Volba `counts` zachová přehled rizik a odkaz na Rizika bez jmen stanic a uživatelů. Výchozí `hosts` přidá až deset stanic a počet dalších. Při jediné stanici vede odkaz přímo na její detail. `users` přidá i uživatele uvedených stanic. Nikdy se neposílají obsahy nastavení, detaily nálezů, příkazy ani poznámky. Adresu nástěnky lze změnit přes `AO_DASHBOARD_URL`, jinak vychází z `AO_LISTEN` a při naslouchání na všech rozhraních ze jména serveru v systemd.
+- **Denní souhrn** zapíná `AO_DAILY_DIGEST` ve tvaru `HH:MM` podle místního času serveru. Obsahuje přehled druhů rizik a součty od minulého souhrnu (poprvé za 24 h) bez jmen stanic a uživatelů. Zahrnuje nové, znovu otevřené, vyřešené a krátkodobé nálezy od nízké závažnosti a počty stanic bez hlášení déle než 24 hodin i počítačů z AD, které se dosud neohlásily.
+- **Doručování** zachovává v každém kanálu pořadí zpráv. Zdržení jednoho kanálu neblokuje ostatní. Telegram dostane nejvýše jednu zprávu za 3 sekundy, ostatní nejvýše jednu za sekundu. To platí i pro části dlouhých zpráv. Při změně adresy kanálu se čekající zprávy doručí na novou adresu. Zpřísnění úrovně podrobností platí i pro zprávy ve frontě.
+- **Při výpadku** se po neúspěšném pokusu čeká postupně 5 sekund, 30 sekund, 2 minuty, 10 minut, 30 minut a dále vždy hodinu. Časový limit požadavku je 5 sekund. U HTTP 429 se čekání prodlouží podle [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) nebo [parameters.retry_after](https://core.telegram.org/bots/api#responseparameters) Telegramu. Po 24 hodinách od zařazení (u skupiny od první události) zpráva propadne a server ji započítá mezi zahozené.
+- **Přechod z verze databáze 9** zachová čekající zprávy i jejich termíny opakování. Starší zprávy neobsahují kódy rizik, proto se názvy zobrazí až u nově zařazených zpráv.
+- **Přechod z verze databáze 8** vyžaduje u Teams přesun adresy do `AO_TEAMS_WEBHOOK_URL`. Proměnná `AO_WEBHOOK_URL` nyní vždy znamená obecný JSON. Starší zprávy bez určeného kanálu mohou obsahovat uživatele, proto se při migraci 9 ponechají do konce retence bez odeslání.
+
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
 V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte na výzvu.
@@ -115,15 +154,18 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 ## Nástěnka
 
-**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Upozornění** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
 
 - **Filtry na všech stránkách:** období, OU stanice včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
 - Do počtů stanic a uživatelů s AI vstupují instalace AI nástrojů včetně rozšíření. Samotný VS Code je jen hostitel. V inventáři stanice zůstává, do adopce se nezapočítává. Totéž platí pro samostatné záznamy modelů.
 - Graf **Vývoj adopce AI za 90 dní** zohledňuje nástroj a OU stanice. K instalacím přidává i nástroje se zaznamenanou dobou běhu v daný den, a to u odhadů i měřených dnů. Každou stanici a uživatele započítá jen jednou. Dnešek se aktualizuje při startu serveru a potom každou hodinu. Souhrny se uchovávají podle `AO_RETENTION_DAYS`, výchozí hodnota je 180 dní.
 - Chybějící dny server odhaduje z prvního výskytu dochovaných instalací, doby běhu a časů nálezů podle současné OU. Odinstalované nástroje bez záznamu o běhu a někdejší zařazení do oddělení nelze zpětně určit. Uzavřené denní souhrny neobsahují jména a po smazání stanice se nepřepočítávají.
 - V **Rizicích** otevřete nález kliknutím na název. Detail ukáže vysvětlení, postup nápravy a případnou ukázku nastavení. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Jakmile nový nález v hlášení stanice chybí, server ho označí jako vyřešený a uloží čas tohoto hlášení. Při návratu se znovu otevře. Přijetí zůstane v platnosti i po dočasném zmizení.
+- Rizika a detaily stanic i uživatelů ukazují za aktivními nálezy šedě i vyřešené, od nejnovějšího zmizení. Období se u nich počítá podle zmizení, bez omezení je to posledních 30 dní. Volba **Jen aktivní** je skryje. CSV doplňuje čas zmizení a počet sekund od posledního otevření. Při přechodu z verze databáze 6 mohou být doby starších nálezů jen odhadem podle prvního a posledního dochovaného výskytu.
+- Na Přehledu odkaz na krátkodobá rizika ukáže jednotlivé výskyty kratší než 24 hodin ukončené v posledních 7 dnech, včetně opakovaných. Report shrnuje krátkodobá vysoká rizika za 30 dní.
 - Přehled počítá vysoká rizika jen u nových aktivních nálezů. Rizika zmírněná firemní politikou ukazuje zvlášť. V seznamu a detailu nálezu najdete původní závažnost a zdroj politiky. Po odstranění politiky rozhoduje nové hlášení agenta. Přijaté, zmírněné a vyřešené nálezy najdete filtrem stavu v Rizicích. Pro žádoucí nastavení zvolte **Vše včetně info**. **Katalog rizik** vysvětluje také štítky příkazů a MCP.
-- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových nálezů podle závažnosti, počty zmírněných nálezů podle kódu a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. V Chromu na 300 syntetických stanicích se report vešel na dvě strany.
+- **AI v prohlížečích** na Přehledu a v reportu počítá pro Copilot v Edge a Gemini v Chrome stanice podle posledního stavu počítače. Filtr OU zahrnuje podřízená oddělení. V reportu platí pouze pro tuto část. Stanici bez údajů vynecháme. Povoleno zahrnuje i nenastavenou politiku a nedokládá používání. Uživatelské politiky (HKCU) najdete v detailu stanice a uživatele. Tyto informace nevstupují do počtů rizik.
+- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových nálezů podle závažnosti, počty zmírněných nálezů podle kódu a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. Rozsah tisku po přidání přehledu prohlížečů zatím není ověřen.
 - **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
 - **Verze agenta** lze porovnat na Přehledu a ve Stanicích. Instalační soubory najdete ve Stanicích.
 - Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
@@ -160,7 +202,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 125 testů prošlo (67 agent, 4 protokol, 54 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 149 testů prošlo (67 agent, 4 protokol, 78 server) |
+| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, HTTP 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |

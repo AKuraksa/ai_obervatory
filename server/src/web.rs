@@ -109,6 +109,7 @@ pub fn layout(title: &str, active: &str, body: &str) -> String {
         ("/activity", "Příkazy agentů", "M2 4h20v16H2zM6 9l3 3-3 3M12 15h5"),
         ("/mcp", "MCP servery", "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1"),
         ("/report", "Report pro vedení", "M5 2h10l4 4v16H5zM9 10h6M9 14h6M9 18h4"),
+        ("/notifications", "Upozornění", "M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20a2 2 0 0 0 4 0M12 1v2"),
         ("/web", "Webové AI", "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20"),
     ];
     let mut n = String::new();
@@ -142,17 +143,29 @@ fn findings_table(c: &Connection, v: &View) -> String {
         ("source", "Soubor", "7"),
         ("first", "Poprvé", "8"),
     ];
-    let sql = "SELECT hostname,user,tool,CASE WHEN control OR mitigated_by!='' THEN 0 ELSE severity END,
-        title,detail,source,first_seen,last_seen,finding_id,state,control,changed_at,mitigated_by,raw_severity,active FROM findings
+    let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 WHEN closed_at IS NOT NULL THEN level WHEN mitigated_by!='' THEN 0 ELSE severity END,
+        title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at,code FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    v.table(c, "findings", sql, columns, "4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
+    v.table(c, "findings", sql, columns, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
         let decision: String = r.get(10)?;
         let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
-        if decision == "resolved" {
-            let _ = write!(state, "<div>Zmizel {}</div>", ts(r.get(12)?));
-        } else if !r.get::<_, bool>(15)? {
-            state.push_str("<div>Už není hlášen</div>");
+        let closed: Option<i64> = r.get(12)?;
+        let class = if let Some(end) = closed {
+            let seconds = end - r.get::<_, i64>(15)?;
+            if decision == "accepted" { state.push_str("<div>Už není hlášen</div>"); }
+            let _ = write!(state, "<div>zmizelo {}</div><div>trvalo {}</div>",
+                ts(end), crate::risks::duration(seconds));
+            if seconds < 86400 && r.get::<_, i64>(3)? > 0 {
+                state.push_str(r#"<span class="tag">krátkodobé</span>"#);
+            }
+            r#" class="resolved""#
+        } else { "" };
+        let code: String = r.get(16)?;
+        if crate::db::browser_enabled(&code) || matches!(code.as_str(), "edge.copilot-disabled" | "chrome.gemini-disabled") {
+            let scope = if r.get::<_, String>(1)?.is_empty() { "Počítač" } else { "Uživatel (HKCU)" };
+            let setting = if crate::db::browser_enabled(&code) { "povoleno" } else { "vypnuto politikou" };
+            let _ = write!(state, "<div>{scope} · {setting}</div>");
         }
         let policy: String = r.get(13)?;
         if !policy.is_empty() {
@@ -165,7 +178,7 @@ fn findings_table(c: &Connection, v: &View) -> String {
         );
         let _ = write!(
             body,
-            "<tr><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/finding/{id}\">{}</a><div class=\"mono muted\">{}</div></td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
+            "<tr{class}><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/finding/{id}\">{}</a><div class=\"mono muted\">{}</div></td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
             sev(s), host_link(&h), user_link(&u), esc(tool_name(&tool)), esc(&title), esc(&detail), esc(&source), ts(first)
         );
         Ok(())
@@ -294,6 +307,33 @@ fn usage_table(c: &Connection, v: &View) -> String {
     })
 }
 
+pub fn browser_summary(c: &Connection, ou: &str) -> rusqlite::Result<String> {
+    let mut html = String::from("<h2>AI v prohlížečích</h2>");
+    if !ou.is_empty() {
+        let _ = write!(html, "<p>Politiky stanic v OU <b>{}</b> a podřízených odděleních</p>", esc(ou));
+    }
+    let mut st = c.prepare("SELECT COUNT(DISTINCT hostname) FILTER(WHERE code=?1),
+            COUNT(DISTINCT hostname) FILTER(WHERE code=?2)
+        FROM findings JOIN hosts USING(hostname)
+        WHERE active=1 AND user='' AND code IN (?1,?2)
+            AND (?3='' OR computer_ou=?3 OR instr(computer_ou, ?3 || '/')=1)")?;
+    for (name, enabled, disabled) in [
+        ("Copilot v Edge", "edge.copilot-enabled", "edge.copilot-disabled"),
+        ("Gemini v Chrome", "chrome.gemini-enabled", "chrome.gemini-disabled"),
+    ] {
+        let (on, off): (i64, i64) = st.query_row([enabled,disabled,ou], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let stations = |n| if n == 1 { "stanici" } else { "stanicích" };
+        if on + off == 0 {
+            let _ = write!(html, "<p><b>{name}</b> · bez údajů</p>");
+        } else {
+            let _ = write!(html, "<p><b>{name}</b> · povoleno na {on} {}, vypnuto politikou na {off} {}</p>",
+                stations(on), stations(off));
+        }
+    }
+    html.push_str(r#"<p class="muted">Počítáme poslední stav počítače. Povolení samo o sobě nedokládá používání.</p>"#);
+    Ok(html)
+}
+
 pub fn overview(c: &Connection, v: &View) -> String {
     let hosts = v.count(c, "SELECT COUNT(*) FROM hosts");
     let online = v.count(c, "SELECT COUNT(*) FROM hosts WHERE last_seen>=?9-86400");
@@ -320,6 +360,9 @@ pub fn overview(c: &Connection, v: &View) -> String {
     }
     b.push_str("</div>");
 
+    let (short, link) = v.short_risks(c);
+    let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong></p>"#);
+    b.push_str(&browser_summary(c, &v.ou).unwrap_or_else(|_| empty("Politiky prohlížečů se nepodařilo načíst.")));
     b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
 
     // Tools by reach and time.
@@ -695,7 +738,11 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
         "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
-        "findings" => "SELECT hostname, user, tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity FROM findings JOIN finding_states USING(hostname,user,code,detail) ORDER BY severity DESC, hostname",
+        "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
+            datetime(p.closed_at,'unixepoch','localtime') AS zmizelo,p.closed_at-p.opened_at AS 'trvání v sekundách'
+            FROM findings f JOIN finding_states s USING(hostname,user,code,detail)
+            JOIN finding_periods p ON p.id=(SELECT MAX(id) FROM finding_periods WHERE decision=s.id)
+            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname",

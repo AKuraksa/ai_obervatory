@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 User=ai-observatory
 Group=ai-observatory
+Environment=AO_DASHBOARD_HOST=%H
 EnvironmentFile=/etc/ai-observatory/server.env
 ExecStart=/usr/local/bin/ao-server
 Restart=on-failure

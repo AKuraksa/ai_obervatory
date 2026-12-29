@@ -16,6 +16,7 @@ mod filters;
 mod risks;
 mod history;
 mod report;
+mod notify;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -38,6 +39,7 @@ use proto::{Ack, Report};
 type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
+    notifications: Option<notify::Config>,
     db: Database,
     reader: Database,
     token: String,
@@ -100,7 +102,9 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        db::ingest(&mut conn, &report, &ip, now()).map_err(|e| e.to_string()).map(|fresh| (report, fresh))
+        let at = now();
+        db::ingest_with_notifications(&mut conn, &report, &ip, at, st.notifications.as_ref())
+            .map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
     match res {
@@ -160,8 +164,9 @@ async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + '
     read_dashboard(st, move |c| Html(render(c)).into_response()).await
 }
 
-async fn p_report(State(st): State<Shared>) -> Response {
-    read_dashboard(&st, |c| match report::page(c, now()) {
+async fn p_report(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    let ou: String = q.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default();
+    read_dashboard(&st, move |c| match report::page(c, now(), &ou) {
         Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }).await
@@ -376,7 +381,11 @@ async fn main() {
         }
     };
     maintain(&mut *db.lock().await, now(), retention_days);
-    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir });
+    let notifications = notify::Config::from_env(&listen).unwrap_or_else(|e| {
+        eprintln!("Upozornění vypnuta. {e}");
+        None
+    });
+    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -400,7 +409,7 @@ async fn main() {
         .route("/health", get(health))
         .merge(dashboard(state.clone()))
         .layer(DefaultBodyLimit::max(16 << 20))
-        .with_state(state);
+        .with_state(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
@@ -409,6 +418,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(config) = &state.notifications {
+        notify::start(state.db.clone(), config.clone());
+    }
     println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", proto::version());
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -427,6 +439,8 @@ fn dashboard(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/", get(p_overview))
         .route("/report", get(p_report))
+        .route("/notifications", get(notify::dashboard))
+        .route("/notifications/test", post(notify::test_message))
         .route("/hosts", get(p_hosts))
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))
@@ -558,9 +572,9 @@ mod tests {
         assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
         assert!(!db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
         db::ingest(&mut c, &sample(false), "127.0.0.1", 123459).unwrap();
-        let missing = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
+        let missing = web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"accepted".into())]), "/findings", 123460));
         assert!(missing.contains("/finding/1") && missing.contains("Už není hlášen"));
-        assert!(!web::findings(&c, &filtered(&c, "/findings?state=resolved")).contains("/finding/1"));
+        assert!(!web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"resolved".into())]), "/findings", 123460)).contains("/finding/1"));
         db::ingest(&mut c, &r, "127.0.0.1", 123460).unwrap();
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Přijatý</strong>"));
         assert!(db::change_finding(&c, 1, "new", "", 123461).unwrap());
@@ -582,9 +596,9 @@ mod tests {
         for at in [123456,123600] {
             db::ingest(&mut c, &sample(false), "127.0.0.1", at).unwrap();
         }
-        let html = web::findings(&c, &filtered(&c, "/findings?state=resolved"));
+        let html = web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"resolved".into())]), "/findings", 123600));
         assert_eq!(html.matches("/finding/1").count(), 1);
-        assert!(html.contains(&format!("Zmizel {}", web::ts(123456))));
+        assert!(html.contains(&format!("zmizelo {}", web::ts(123456))));
         assert!(!db::change_finding(&c, 1, "accepted", "late", 123601).unwrap());
         db::ingest(&mut c, &r, "127.0.0.1", 123700).unwrap();
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
@@ -601,7 +615,7 @@ mod tests {
         db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
         let html = web::overview(&c, &filtered(&c, "/"));
         assert!(html.contains("Stanice s AI (0") && !html.contains("Visual Studio Code"));
-        assert!(report::page(&c,t).unwrap().contains("<strong>0</strong>Uživatelé s AI"));
+        assert!(report::page(&c,t,"").unwrap().contains("<strong>0</strong>Uživatelé s AI"));
         r.hostname = "LAB02".into();
         r.installs.push(Install { name: "GitHub Copilot".into(), tool: "ext-copilot".into(),
             category: "ide-extension".into(), user: Some("developer".into()), ..Default::default() });
@@ -610,7 +624,7 @@ mod tests {
         let all = history::trend(&c,t,"","").unwrap();
         assert_eq!((all.stations, all.users), (vec![1],vec![1]));
         assert_eq!(history::trend(&c,t,"vscode","").unwrap().stations, [0]);
-        let report = report::page(&c,t).unwrap();
+        let report = report::page(&c,t,"").unwrap();
         assert!(report.contains("<strong>1</strong>Stanice s AI") && report.contains("<strong>1</strong>Uživatelé s AI"));
         let overview = web::overview(&c, &filtered(&c, "/"));
         assert!(overview.contains("Stanice s AI (50"));
@@ -647,7 +661,7 @@ mod tests {
         }
         let overview = web::overview(&c,&filtered(&c,"/"));
         assert!(overview.contains("Vysoká rizika · stanic 0") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
-        let report = report::page(&c,t+1).unwrap();
+        let report = report::page(&c,t+1,"").unwrap();
         assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
         assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
@@ -691,6 +705,109 @@ mod tests {
             VALUES ('LAB','one','x','A',3,'X',10,20),('LAB','two','x','A',3,'X',5,20),('LAB','two','x','B',3,'X',5,20)").unwrap();
         db::migrate(&mut c).unwrap();
         assert_eq!(c.query_row("SELECT count(*) FROM finding_states WHERE changed_at=5 AND state='new'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn resolution_windows_order_and_reopened_duration() {
+        let mut c = db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        for (host, age, duration) in [("OLD",31*86400,60),("LONG",2*86400,86400),("RECENT",10,720),("LIVE",0,0)] {
+            let mut r = sample(true);
+            r.hostname = host.into();
+            db::ingest(&mut c, &r, "127.0.0.1", now-age-duration).unwrap();
+            if age != 0 {
+                r.findings.clear();
+                db::ingest(&mut c, &r, "127.0.0.1", now-age).unwrap();
+            }
+        }
+        let list = |url| web::findings(&c, &filtered(&c,url));
+        let html = list("/findings");
+        assert!(html.find("/host/LIVE").unwrap() < html.find("/host/RECENT").unwrap());
+        assert!(html.find("/host/RECENT").unwrap() < html.find("/host/LONG").unwrap());
+        assert!(!html.contains("/host/OLD") && html.contains("trvalo 12 min") && html.contains("trvalo 1 den"));
+        assert_eq!(html.matches(">krátkodobé<").count(), 1);
+        assert!(list("/findings?days=90").contains("/host/OLD"));
+        assert!(!list("/findings?state=active").contains("trvalo"));
+        assert!(list("/findings?days=1").contains("Vyřešeno"));
+        assert!(!list("/findings?days=1").contains("/host/LONG"));
+        let mut host = filtered(&c, "/host");
+        host.host = "RECENT".into();
+        assert!(web::host(&c,&host).unwrap().contains("trvalo 12 min"));
+        assert!(web::user(&c,&filtered(&c,"/user?name=LAB%5Calice")).contains("trvalo 12 min"));
+        let mut r = sample(true);
+        r.hostname = "RECENT".into();
+        db::ingest(&mut c,&r,"127.0.0.1",now-5).unwrap();
+        r.findings.clear();
+        db::ingest(&mut c,&r,"127.0.0.1",now).unwrap();
+        let html = web::findings(&c,&filtered(&c,"/findings"));
+        assert!(html.contains("trvalo méně než minutu") && !html.contains("trvalo 12 min"));
+        let overview = web::overview(&c,&filtered(&c,"/"));
+        assert!(overview.contains("Vysoká rizika · stanic 1"));
+        assert!(overview.contains("state=short") && overview.contains("(7 dní)</a> · <strong>2</strong>"));
+        assert_eq!(web::findings(&c,&filtered(&c,"/findings?state=short&days=7")).matches("trvalo").count(),2);
+        assert!(report::page(&c,now,"").unwrap().contains("otevření, je <b>2</b>"));
+        let csv = web::export(&c,"findings").unwrap();
+        assert!(csv.contains("\"zmizelo\";\"trvání v sekundách\"") && csv.contains(";\"5\"\r\n"));
+        assert_eq!(risks::duration(3*3600), "3 h");
+        assert_eq!(risks::duration(2*86400), "2 dny");
+    }
+
+    #[test]
+    fn version_six_backfills_open_and_closed_periods() {
+        let mut c = Connection::open_in_memory().unwrap();
+        for sql in &db::MIGRATIONS[..6] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("PRAGMA user_version=6;
+            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen,active)
+            VALUES ('LAB','t','x','A',3,'X',10,20,0),('LAB','t','y','A',3,'Y',10,50,1);
+            INSERT INTO finding_states(hostname,user,code,detail,state,changed_at)
+            VALUES ('LAB','','x','A','resolved',30),('LAB','','y','A','new',40)").unwrap();
+        assert!(db::migrate(&mut c).unwrap() >= 7);
+        let count = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=10 AND closed_at=30"),1);
+        assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=40 AND closed_at IS NULL"),1);
+    }
+
+    #[test]
+    fn browser_machine_counts_exclude_users_and_missing_reports() {
+        let mut c = db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        let old = sample(false);
+        db::ingest(&mut c,&old,"127.0.0.1",now).unwrap();
+        assert_eq!(web::browser_summary(&c,"").unwrap().matches("bez údajů").count(),2);
+        let mut machine: Report = serde_json::from_str(r#"{"hostname":"IT01","computer_ou":"Org/IT/QA",
+            "findings":[{"code":"edge.copilot-enabled","tool":"edge-copilot","severity":"info"},
+                        {"code":"chrome.gemini-disabled","tool":"chrome-gemini","severity":"info"}]}"#).unwrap();
+        db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
+        let summary = web::browser_summary(&c,"").unwrap();
+        assert!(summary.contains("Copilot v Edge</b> · povoleno na 1 stanici, vypnuto politikou na 0"));
+        assert!(summary.contains("Gemini v Chrome</b> · povoleno na 0 stanicích, vypnuto politikou na 1"));
+        machine.hostname = "OUTSIDE".into();
+        machine.computer_ou = "Org/IT2".into();
+        db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
+        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 2 stanicích"));
+        for html in [web::overview(&c,&filtered(&c,"/?ou=Org%2FIT")), report::page(&c,now,"Org/IT").unwrap()] {
+            assert!(html.contains(&summary.replace("<h2>AI v prohlížečích</h2>","")));
+        }
+        let report = report::page(&c,now,"").unwrap();
+        assert!(report.contains("Informativní<strong>0 ") && report.contains("Žádné nové aktivní"));
+        assert!(!db::change_finding(&c,1,"accepted","test",now).unwrap());
+        assert!(!risks::detail(&c,1).unwrap().unwrap().contains("Přijmout riziko"));
+    }
+
+    #[test]
+    fn user_browser_policy_is_only_counted_in_details() {
+        let mut c = db::open(":memory:").unwrap();
+        let r: Report = serde_json::from_str(r#"{"hostname":"PC","findings":[
+            {"code":"chrome.gemini-enabled","tool":"chrome-gemini","severity":"info"},
+            {"code":"chrome.gemini-disabled","tool":"chrome-gemini","user":"Amy","severity":"info",
+             "detail":"GeminiSettings=1 (HKCU)"}]}"#).unwrap();
+        db::ingest(&mut c,&r,"127.0.0.1",1_800_000_000).unwrap();
+        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 1 stanici, vypnuto politikou na 0"));
+        let mut host = filtered(&c,"/host");
+        host.host = "PC".into();
+        for html in [web::host(&c,&host).unwrap(), web::user(&c,&filtered(&c,"/user?name=Amy"))] {
+            assert!(html.contains("Uživatel (HKCU) · vypnuto politikou") && html.contains("GeminiSettings=1 (HKCU)"));
+        }
     }
 
     fn filtered(c: &Connection, url: &str) -> View {
@@ -1096,6 +1213,7 @@ mod downloads {
     fn state(dir: &std::path::Path, path: &str) -> Shared {
         let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
+            notifications: None,
             db, reader,
             token: "t".repeat(16),
             admin_user: "admin".into(),

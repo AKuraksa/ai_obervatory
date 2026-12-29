@@ -30,6 +30,17 @@ AO_TOKEN=$token
 AO_ADMIN_USER=admin
 AO_ADMIN_PASSWORD=$password
 AO_RETENTION_DAYS=180
+# AO_TELEGRAM_BOT_TOKEN=123456:EXAMPLE
+# AO_TELEGRAM_CHAT_ID=-1001234567890
+# AO_SLACK_WEBHOOK_URL=https://hooks.slack.com/services/EXAMPLE
+# AO_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/EXAMPLE
+# AO_TEAMS_WEBHOOK_URL=https://example.invalid/teams
+# AO_WEBHOOK_URL=https://example.invalid/webhook
+# AO_NOTIFY_DETAIL=hosts
+# AO_NOTIFY_BATCH=60
+# AO_WEBHOOK_MIN=high
+# AO_DAILY_DIGEST=08:00
+# AO_DASHBOARD_URL=http://SERVER:$port
 CONF
     )
 else

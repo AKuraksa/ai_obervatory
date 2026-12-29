@@ -150,6 +150,55 @@ pub const MIGRATIONS: &[&str] = &[
      ) WITHOUT ROWID;",
     "ALTER TABLE findings ADD COLUMN mitigated_by TEXT NOT NULL DEFAULT '';
      ALTER TABLE findings ADD COLUMN raw_severity INTEGER;",
+    // Preserve each occurrence even if the same decision key returns later.
+    "CREATE TABLE finding_periods (
+        id INTEGER PRIMARY KEY, decision INTEGER NOT NULL REFERENCES finding_states(id) ON DELETE CASCADE,
+        opened_at INTEGER NOT NULL, closed_at INTEGER, tool TEXT NOT NULL, level INTEGER NOT NULL
+     );
+     CREATE UNIQUE INDEX current_period ON finding_periods(decision) WHERE closed_at IS NULL;
+     CREATE INDEX latest_period ON finding_periods(decision,id DESC);
+     CREATE INDEX closed_periods ON finding_periods(closed_at);
+     INSERT INTO finding_periods(decision,opened_at,closed_at,tool,level)
+        SELECT s.id, CASE WHEN s.state='new' THEN s.changed_at ELSE (
+            SELECT MIN(first_seen) FROM findings x WHERE x.hostname=s.hostname AND x.user=s.user
+                AND x.code=s.code AND x.detail=s.detail) END,
+            CASE WHEN s.state='resolved' THEN s.changed_at WHEN f.active=0 THEN f.last_seen END,
+            f.tool, CASE WHEN mitigated_by='' THEN severity ELSE 0 END
+        FROM finding_states s JOIN findings f ON f.rowid=(
+            SELECT rowid FROM findings x WHERE x.hostname=s.hostname AND x.user=s.user
+                AND x.code=s.code AND x.detail=s.detail ORDER BY active DESC,last_seen DESC,tool LIMIT 1
+        );",
+    "CREATE TABLE webhook_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, hostname TEXT NOT NULL, payload TEXT NOT NULL,
+        due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX webhook_due ON webhook_queue(due,id);
+     CREATE TABLE digest_schedule (id INTEGER PRIMARY KEY CHECK(id=1), last_sent INTEGER NOT NULL);
+     ALTER TABLE finding_periods ADD COLUMN initial_level INTEGER NOT NULL DEFAULT 0;
+     UPDATE finding_periods SET initial_level=level;
+     CREATE INDEX opened_periods ON finding_periods(opened_at);",
+    // Legacy payloads may contain identities and have no unambiguous destination.
+    "ALTER TABLE webhook_queue ADD COLUMN channel TEXT NOT NULL DEFAULT 'legacy';
+     ALTER TABLE webhook_queue ADD COLUMN part INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX channel_due ON webhook_queue(channel,due,id);
+     CREATE TABLE notification_status (
+        channel TEXT PRIMARY KEY, delivered_at INTEGER, failed_at INTEGER, error TEXT NOT NULL DEFAULT ''
+     );",
+    "ALTER TABLE webhook_queue ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE webhook_queue ADD COLUMN batch_until INTEGER;
+     UPDATE webhook_queue SET created_at=COALESCE(
+        CASE WHEN json_valid(payload) THEN json_extract(payload,'$.at') END, due);
+     CREATE INDEX channel_fifo ON webhook_queue(channel,id);
+     CREATE INDEX channel_window ON webhook_queue(channel,batch_until);
+     CREATE INDEX webhook_age ON webhook_queue(created_at);
+     ALTER TABLE notification_status ADD COLUMN dropped INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE notification_status ADD COLUMN next_send_ms INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE notification_events (
+        job INTEGER NOT NULL REFERENCES webhook_queue(id) ON DELETE CASCADE,
+        hostname TEXT NOT NULL, payload TEXT NOT NULL
+     );
+     CREATE INDEX notification_job ON notification_events(job);
+     CREATE INDEX notification_host ON notification_events(hostname);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -203,12 +252,18 @@ fn json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
 
-/// Store a report. Returns false when its event batch was already counted
-/// (same `report_id` from the same host): the station state is still updated,
-/// the events are not added again.
+#[cfg(test)]
 pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<bool> {
+    ingest_with_notifications(conn, r, ip, now, None)
+}
+
+/// A duplicate event batch still updates station state. Only actual transitions
+/// to a new finding enqueue alerts, in the same transaction as the report.
+pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, now: i64,
+    config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let host = r.hostname.to_uppercase();
+    let mut alert = crate::notify::Alert::default();
 
     tx.execute(
         "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou)
@@ -265,17 +320,34 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
              ON CONFLICT(hostname,user,code,detail) DO UPDATE SET state='new',note='',changed_at=excluded.changed_at
              WHERE finding_states.state='resolved'"
         )?;
+        let mut period = tx.prepare(
+            "INSERT INTO finding_periods(decision,opened_at,tool,level,initial_level)
+             SELECT id,?5,?6,?7,?7 FROM finding_states WHERE hostname=?1 AND user=?2 AND code=?3 AND detail=?4
+             ON CONFLICT(decision) WHERE closed_at IS NULL DO UPDATE SET tool=excluded.tool,level=excluded.level
+             WHERE tool!=excluded.tool OR level!=excluded.level"
+        )?;
         for f in &r.findings {
-            state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            let opened = state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            if opened == 1 {
+                if let Some(config) = config { alert.record(config, f); }
+            }
+            period.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now,
+                f.tool, if f.is_mitigated() { 0 } else { f.severity.rank() }])?;
             st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
                 f.mitigated_by, f.raw_severity.map(proto::Severity::rank)])?;
         }
     }
     // A decision is shared across tool names. Resolve once the entire key disappears.
-    tx.execute("UPDATE finding_states AS s SET state='resolved',changed_at=?2
-        WHERE s.hostname=?1 AND s.state='new' AND NOT EXISTS (
-            SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
-            AND f.code=s.code AND f.detail=s.detail AND f.active=1
+    tx.execute("UPDATE finding_periods SET closed_at=MAX(opened_at,?2)
+        WHERE closed_at IS NULL AND decision IN (
+            SELECT id FROM finding_states s WHERE s.hostname=?1 AND NOT EXISTS (
+                SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
+                AND f.code=s.code AND f.detail=s.detail AND f.active=1
+            )
+        )", params![host, now])?;
+    tx.execute("UPDATE finding_states SET state='resolved',changed_at=?2
+        WHERE hostname=?1 AND state='new' AND NOT EXISTS (
+            SELECT 1 FROM finding_periods WHERE decision=finding_states.id AND closed_at IS NULL
         )", params![host, now])?;
 
     // Reports without an id come from older agents and are always counted.
@@ -311,6 +383,9 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
 
     if fresh {
         add_events(&tx, &host, r, now)?;
+    }
+    if let Some(config) = config {
+        alert.enqueue(&tx, config, &host, now)?;
     }
     tx.commit()?;
     Ok(fresh)
@@ -360,12 +435,18 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
-    conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    conn.execute("DELETE FROM finding_periods WHERE closed_at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM findings AS f WHERE active=0 AND last_seen < ?1 AND NOT EXISTS (
+        SELECT 1 FROM finding_states s JOIN finding_periods p ON p.decision=s.id
+        WHERE s.hostname=f.hostname AND s.user=f.user AND s.code=f.code AND s.detail=f.detail AND p.tool=f.tool
+    )", [cutoff])?;
     conn.execute("DELETE FROM finding_states AS s WHERE NOT EXISTS (
         SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user AND f.code=s.code AND f.detail=s.detail
     )", [])?;
     // Ids are only needed while an agent may still resend; keep them as long as the data.
     conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
+    crate::notify::expire(conn, now)?;
+    conn.execute("DELETE FROM webhook_queue WHERE channel='legacy' AND due < ?1", [cutoff])?;
     Ok(())
 }
 
@@ -375,7 +456,11 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "hosts"] {
+    tx.execute("DELETE FROM notification_events WHERE hostname=?1", [host])?;
+    tx.execute("DELETE FROM webhook_queue WHERE batch_until IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM notification_events WHERE job=webhook_queue.id
+    )", [])?;
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     tx.commit()
@@ -389,15 +474,23 @@ pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64
     }
     let code = c.query_row("SELECT code FROM finding_states s JOIN findings f USING(hostname,user,code,detail)
         WHERE s.id=?1 AND f.active=1 AND f.mitigated_by=''", [id], |r| r.get::<_, String>(0)).optional()?;
-    if code.is_none_or(|key| proto::advice::finding(&key).is_some_and(|a| a.control)) {
+    if code.is_none_or(|key| informational(&key)) {
         return Ok(false);
     }
     Ok(c.execute("UPDATE finding_states SET state=?2,note=?3,changed_at=?4 WHERE id=?1",
         params![id,state,note,now])? == 1)
 }
 
-// Share the catalog's definition of positive controls with SQL queries.
+pub fn browser_enabled(code: &str) -> bool {
+    matches!(code, "edge.copilot-enabled" | "chrome.gemini-enabled")
+}
+
+pub fn informational(code: &str) -> bool {
+    browser_enabled(code) || proto::advice::finding(code).is_some_and(|a| a.control)
+}
+
+// Exclude both positive controls and browser availability from risk statistics.
 pub fn controls() -> &'static str {
     static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| a.control).map(|a| a.key).collect::<Vec<_>>()))
+    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| informational(a.key)).map(|a| a.key).collect::<Vec<_>>()))
 }
