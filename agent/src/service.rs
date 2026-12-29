@@ -17,6 +17,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::config::Config;
 use crate::log;
+use crate::stationkey;
 
 pub const NAME: &str = "AIObservatoryAgent";
 const DISPLAY: &str = "AI Observatory Agent";
@@ -108,12 +109,23 @@ pub fn install(cfg: &Config) -> Result<String, String> {
     if cfg.server.is_empty() || cfg.token.is_empty() {
         return Err("chybí --server nebo --token (a v registru nejsou uloženy)".into());
     }
+    cfg.check()?;
     let changed_cfg = {
         let old = Config::load();
-        old.server != cfg.server || old.token != cfg.token || old.interval_min != cfg.interval_min
+        old.server != cfg.server || old.token != cfg.token || old.interval_min != cfg.interval_min || old.pin != cfg.pin
     };
     cfg.save().map_err(|e| format!("zápis do HKLM\\{} selhal (spusťte jako správce): {e}", crate::config::KEY))?;
+    // Created once; a reinstall (Group Policy at every boot) keeps it, so the server binding stays valid.
+    let key = match stationkey::ensure(&stationkey::Store::machine())? {
+        (k, true) => format!("klíč stanice vygenerován, {k}"),
+        (k, false) => format!("klíč stanice ponechán, {k}"),
+    };
+    let msg = install_service(changed_cfg)?;
+    Ok(format!("{msg}; {key}"))
+}
 
+/// Copy the binary and create, upgrade or start the service.
+fn install_service(changed_cfg: bool) -> Result<String, String> {
     let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let target = dir.join("ao-agent.exe");
@@ -235,12 +247,15 @@ pub fn uninstall(purge: bool) -> Result<String, String> {
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_dir(install_dir());
     }
+    // Always, also without --purge: a new installation gets a new key, and the
+    // administrator removes the old binding on the server.
+    stationkey::remove(&stationkey::Store::machine())?;
     if purge {
         use winreg::enums::HKEY_LOCAL_MACHINE;
         let _ = winreg::RegKey::predef(HKEY_LOCAL_MACHINE).delete_subkey_all(crate::config::KEY);
         let _ = std::fs::remove_dir_all(log::data_dir());
     }
-    Ok("služba odstraněna".into())
+    Ok("služba a klíč stanice odstraněny (při nové instalaci zrušte vazbu stanice na serveru)".into())
 }
 
 pub fn status() -> String {

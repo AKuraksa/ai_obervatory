@@ -7,6 +7,9 @@ use std::sync::Mutex;
 
 static TO_FILE: AtomicBool = AtomicBool::new(false);
 static LOCK: Mutex<()> = Mutex::new(());
+/// Everything logged by all tests of this process, to check that secrets never reach the log.
+#[cfg(test)]
+pub static CAPTURED: Mutex<String> = Mutex::new(String::new());
 
 /// Rotate to `agent.log.old` above this size.
 const MAX_LOG: u64 = 2 << 20;
@@ -25,6 +28,10 @@ pub fn to_file() {
 pub fn write(msg: &str) {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let line = format!("{ts} {msg}\n");
+    #[cfg(test)]
+    if let Ok(mut c) = CAPTURED.lock() {
+        c.push_str(&line);
+    }
     if !TO_FILE.load(Ordering::Relaxed) {
         eprint!("{line}");
         return;
