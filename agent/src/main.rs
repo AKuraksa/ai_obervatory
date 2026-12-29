@@ -22,12 +22,13 @@ mod service;
 mod sidnames;
 mod spool;
 mod status;
+mod watch;
 mod win;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -149,6 +150,32 @@ const STOP_WAIT_SEND: Duration = Duration::from_secs(2);
 const STOP_BUDGET: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(200);
 
+/// Quiet time after the last settings change before the agent scans again.
+pub const QUIET: Duration = Duration::from_secs(2);
+/// During a storm of changes the settings are still scanned this often.
+const MAX_DIRTY: Duration = Duration::from_secs(10);
+/// At most one extra report in this time; later changes are merged into the next one.
+pub const EXTRA_GAP: Duration = Duration::from_secs(30);
+/// The same changed path is logged at most once in this time.
+const LOG_SAME_PATH: Duration = Duration::from_secs(60);
+
+/// Hash of the findings and MCP servers: the part of a report a settings change alters.
+pub fn fingerprint(r: &Report) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut items: Vec<String> = r
+        .findings
+        .iter()
+        .map(|f| serde_json::to_string(f).unwrap_or_default())
+        .chain(r.mcp_servers.iter().map(|m| format!("mcp {}", serde_json::to_string(m).unwrap_or_default())))
+        .collect();
+    items.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    items.hash(&mut h);
+    h.finish()
+}
+
+pub type BuildFn = Arc<dyn Fn(&Pending, u64) -> Report + Send + Sync>;
+
 /// Settings of the main loop. `service()` gives the production values; tests
 /// replace the report builder and configuration and turn off the sensors.
 pub struct LoopOpts {
@@ -157,8 +184,12 @@ pub struct LoopOpts {
     pub spool: PathBuf,
     /// Process watcher and DNS sampling.
     pub sensors: bool,
+    /// Change notifications for the settings the scan reads.
+    pub watch: bool,
+    pub quiet: Duration,
+    pub extra_gap: Duration,
     pub config: Box<dyn Fn() -> Config + Send>,
-    pub build: fn(&Pending, u64) -> Report,
+    pub build: BuildFn,
 }
 
 impl LoopOpts {
@@ -169,7 +200,17 @@ impl LoopOpts {
         } else {
             Duration::from_secs(20 + (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 100) as u64)
         };
-        LoopOpts { verbose, first_report, spool: spool::default_path(), sensors: true, config: Box::new(Config::load), build: full_report }
+        LoopOpts {
+            verbose,
+            first_report,
+            spool: spool::default_path(),
+            sensors: true,
+            watch: true,
+            quiet: QUIET,
+            extra_gap: EXTRA_GAP,
+            config: Box::new(Config::load),
+            build: Arc::new(full_report),
+        }
     }
 }
 
@@ -184,9 +225,56 @@ struct Delivered {
     scan_ms: u128,
 }
 
+/// A regular report goes out every interval; an extra one only when a
+/// settings change altered the findings or MCP servers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Regular,
+    Extra,
+}
+
+/// Outcome of one scan: what to watch next, the fingerprint and the delivery
+/// (`Ok(None)`: an extra scan found nothing new and sent nothing).
+struct Scanned {
+    plan: Option<watch::Plan>,
+    fp: u64,
+    sent: Result<Option<Delivered>, String>,
+}
+
 struct InFlight {
-    rx: Receiver<Result<Delivered, String>>,
+    rx: Receiver<Scanned>,
     batch: Pending,
+    kind: Kind,
+}
+
+/// Scan and deliver aside, so a slow disk or a hanging server never delays a stop.
+fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: Option<u64>) -> Receiver<Scanned> {
+    let period = (batch.until - batch.since).max(0) as u64;
+    let (tx, rx) = channel();
+    let job = batch.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let (mut report, reads) = watch::record(|| build(&job, period));
+        report.report_id = job.id.clone();
+        let scan_ms = started.elapsed().as_millis();
+        let plan = watch::plan_here(&reads);
+        let fp = fingerprint(&report);
+        let sent = if kind == Kind::Extra && known == Some(fp) {
+            Ok(None)
+        } else {
+            send(&cfg, &report).map(|()| {
+                Some(Delivered { installs: report.installs.len(), findings: report.findings.len(), activity: report.activity.len(), scan_ms })
+            })
+        };
+        let _ = tx.send(Scanned { plan: Some(plan), fp, sent });
+    });
+    rx
+}
+
+/// Settings changes not yet scanned.
+struct Dirty {
+    first: Instant,
+    last: Instant,
 }
 
 /// Events gathered since the last delivery, owned by the main loop.
@@ -323,55 +411,92 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
         drop(watcher_done_tx);
     }
 
+    // Settings watcher: started now, watches what the first scan reads.
+    let watched = Arc::new(AtomicUsize::new(0));
+    let (change_tx, changes) = sync_channel::<PathBuf>(1024);
+    let (plan_tx, watch_done) = if opts.watch {
+        let (tx, done) = watch::spawn(watcher_stop.clone(), change_tx, watched.clone());
+        (Some(tx), Some(done))
+    } else {
+        drop(change_tx);
+        (None, None)
+    };
+
     let mut next_report = Instant::now() + opts.first_report;
     let mut next_dns = Instant::now() + Duration::from_secs(10);
     let mut failures = 0u32;
     let mut inflight: Option<InFlight> = None;
+    let mut dirty: Option<Dirty> = None;
+    let mut logged: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut last_extra: Option<Instant> = None;
+    // Fingerprint of the last report the server confirmed.
+    let mut known: Option<u64> = None;
 
     while !stop.load(Ordering::SeqCst) {
         if opts.sensors && Instant::now() >= next_dns {
             dns::sample(&mut state.web);
             next_dns = Instant::now() + DNS_EVERY;
         }
-        if inflight.is_none() && Instant::now() >= next_report {
-            let cfg = (opts.config)();
-            let batch = state.next_batch();
-            let period = (batch.until - batch.since).max(0) as u64;
-            let (tx, rx) = channel();
-            let (job, build) = (batch.clone(), opts.build);
-            // Scan and delivery run aside, so a slow disk or a hanging server never delays a stop.
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                let mut report = build(&job, period);
-                report.report_id = job.id.clone();
-                let scan_ms = started.elapsed().as_millis();
-                let result = send(&cfg, &report).map(|()| Delivered {
-                    installs: report.installs.len(),
-                    findings: report.findings.len(),
-                    activity: report.activity.len(),
-                    scan_ms,
-                });
-                let _ = tx.send(result);
-            });
-            inflight = Some(InFlight { rx, batch });
+        while let Ok(path) = changes.try_recv() {
+            let t = Instant::now();
+            dirty.get_or_insert(Dirty { first: t, last: t }).last = t;
+            if logged.get(&path).is_none_or(|at| t.duration_since(*at) >= LOG_SAME_PATH) {
+                log!("změna nastavení: {}", path.display());
+                logged.insert(path, t);
+            }
+        }
+        if logged.len() > 1000 {
+            logged.retain(|_, at| at.elapsed() < LOG_SAME_PATH);
+        }
+        if inflight.is_none() {
+            let t = Instant::now();
+            let kind = if t >= next_report {
+                Some(Kind::Regular)
+            } else {
+                // After the changes settle (or a storm runs long), at most once per gap,
+                // and only once a report went through to compare with.
+                dirty.as_ref().and_then(|d| {
+                    let settled = t.duration_since(d.last) >= opts.quiet || t.duration_since(d.first) >= MAX_DIRTY;
+                    let allowed = last_extra.is_none_or(|at| t.duration_since(at) >= opts.extra_gap);
+                    (settled && allowed && known.is_some()).then_some(Kind::Extra)
+                })
+            };
+            if let Some(kind) = kind {
+                // The scan sees every change made until now.
+                dirty = None;
+                let batch = state.next_batch();
+                let rx = start_scan((opts.config)(), &batch, opts.build.clone(), kind, known);
+                inflight = Some(InFlight { rx, batch, kind });
+            }
         }
         if let Some(f) = &inflight {
             let result = match f.rx.try_recv() {
                 Err(TryRecvError::Empty) => None,
                 Ok(r) => Some(r),
-                Err(TryRecvError::Disconnected) => Some(Err("vlákno odesílání skončilo chybou".into())),
+                Err(TryRecvError::Disconnected) => Some(Scanned { plan: None, fp: 0, sent: Err("vlákno odesílání skončilo chybou".into()) }),
             };
             if let Some(result) = result {
                 let f = inflight.take().unwrap();
+                if let (Some(tx), Some(plan)) = (&plan_tx, result.plan) {
+                    let _ = tx.send(plan);
+                }
+                let extra = f.kind == Kind::Extra;
+                let skipped = matches!(&result.sent, Ok(None));
                 let cfg = (opts.config)();
                 let interval = cfg.interval_min * 60;
-                health.last_attempt = now();
-                health.server = cfg.server;
-                health.collector = status::collector();
-                match result {
-                    Ok(d) => {
-                        log!("report odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
+                match result.sent {
+                    Ok(None) => {
+                        // Nothing new: the events stay for the next report.
+                        if state.unsent.is_none() {
+                            state.give_back(f.batch);
+                        }
+                    }
+                    Ok(Some(d)) => {
+                        let what = if extra { "mimořádný report po změně nastavení" } else { "report" };
+                        log!("{what} odeslán: {} nástrojů, {} nálezů, {} událostí, sken {} ms", d.installs, d.findings, d.activity, d.scan_ms);
                         failures = 0;
+                        known = Some(result.fp);
+                        health.last_attempt = now();
                         health.last_ok = now();
                         health.last_error.clear();
                         health.failures = 0;
@@ -381,8 +506,17 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                             spooled = opts.spool.exists();
                         }
                         // After a backlog, deliver the newer events soon instead of waiting a whole interval.
-                        let wait = if was_retry { Duration::from_secs(5) } else { Duration::from_secs(interval) };
-                        next_report = Instant::now() + wait;
+                        let soon = Instant::now() + Duration::from_secs(5);
+                        if extra {
+                            // The regular interval keeps its pace.
+                            last_extra = Some(Instant::now());
+                            health.last_extra = now();
+                            if was_retry {
+                                next_report = next_report.min(soon);
+                            }
+                        } else {
+                            next_report = if was_retry { soon } else { Instant::now() + Duration::from_secs(interval) };
+                        }
                     }
                     Err(e) => {
                         log!("odeslání selhalo: {e}");
@@ -392,15 +526,31 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                         state.persist(&opts.spool);
                         spooled = true;
                         failures += 1;
+                        health.last_attempt = now();
                         health.last_error = e.chars().take(300).collect();
                         health.failures = failures;
-                        let backoff = (60u64 << failures.min(5)).min(interval);
-                        next_report = Instant::now() + Duration::from_secs(backoff);
+                        let backoff = Instant::now() + Duration::from_secs((60u64 << failures.min(5)).min(interval));
+                        if extra {
+                            last_extra = Some(Instant::now());
+                            next_report = next_report.min(backoff);
+                        } else {
+                            next_report = backoff;
+                        }
                     }
                 }
-                health.pending_events = state.unsent.as_ref().map_or(0, |u| u.activity.len());
-                let _ = status::save(&status_path, &health);
+                if !skipped {
+                    health.server = cfg.server;
+                    health.collector = status::collector();
+                    health.pending_events = state.unsent.as_ref().map_or(0, |u| u.activity.len());
+                    health.watched = watched.load(Ordering::Relaxed);
+                    let _ = status::save(&status_path, &health);
+                }
             }
+        }
+        let n = watched.load(Ordering::Relaxed);
+        if n != health.watched {
+            health.watched = n;
+            let _ = status::save(&status_path, &health);
         }
         std::thread::sleep(POLL);
     }
@@ -410,11 +560,16 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     watcher_stop.store(true, Ordering::Relaxed);
     if let Some(f) = inflight.take() {
         match f.rx.recv_timeout(STOP_WAIT_SEND) {
-            Ok(Ok(_)) => {
+            Ok(Scanned { sent: Ok(Some(_)), .. }) => {
                 log!("report odeslán během zastavování");
                 state.unsent = None;
             }
-            Ok(Err(e)) => {
+            Ok(Scanned { sent: Ok(None), .. }) => {
+                if state.unsent.is_none() {
+                    state.give_back(f.batch);
+                }
+            }
+            Ok(Scanned { sent: Err(e), .. }) => {
                 log!("odeslání selhalo: {e}");
                 state.unsent = Some(f.batch);
             }
@@ -427,10 +582,16 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     if watcher_done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() && opts.sensors {
         log!("sledování procesů se nezastavilo včas");
     }
+    if let Some(done) = watch_done {
+        if done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+            log!("sledování změn nastavení se nezastavilo včas");
+        }
+    }
     // Writes the backlog, or removes the spool when everything was delivered.
     state.persist(&opts.spool);
     health.pid = 0;
     health.collector = status::collector();
+    health.watched = watched.load(Ordering::Relaxed);
     let _ = status::save(&status_path, &health);
 }
 
@@ -468,6 +629,8 @@ fn print_status() -> i32 {
                 println!("  poslední chyba: {} (neúspěchů po sobě: {})", h.last_error, h.failures);
                 problems.push("poslední odeslání selhalo");
             }
+            println!("  sledování změn: {}", status::places(h.watched));
+            println!("  mimořádné hlášení: {}", status::age(h.last_extra, now));
             if h.pending_events > 0 {
                 println!("  čeká k odeslání: {} událostí", h.pending_events);
             }
@@ -808,8 +971,11 @@ mod loop_tests {
             first_report: Duration::ZERO,
             spool,
             sensors: false,
+            watch: false,
+            quiet: QUIET,
+            extra_gap: EXTRA_GAP,
             config: Box::new(move || Config { server: format!("http://127.0.0.1:{port}"), token: "test-token".into(), interval_min: 15 }),
-            build: events_only,
+            build: Arc::new(events_only),
         }
     }
 
@@ -962,4 +1128,321 @@ mod loop_tests {
         assert_eq!(unsent.usage[0].seconds, 90);
         assert!(kept.current.usage.is_empty(), "usage counted twice");
     }
+
+    // ------------------------------------------------------------ settings watch
+
+    fn put_file(p: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // Write and rename, like an editor saves; retried if a scan has the file open.
+        for _ in 0..50 {
+            if std::fs::write(p, text).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("cannot write {}", p.display());
+    }
+
+    /// Scan of synthetic profiles and policies only, nothing of the real station.
+    fn synthetic_build(profiles: Arc<Mutex<Vec<PathBuf>>>, policy_root: PathBuf) -> BuildFn {
+        Arc::new(move |p: &Pending, period: u64| {
+            let profs: Vec<win::Profile> = profiles
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|d| win::Profile { user: format!("TEST\\{}", d.file_name().unwrap().to_string_lossy()), dir: d.clone(), sid: String::new() })
+                .collect();
+            let cfg = configs::scan_with(&profs, &policy::read_from(&policy::tests::sources(&policy_root, None)));
+            Report { findings: cfg.findings, mcp_servers: cfg.mcp, ..events_only(p, period) }
+        })
+    }
+
+    struct Station {
+        root: PathBuf,
+        profiles: Arc<Mutex<Vec<PathBuf>>>,
+        spool: PathBuf,
+    }
+
+    impl Station {
+        fn new(name: &str, users: &[&str]) -> Station {
+            let spool = tmp_spool(&format!("watch-{name}"));
+            let root = spool.parent().unwrap().to_path_buf();
+            let dirs: Vec<PathBuf> = users.iter().map(|u| root.join("Users").join(u)).collect();
+            for d in &dirs {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            Station { root, profiles: Arc::new(Mutex::new(dirs)), spool }
+        }
+
+        fn home(&self, user: &str) -> PathBuf {
+            self.root.join("Users").join(user)
+        }
+
+        fn start(&self, port: u16, gap: Duration) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let mut o = opts(self.spool.clone(), port);
+            o.watch = true;
+            o.extra_gap = gap;
+            o.build = synthetic_build(self.profiles.clone(), self.root.clone());
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = stop.clone();
+            (stop, std::thread::spawn(move || agent_loop(&s, o)))
+        }
+
+        fn status(&self) -> status::AgentStatus {
+            status::load(&status::path_next_to(&self.spool)).unwrap_or_default()
+        }
+
+        /// Wait until the watcher covers more than `than` places.
+        fn watched_more_than(&self, than: usize) -> usize {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let n = self.status().watched;
+                if n > than {
+                    return n;
+                }
+                assert!(Instant::now() < until, "watcher still covers {n} places");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn codes(r: &Report) -> Vec<String> {
+        r.findings.iter().map(|f| format!("{}@{}", f.code, f.user.as_deref().unwrap_or(""))).collect()
+    }
+
+    const BYPASS: &str = r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#;
+    const ASK: &str = r#"{"permissions":{"defaultMode":"default"}}"#;
+
+    #[test]
+    fn risky_setting_on_and_off_is_reported_both_ways() {
+        let st = Station::new("toggle", &["alice"]);
+        let (port, requests) = fake_server(true);
+        let (stop, runner) = st.start(port, Duration::from_secs(4));
+        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        assert!(first.findings.is_empty(), "{:?}", codes(&first));
+        st.watched_more_than(0);
+
+        // On for three seconds, then off again.
+        let settings = st.home("alice").join(".claude\\settings.json");
+        let on = Instant::now();
+        put_file(&settings, BYPASS);
+        let r = body(&requests.recv_timeout(Duration::from_secs(6)).expect("change not reported"));
+        let took = on.elapsed();
+        assert!(took < Duration::from_secs(5), "reported after {took:?}");
+        assert_eq!(codes(&r), vec!["claude.bypass-permissions@TEST\\alice"]);
+        assert_eq!(r.report_id.len(), 32);
+        assert_ne!(r.report_id, first.report_id);
+        std::thread::sleep(Duration::from_secs(3).saturating_sub(on.elapsed()));
+        put_file(&settings, ASK);
+        let r = body(&requests.recv_timeout(Duration::from_secs(10)).expect("removal not reported"));
+        assert!(r.findings.is_empty(), "{:?}", codes(&r));
+        assert!(st.status().last_extra > 0);
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert!(requests.try_recv().is_err(), "no more reports expected");
+    }
+
+    #[test]
+    fn storm_of_changes_gives_at_most_one_extra_report_per_gap() {
+        let gap = Duration::from_secs(5);
+        let st = Station::new("storm", &["alice"]);
+        let (port, requests) = fake_server(true);
+        let (stop, runner) = st.start(port, gap);
+        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        st.watched_more_than(0);
+
+        // About 1000 writes a minute for 12 s, alternating a risky and a safe mode.
+        let settings = st.home("alice").join(".claude\\settings.json");
+        // Note arrival times while the storm runs.
+        let got = Arc::new(Mutex::new(Vec::<(Instant, Report)>::new()));
+        let sink = got.clone();
+        let collector = std::thread::spawn(move || {
+            while let Ok(req) = requests.recv_timeout(Duration::from_secs(12)) {
+                sink.lock().unwrap().push((Instant::now(), body(&req)));
+            }
+        });
+        let started = Instant::now();
+        let mut i = 0u32;
+        while started.elapsed() < Duration::from_secs(12) {
+            put_file(&settings, if i % 2 == 0 { BYPASS } else { r#"{"permissions":{"defaultMode":"acceptEdits"}}"# });
+            i += 1;
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let last = if (i - 1) % 2 == 0 { "claude.bypass-permissions" } else { "claude.accept-edits" };
+        // The collector ends 12 s after the last report.
+        collector.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        let got = got.lock().unwrap();
+        assert!(!got.is_empty() && got.len() <= 3, "{} extra reports for {i} writes", got.len());
+        for w in got.windows(2) {
+            let apart = w[1].0.duration_since(w[0].0);
+            assert!(apart + Duration::from_millis(300) >= gap, "extra reports only {apart:?} apart");
+        }
+        // The merged changes end in the state that was written last.
+        let (_, final_report) = got.last().unwrap();
+        assert_eq!(final_report.findings.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), vec![last]);
+    }
+
+    #[test]
+    fn unrelated_change_sends_nothing() {
+        let st = Station::new("unrelated", &["alice"]);
+        let settings = st.home("alice").join(".claude\\settings.json");
+        put_file(&settings, r#"{"permissions":{"defaultMode":"bypassPermissions"},"theme":"dark"}"#);
+        let (port, requests) = fake_server(true);
+        let (stop, runner) = st.start(port, Duration::from_secs(4));
+        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        assert_eq!(codes(&first), vec!["claude.bypass-permissions@TEST\\alice"]);
+        st.watched_more_than(0);
+        for theme in ["light", "dark", "solarized"] {
+            put_file(&settings, &format!(r#"{{"permissions":{{"defaultMode":"bypassPermissions"}},"theme":"{theme}"}}"#));
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        // An unread file in a watched folder does not even start a scan.
+        put_file(&st.home("alice").join(".claude\\history.jsonl"), "{}\n");
+        assert!(requests.recv_timeout(Duration::from_secs(6)).is_err(), "a report was sent for an unrelated change");
+        assert_eq!(st.status().last_extra, 0);
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+    }
+
+    #[test]
+    fn new_profile_folder_is_watched_after_the_next_scan() {
+        let st = Station::new("newprofile", &["alice"]);
+        let (port, requests) = fake_server(true);
+        let (stop, runner) = st.start(port, Duration::from_secs(4));
+        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        let before = st.watched_more_than(0);
+
+        // A new user signs in; any later scan picks the profile up.
+        let bob = st.home("bob");
+        std::fs::create_dir_all(&bob).unwrap();
+        st.profiles.lock().unwrap().push(bob.clone());
+        put_file(&st.home("alice").join(".claude\\settings.json"), r#"{"theme":"dark"}"#);
+        st.watched_more_than(before);
+        assert!(requests.try_recv().is_err(), "the unrelated change sent a report");
+
+        put_file(&bob.join(".codex\\config.toml"), "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n");
+        let r = body(&requests.recv_timeout(Duration::from_secs(6)).expect("change in the new profile not reported"));
+        assert_eq!(codes(&r), vec!["codex.yolo@TEST\\bob"]);
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+    }
+
+    #[test]
+    fn stop_is_fast_while_watching_during_changes() {
+        let users: Vec<String> = (0..30).map(|i| format!("user{i}")).collect();
+        let st = Station::new("stop", &users.iter().map(String::as_str).collect::<Vec<_>>());
+        for u in &users {
+            put_file(&st.home(u).join(".claude\\settings.json"), ASK);
+        }
+        let (port, requests) = fake_server(true);
+        let (stop, runner) = st.start(port, Duration::from_secs(30));
+        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        st.watched_more_than(30);
+        // Keep writing while the service stops.
+        let writing = Arc::new(AtomicBool::new(true));
+        let (w, file) = (writing.clone(), st.home("user0").join(".claude\\settings.json"));
+        let writer = std::thread::spawn(move || {
+            let mut i = 0;
+            while w.load(Ordering::SeqCst) {
+                put_file(&file, if i % 2 == 0 { BYPASS } else { ASK });
+                i += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        let took = asked.elapsed();
+        writing.store(false, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(took < Duration::from_secs(5), "stop took {took:?}");
+        assert_eq!(st.status().watched, 0, "the watcher thread did not finish");
+        assert_eq!(st.status().pid, 0);
+    }
+
+    #[test]
+    fn service_uses_the_agreed_limits() {
+        let o = LoopOpts::service(false);
+        assert!(o.watch);
+        assert_eq!((o.quiet, o.extra_gap), (Duration::from_secs(2), Duration::from_secs(30)));
+    }
+
+    /// CPU time and working set of this process.
+    fn usage_now() -> (Duration, usize, usize) {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let ft = |f: FILETIME| Duration::from_nanos(((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) * 100);
+        unsafe {
+            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+            let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
+            (ft(k) + ft(u), m.WorkingSetSize, m.PeakWorkingSetSize)
+        }
+    }
+
+    /// Manual: `cargo test --release -- --ignored --nocapture watch_cost`. Scans
+    /// this station for real (read only, reports go to 127.0.0.1) plus a
+    /// synthetic profile, idles 60 s, then a separate process writes the
+    /// synthetic settings 1000 times a minute for 60 s.
+    #[test]
+    #[ignore = "manual measurement, about two minutes"]
+    fn watch_cost_measurement() {
+        let st = Station::new("cost", &["alice"]);
+        let home = st.home("alice");
+        let settings = home.join(".claude\\settings.json");
+        put_file(&settings, r#"{"theme":"dark"}"#);
+        let (port, requests) = fake_server(true);
+        let mut o = opts(st.spool.clone(), port);
+        o.watch = true;
+        o.build = Arc::new(move |p: &Pending, period: u64| {
+            let mut r = full_report(p, period);
+            let prof = win::Profile { user: "TEST\\alice".into(), dir: home.clone(), sid: String::new() };
+            let cfg = configs::scan_with(&[prof], &policy::Policies::default());
+            r.findings.extend(cfg.findings);
+            r.mcp_servers.extend(cfg.mcp);
+            r
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let runner = std::thread::spawn(move || agent_loop(&s, o));
+        requests.recv_timeout(Duration::from_secs(60)).expect("no first report");
+        let n = st.watched_more_than(0);
+        let phase = |name: &str, secs: u64, f: &dyn Fn()| {
+            let (cpu0, _, _) = usage_now();
+            let t0 = Instant::now();
+            f();
+            std::thread::sleep(Duration::from_secs(secs).saturating_sub(t0.elapsed()));
+            let (cpu1, ws, peak) = usage_now();
+            let wall = t0.elapsed();
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+            let pct = cpu1.saturating_sub(cpu0).as_secs_f64() / wall.as_secs_f64() * 100.0;
+            println!(
+                "{name}: CPU {:.2} s za {:.0} s = {pct:.2} % jednoho jádra ({:.3} % ze {cores} jader), RAM {:.1} MB, špička {:.1} MB",
+                cpu1.saturating_sub(cpu0).as_secs_f64(),
+                wall.as_secs_f64(),
+                pct / cores,
+                ws as f64 / 1048576.0,
+                peak as f64 / 1048576.0
+            );
+        };
+        println!("sledováno míst: {n}");
+        phase("klid", 60, &|| {});
+        let target = settings.display().to_string();
+        phase("bouře 1000 zápisů/min", 60, &|| {
+            let script = format!(
+                "for($i=0;$i -lt 1000;$i++){{[IO.File]::WriteAllText('{target}','{{\"theme\":\"t'+$i+'\"}}'); Start-Sleep -Milliseconds 55}}"
+            );
+            let _ = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).spawn();
+        });
+        let extra = requests.try_iter().count();
+        println!("hlášení během měření: {extra} (nesouvisející změny nemají posílat nic)");
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+    }
+
 }

@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::watch;
+
 pub const CLAUDE_REGISTRY: &str = "HKLM\\SOFTWARE\\Policies\\ClaudeCode";
 const MAX_FILE: u64 = 1 << 20;
 const MAX_DROPINS: usize = 100;
@@ -64,9 +66,8 @@ impl Sources {
 
 fn read_claude_registry() -> Option<String> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-    let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags("SOFTWARE\\Policies\\ClaudeCode", KEY_READ | KEY_WOW64_64KEY)
-        .ok()?;
+    let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = watch::reg_open(&hklm, "HKLM", "SOFTWARE\\Policies\\ClaudeCode", KEY_READ | KEY_WOW64_64KEY).ok()?;
     key.get_value::<String, _>("Settings").ok()
 }
 
@@ -230,11 +231,11 @@ pub fn read() -> Policies {
 }
 
 fn read_file(p: &Path) -> Option<String> {
-    let meta = std::fs::metadata(p).ok()?;
+    let meta = watch::metadata(p).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    std::fs::read_to_string(p).ok().map(|s| s.trim_start_matches('\u{feff}').to_string())
+    watch::read_to_string(p).ok().map(|s| s.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Later values win, arrays are combined without duplicates, objects merge key by key.
@@ -283,16 +284,16 @@ fn parse_claude(text: &str, source: &str, notes: &mut Vec<PolicyNote>) -> Option
 fn claude_files(dir: &Path, notes: &mut Vec<PolicyNote>) -> Option<(String, Value)> {
     let mut files = Vec::new();
     let main = dir.join("managed-settings.json");
-    if main.is_file() {
+    if watch::is_file(&main) {
         files.push(main);
     }
-    if let Ok(rd) = std::fs::read_dir(dir.join("managed-settings.d")) {
+    if let Ok(rd) = watch::read_dir(&dir.join("managed-settings.d")) {
         let mut dropins: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                !name.starts_with('.') && name.to_lowercase().ends_with(".json") && p.is_file()
+                !name.starts_with('.') && name.to_lowercase().ends_with(".json") && watch::is_file(p)
             })
             .collect();
         dropins.sort();
@@ -354,7 +355,7 @@ pub fn read_from(src: &Sources) -> Policies {
     // The legacy location: a file or drop-in folder an administrator may still rely on.
     for name in ["managed-settings.json", "managed-settings.d"] {
         let p = src.claude_legacy_dir.join(name);
-        if p.exists() {
+        if watch::exists(&p) {
             let shown = p.display().to_string();
             notes.push(PolicyNote { tool: "claude-code", kind: Note::ClaudeWrongLocation, detail: shown.clone(), source: shown });
         }

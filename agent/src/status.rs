@@ -38,6 +38,10 @@ pub struct AgentStatus {
     /// Events waiting in the spool after the last attempt.
     pub pending_events: usize,
     pub server: String,
+    /// Folders and registry keys watched for settings changes.
+    pub watched: usize,
+    /// Last extra report after a settings change.
+    pub last_extra: i64,
 }
 
 pub fn path_next_to(spool: &Path) -> PathBuf {
@@ -64,6 +68,16 @@ pub fn set_collector(v: u8) {
 
 pub fn collector() -> u8 {
     COLLECTOR.load(Ordering::Relaxed)
+}
+
+/// "5 míst" with the Czech plural; 0 means the watcher is not running.
+pub fn places(n: usize) -> String {
+    match n {
+        0 => "neběží (spustí se po prvním skenu; starší verze agenta ho nemá)".into(),
+        1 => "1 místo".into(),
+        2..=4 => format!("{n} místa"),
+        _ => format!("{n} míst"),
+    }
 }
 
 /// "před 3 min" style age for the console.
@@ -108,5 +122,8 @@ mod tests {
         assert_eq!(age(now - 3 * 60, now), "před 3 min");
         assert_eq!(age(now - 3700, now), "před 1 h 1 min");
         assert_eq!(age(now - 3 * 86400, now), "před 3 dny");
+        assert_eq!(places(0), "neběží (spustí se po prvním skenu; starší verze agenta ho nemá)");
+        assert_eq!(places(3), "3 místa");
+        assert_eq!(places(42), "42 míst");
     }
 }

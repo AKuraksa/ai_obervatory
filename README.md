@@ -17,6 +17,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 | Lokální modely | `~/.ollama/models` | `llama3:8b`, `qwen2.5-coder:7b` |
 | Intenzita používání | počet relací za 7 dní podle souborů s historií (obsah se nečte), doba běhu aplikací podle uživatele | „Claude Code: 14 relací, naposledy včera“ |
 | **Riziková nastavení** | čtení konfigurací (viz níže) | `defaultMode=bypassPermissions`, `sandbox_mode=danger-full-access` |
+| **Změny nastavení hned** | upozornění Windows na změnu souborů s nastavením a firemních politik (HKLM). Po ~2 s klidu agent znovu naskenuje, a když se změní nálezy nebo MCP servery, pošle hlášení hned, nejvýš jedno mimořádné za 30 s | zapnutý `bypassPermissions` je na nástěnce do pár sekund, jeho vypnutí také |
 | **MCP servery** | konfigurace Claude Desktop/Code, Codex, Gemini, VS Code, Cursor, Windsurf, Cline, Roo, LM Studio | `nmap-mcp` se štítkem *network-scan*, `filesystem` na `C:\` |
 | **Příkazy spuštěné AI agentem** | ETW jádra (start každého procesu včetně příkazového řádku, i u procesů běžících milisekundy), záložně snímky procesů | `codex.exe > codex-command-runner.exe > pwsh.exe > arp.exe` |
 | Webové AI | DNS cache stanice (vzorek každých 5 min) | chatgpt.com, claude.ai, gemini.google.com… |
@@ -135,6 +136,7 @@ Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data sta
 - **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není.
 - **Bez práv SYSTEM/admin** (např. při ručním `scan`) agent vidí jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
 - **Oddělení/OU** ve Stanicích patří počítači, v Uživatelích se bere z nejnovějšího záznamu účtu napříč stanicemi. Celé DN najdete po najetí na OU a v CSV ve Stanicích. Export OU uživatelů zahrnuje i dřívější účty ze stavu GPO. Přítomnost účtu nedokládá používání AI.
+- **Okamžité hlášení změn** sleduje složky s nastavením v profilech a firemní politiky v `C:\Program Files`, `C:\ProgramData` a `HKLM\SOFTWARE\Policies`. Nastavení, které existovalo kratší dobu než ~2 s, se může minout. Při mnoha změnách po sobě se spojí do jednoho hlášení za 30 s a mezistavy se nemusí odeslat. Nastavení v projektových složkách (`.claude` v projektu), politiky uživatele (HKCU) a síťové disky se hlídají jen při pravidelném skenu: sledování by bránilo přejmenování projektové složky a odhlášení uživatele.
 - Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
 - Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
 - **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
@@ -158,7 +160,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 114 testů prošlo (56 agent, 4 protokol, 54 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 125 testů prošlo (67 agent, 4 protokol, 54 server) |
+| Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

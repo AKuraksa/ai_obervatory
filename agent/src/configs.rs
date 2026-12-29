@@ -6,6 +6,7 @@ use proto::{Finding, McpServer, Severity};
 use serde_json::Value;
 
 use crate::policy::{self, Note, Policies};
+use crate::watch;
 use crate::rules::{is_broad_path, mcp_severity, redact_args, strip_url_secrets, tag_mcp};
 use crate::win::Profile;
 
@@ -79,11 +80,11 @@ impl Ctx<'_> {
 
 /// Read a JSON or JSONC file (comments and trailing commas allowed).
 pub fn read_jsonc(p: &Path) -> Option<Result<Value, String>> {
-    let meta = std::fs::metadata(p).ok()?;
+    let meta = watch::metadata(p).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    let raw = std::fs::read_to_string(p).ok()?;
+    let raw = watch::read_to_string(p).ok()?;
     let raw = raw.trim_start_matches('\u{feff}');
     Some(serde_json::from_str(raw).or_else(|_| serde_json::from_str(&strip_jsonc(raw))).map_err(|e| e.to_string()))
 }
@@ -300,18 +301,22 @@ fn scan_claude(ctx: &mut Ctx) {
                             "Claude Code: povoleno spouštět libovolné příkazy bez ptaní", format!("{allow} v {path}"), &state);
                     }
                 }
-                // Project-level settings and MCP definitions.
+                // Project-level settings and MCP definitions. Read at every
+                // regular scan but not watched: a watch would keep the user
+                // from renaming or moving the project folder.
                 let root = PathBuf::from(path);
-                for rel in [".claude\\settings.json", ".claude\\settings.local.json"] {
-                    let p = root.join(rel);
-                    if let Some(v) = load(ctx, &p) {
-                        claude_permissions(ctx, &v, &p);
+                watch::unwatched(|| {
+                    for rel in [".claude\\settings.json", ".claude\\settings.local.json"] {
+                        let p = root.join(rel);
+                        if let Some(v) = load(ctx, &p) {
+                            claude_permissions(ctx, &v, &p);
+                        }
                     }
-                }
-                let mcp = root.join(".mcp.json");
-                if let Some(v) = load(ctx, &mcp) {
-                    mcp_map(ctx, "claude-code", v.get("mcpServers"), &mcp);
-                }
+                    let mcp = root.join(".mcp.json");
+                    if let Some(v) = load(ctx, &mcp) {
+                        mcp_map(ctx, "claude-code", v.get("mcpServers"), &mcp);
+                    }
+                });
             }
         }
     }
@@ -387,11 +392,11 @@ fn codex_section(ctx: &mut Ctx, t: &toml::Table, label: &str, source: &Path) {
 }
 
 fn load_toml(ctx: &mut Ctx, p: &Path) -> Option<toml::Table> {
-    let meta = std::fs::metadata(p).ok()?;
+    let meta = watch::metadata(p).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    let raw = std::fs::read_to_string(p).ok()?;
+    let raw = watch::read_to_string(p).ok()?;
     match raw.trim_start_matches('\u{feff}').parse() {
         Ok(t) => Some(t),
         Err(e) => {
@@ -646,11 +651,11 @@ fn goose_mode(yaml: &str) -> Option<String> {
 
 fn scan_goose(ctx: &mut Ctx, roaming: &Path) {
     let p = roaming.join("Block\\goose\\config\\config.yaml");
-    let Ok(meta) = std::fs::metadata(&p) else { return };
+    let Ok(meta) = watch::metadata(&p) else { return };
     if !meta.is_file() || meta.len() > MAX_FILE {
         return;
     }
-    let Ok(raw) = std::fs::read_to_string(&p) else { return };
+    let Ok(raw) = watch::read_to_string(&p) else { return };
     let detail = match goose_mode(&raw) {
         Some(m) if m == "auto" => "GOOSE_MODE=auto".to_string(),
         Some(_) => return,
@@ -668,7 +673,7 @@ fn scan_crush(ctx: &mut Ctx, home: &Path) {
     let dir = home.join(".config\\crush");
     let title = "Crush: shell (bash) povolen bez potvrzení";
     let p = dir.join("crushrc");
-    if let Ok(raw) = std::fs::read_to_string(&p) {
+    if let Ok(raw) = watch::read_to_string(&p) {
         let allowed = raw.lines().filter_map(|l| l.trim().strip_prefix("permissions allow ")).flat_map(str::split_whitespace).any(|t| t == "bash");
         if allowed {
             ctx.finding("crush", Severity::High, "crush.allow-bash", title, "permissions allow bash".into(), &p);
@@ -832,7 +837,7 @@ pub fn scan_with(profiles: &[Profile], policies: &Policies) -> ConfigScan {
         scan_devin_and_cline(&mut ctx, &prof.dir, &roaming);
         for (dir, editor) in [("Code", "vscode"), ("Code - Insiders", "vscode"), ("Cursor", "cursor"), ("Windsurf", "windsurf"), ("Kiro", "kiro"), ("Antigravity", "antigravity")] {
             let user_dir = roaming.join(dir).join("User");
-            if user_dir.is_dir() {
+            if watch::is_dir(&user_dir) {
                 scan_editor_settings(&mut ctx, editor, &user_dir);
             }
         }
@@ -1160,6 +1165,64 @@ mod tests {
         let scan = scan_with(&[profile(&d)], &policies);
         assert!(scan.findings.is_empty(), "{:?}", found(&scan));
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every file a finding comes from is watched, except project folders,
+    /// and the creation of a tool's missing folder is noticed.
+    #[test]
+    fn sources_of_findings_are_watched() {
+        use crate::watch::{self, ACTION_ADDED, ACTION_MODIFIED};
+        let root = policy::tests::tmp("cfg-watch");
+        let d = root.join("Users\\alice");
+        let project = root.join("src\\app");
+        risky_profile(&d);
+        put(&d, ".claude.json", &format!(r#"{{"projects":{{"{}":{{}}}}}}"#, project.display().to_string().replace('\\', "\\\\")));
+        put(&project, ".claude\\settings.json", r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#);
+        put(&d, ".gemini\\settings.json", r#"{"general":{"approvalMode":"yolo"}}"#);
+        put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{"agent": {"tool_permissions": {"default": "allow"}}}"#);
+        put(&d, "AppData\\Local\\warp\\Warp\\config\\cli\\settings.toml", "[agents.execution_profiles.default]\nexecute_commands = \"always_allow\"\n");
+        put(&d, ".config\\opencode\\opencode.json", r#"{"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}"#);
+        put(&d, "AppData\\Roaming\\Block\\goose\\config\\config.yaml", "GOOSE_MODE: auto\n");
+        put(&d, ".config\\crush\\crushrc", "permissions allow bash\n");
+        put(&d, ".copilot\\config.json", r#"{"trustedFolders": ["C:\\"]}"#);
+        put(&d, "AppData\\Roaming\\devin\\config.json", r#"{"hooks": {"PreToolUse": [{"matcher": "exec"}]}}"#);
+        put(&d, "AppData\\Roaming\\Cursor\\User\\settings.json", r#"{"cursor.composer.yoloMode": true}"#);
+        put(&d, "AppData\\Roaming\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json", r#"{"mcpServers": {"kali": {"command": "docker", "args": ["run", "kali-mcp"]}}}"#);
+        let src = policy::tests::sources(&root, None);
+        policy::tests::write(&src.claude_dir.join("managed-settings.d\\10-mode.json"), r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#);
+        policy::tests::write(&src.claude_legacy_dir.join("managed-settings.json"), r#"{"permissions":{}}"#);
+        policy::tests::write(&src.codex_requirements, "allowed_sandbox_modes = [\"read-only\"]\n");
+
+        let (scan, reads) = watch::record(|| scan_with(&[profile(&d)], &policy::read_from(&src)));
+        let plan = watch::plan(&reads, &|p: &Path| p.is_dir(), &|_: &Path| true);
+        let mut checked = 0;
+        for f in &scan.findings {
+            for part in f.source.split(" + ") {
+                let path = PathBuf::from(part.replace("%USERPROFILE%", &d.display().to_string()));
+                if part.starts_with("HK") {
+                    continue;
+                }
+                if path.starts_with(&project) {
+                    assert!(!plan.notices(&path, ACTION_MODIFIED), "project folders must stay unwatched: {part}");
+                    continue;
+                }
+                let action = if f.code == "claude.policy-wrong-location" { ACTION_ADDED } else { ACTION_MODIFIED };
+                assert!(plan.notices(&path, action), "{}: {part} is not watched", f.code);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "only {checked} sources checked: {:?}", found(&scan));
+
+        // A clean profile: creating a tool's folder is noticed in the profile root.
+        let e = root.join("Users\\bob");
+        std::fs::create_dir_all(&e).unwrap();
+        let (_, reads) = watch::record(|| scan_with(&[profile(&e)], &Policies::default()));
+        let plan = watch::plan(&reads, &|p: &Path| p.is_dir(), &|_: &Path| true);
+        for name in [".claude", ".codex", ".gemini", ".config", "AppData", ".claude.json"] {
+            assert!(plan.notices(&e.join(name), ACTION_ADDED), "{name}");
+        }
+        assert!(!plan.notices(&e.join("NTUSER.DAT"), ACTION_MODIFIED));
         let _ = std::fs::remove_dir_all(&root);
     }
 
