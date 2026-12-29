@@ -124,7 +124,8 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 - Rizika a detaily stanic i uživatelů ukazují za aktivními nálezy šedě i vyřešené, od nejnovějšího zmizení. Období se u nich počítá podle zmizení, bez omezení je to posledních 30 dní. Volba **Jen aktivní** je skryje. CSV doplňuje čas zmizení a počet sekund od posledního otevření. Při přechodu z verze databáze 6 mohou být doby starších nálezů jen odhadem podle prvního a posledního dochovaného výskytu.
 - Na Přehledu odkaz na krátkodobá rizika ukáže jednotlivé výskyty kratší než 24 hodin ukončené v posledních 7 dnech, včetně opakovaných. Report shrnuje krátkodobá vysoká rizika za 30 dní.
 - Přehled počítá vysoká rizika jen u nových aktivních nálezů. Rizika zmírněná firemní politikou ukazuje zvlášť. V seznamu a detailu nálezu najdete původní závažnost a zdroj politiky. Po odstranění politiky rozhoduje nové hlášení agenta. Přijaté, zmírněné a vyřešené nálezy najdete filtrem stavu v Rizicích. Pro žádoucí nastavení zvolte **Vše včetně info**. **Katalog rizik** vysvětluje také štítky příkazů a MCP.
-- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových nálezů podle závažnosti, počty zmírněných nálezů podle kódu a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. V Chromu na 300 syntetických stanicích se report vešel na dvě strany.
+- **AI v prohlížečích** na Přehledu a v reportu počítá pro Copilot v Edge a Gemini v Chrome stanice podle posledního stavu počítače. Filtr OU zahrnuje podřízená oddělení. V reportu platí pouze pro tuto část. Stanici bez údajů vynecháme. Povoleno zahrnuje i nenastavenou politiku a nedokládá používání. Uživatelské politiky (HKCU) najdete v detailu stanice a uživatele. Tyto informace nevstupují do počtů rizik.
+- **Report pro vedení** na `/report` shrnuje celou firmu. Obsahuje pět nejrozšířenějších nástrojů, pokrytí, trend adopce, počty nových nálezů podle závažnosti, počty zmírněných nálezů podle kódu a doporučení pro tři nejčastější nálezy. Pro uložení do PDF použijte Ctrl+P, A4 na výšku a vypněte záhlaví a zápatí prohlížeče. Rozsah tisku po přidání přehledu prohlížečů zatím není ověřen.
 - **Pokrytí:** stanice, které nehlásí déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je přímo na stránce) ukáže procento pokrytí a seznam počítačů bez agenta.
 - **Verze agenta** lze porovnat na Přehledu a ve Stanicích. Instalační soubory najdete ve Stanicích.
 - Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (syntetická data).
@@ -160,7 +161,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 116 testů prošlo (56 agent, 4 protokol, 56 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 118 testů prošlo (56 agent, 4 protokol, 58 server) |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

@@ -34,7 +34,8 @@ pub fn policy(source: &str, original: Option<i64>) -> String {
 }
 
 fn explain(a: &Advice) -> String {
-    let (why, fix) = if a.control { ("Proč je to žádoucí", "Jak stav zachovat") }
+    let (why, fix) = if crate::db::browser_enabled(a.key) { ("Co nastavení znamená", "Možnosti politiky") }
+        else if a.control { ("Proč je to žádoucí", "Jak stav zachovat") }
         else { ("Proč je to riziko", "Jak to napravit") };
     let mut html = format!("<h2>{why}</h2><p>{}</p><h2>{fix}</h2><p>{}</p>", esc(a.why), esc(a.fix));
     if !a.example.is_empty() {
@@ -48,7 +49,7 @@ pub fn catalog() -> String {
     for (heading, entries) in [("Nálezy", advice::FINDINGS), ("Štítky příkazů", advice::COMMAND_TAGS), ("Štítky MCP", advice::MCP_TAGS)] {
         let _ = write!(b, r#"<h2>{heading}</h2><div class="results"><table><tr><th>Kód</th><th>Název a doporučení</th></tr>"#);
         for a in entries {
-            let label = if a.control { " · informace" } else { "" };
+            let label = if crate::db::informational(a.key) { " · informace" } else { "" };
             let _ = write!(b, r#"<tr><td><code>{}</code></td><td><details><summary>{}{label}</summary>{}</details></td></tr>"#,
                 esc(a.key), esc(a.title), explain(a));
         }
@@ -64,7 +65,7 @@ pub fn detail(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
         let field = |key: &str| r.get::<_, String>(key);
         let code = field("code")?;
         let advice = advice::finding(&code);
-        let control = advice.is_some_and(|a| a.control);
+        let control = crate::db::informational(&code);
         let state = field("state")?;
         let active = r.get::<_, bool>("active")?;
         let source = field("mitigated_by")?;

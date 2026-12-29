@@ -425,15 +425,23 @@ pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64
     }
     let code = c.query_row("SELECT code FROM finding_states s JOIN findings f USING(hostname,user,code,detail)
         WHERE s.id=?1 AND f.active=1 AND f.mitigated_by=''", [id], |r| r.get::<_, String>(0)).optional()?;
-    if code.is_none_or(|key| proto::advice::finding(&key).is_some_and(|a| a.control)) {
+    if code.is_none_or(|key| informational(&key)) {
         return Ok(false);
     }
     Ok(c.execute("UPDATE finding_states SET state=?2,note=?3,changed_at=?4 WHERE id=?1",
         params![id,state,note,now])? == 1)
 }
 
-// Share the catalog's definition of positive controls with SQL queries.
+pub fn browser_enabled(code: &str) -> bool {
+    matches!(code, "edge.copilot-enabled" | "chrome.gemini-enabled")
+}
+
+pub fn informational(code: &str) -> bool {
+    browser_enabled(code) || proto::advice::finding(code).is_some_and(|a| a.control)
+}
+
+// Exclude both positive controls and browser availability from risk statistics.
 pub fn controls() -> &'static str {
     static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| a.control).map(|a| a.key).collect::<Vec<_>>()))
+    KEYS.get_or_init(|| json(&proto::advice::FINDINGS.iter().filter(|a| informational(a.key)).map(|a| a.key).collect::<Vec<_>>()))
 }

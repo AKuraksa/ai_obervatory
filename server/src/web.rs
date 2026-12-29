@@ -143,7 +143,7 @@ fn findings_table(c: &Connection, v: &View) -> String {
         ("first", "Poprvé", "8"),
     ];
     let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 WHEN closed_at IS NOT NULL THEN level WHEN mitigated_by!='' THEN 0 ELSE severity END,
-        title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at FROM findings
+        title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at,code FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
     v.table(c, "findings", sql, columns, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
@@ -160,6 +160,12 @@ fn findings_table(c: &Connection, v: &View) -> String {
             }
             r#" class="resolved""#
         } else { "" };
+        let code: String = r.get(16)?;
+        if crate::db::browser_enabled(&code) || matches!(code.as_str(), "edge.copilot-disabled" | "chrome.gemini-disabled") {
+            let scope = if r.get::<_, String>(1)?.is_empty() { "Počítač" } else { "Uživatel (HKCU)" };
+            let setting = if crate::db::browser_enabled(&code) { "povoleno" } else { "vypnuto politikou" };
+            let _ = write!(state, "<div>{scope} · {setting}</div>");
+        }
         let policy: String = r.get(13)?;
         if !policy.is_empty() {
             state.push_str(&crate::risks::policy(&policy, r.get(14)?));
@@ -300,6 +306,33 @@ fn usage_table(c: &Connection, v: &View) -> String {
     })
 }
 
+pub fn browser_summary(c: &Connection, ou: &str) -> rusqlite::Result<String> {
+    let mut html = String::from("<h2>AI v prohlížečích</h2>");
+    if !ou.is_empty() {
+        let _ = write!(html, "<p>Politiky stanic v OU <b>{}</b> a podřízených odděleních</p>", esc(ou));
+    }
+    let mut st = c.prepare("SELECT COUNT(DISTINCT hostname) FILTER(WHERE code=?1),
+            COUNT(DISTINCT hostname) FILTER(WHERE code=?2)
+        FROM findings JOIN hosts USING(hostname)
+        WHERE active=1 AND user='' AND code IN (?1,?2)
+            AND (?3='' OR computer_ou=?3 OR instr(computer_ou, ?3 || '/')=1)")?;
+    for (name, enabled, disabled) in [
+        ("Copilot v Edge", "edge.copilot-enabled", "edge.copilot-disabled"),
+        ("Gemini v Chrome", "chrome.gemini-enabled", "chrome.gemini-disabled"),
+    ] {
+        let (on, off): (i64, i64) = st.query_row([enabled,disabled,ou], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let stations = |n| if n == 1 { "stanici" } else { "stanicích" };
+        if on + off == 0 {
+            let _ = write!(html, "<p><b>{name}</b> · bez údajů</p>");
+        } else {
+            let _ = write!(html, "<p><b>{name}</b> · povoleno na {on} {}, vypnuto politikou na {off} {}</p>",
+                stations(on), stations(off));
+        }
+    }
+    html.push_str(r#"<p class="muted">Počítáme poslední stav počítače. Povolení samo o sobě nedokládá používání.</p>"#);
+    Ok(html)
+}
+
 pub fn overview(c: &Connection, v: &View) -> String {
     let hosts = v.count(c, "SELECT COUNT(*) FROM hosts");
     let online = v.count(c, "SELECT COUNT(*) FROM hosts WHERE last_seen>=?9-86400");
@@ -328,6 +361,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
 
     let (short, link) = v.short_risks(c);
     let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong></p>"#);
+    b.push_str(&browser_summary(c, &v.ou).unwrap_or_else(|_| empty("Politiky prohlížečů se nepodařilo načíst.")));
     b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
 
     // Tools by reach and time.

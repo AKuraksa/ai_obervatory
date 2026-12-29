@@ -93,7 +93,7 @@ fn risks(c: &Connection, now: i64, b: &mut String) -> Result<()> {
     Ok(())
 }
 
-pub fn page(c: &Connection, now: i64) -> Result<String> {
+pub fn page(c: &Connection, now: i64, browser_ou: &str) -> Result<String> {
     let date = ts(now);
     let hosts: i64 = c.query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))?;
     let (installed, users) = c.query_row("SELECT COUNT(DISTINCT hostname),COUNT(DISTINCT NULLIF(user,''))
@@ -117,6 +117,9 @@ pub fn page(c: &Connection, now: i64) -> Result<String> {
     } else { b.push_str("Bez seznamu z AD nelze určit podíl pokrytých stanic. "); }
     let _ = write!(b, "Déle než 24 hodin se neohlásilo <b>{}</b> známých stanic, z toho déle než týden <b>{}</b>.</p>", cov.stale, cov.week);
     tools(c, &mut b)?;
+    let _ = write!(b, r#"<form class="filters print-tip" method="get">{}<button>Filtrovat jen prohlížeče</button></form>"#,
+        crate::filters::ou_select(c, browser_ou, false));
+    b.push_str(&crate::web::browser_summary(c, browser_ou)?);
     b.push_str(&charts::adoption(c, now, "", ""));
     let _ = write!(b, r#"</section><section><div class="folio">AI Observatory · {} <span>02 / Rizika</span></div>
         <h1>Počet nálezů podle závažnosti</h1>"#, date);
@@ -131,7 +134,7 @@ mod tests {
     #[test]
     fn empty_report_has_no_invented_coverage_or_adoption() {
         let c = db::open(":memory:").unwrap();
-        let html = page(&c, 1_800_000_000).unwrap();
+        let html = page(&c, 1_800_000_000, "").unwrap();
         assert!(html.contains("Bez seznamu z AD") && html.contains("Žádné nové aktivní"));
         assert!(!html.contains("<script") && html.contains("@media print"));
     }
@@ -145,14 +148,14 @@ mod tests {
         db::ingest(&mut c,&r,"127.0.0.1",now-8*86400).unwrap();
         c.execute_batch("INSERT INTO ad_computers(hostname) VALUES ('private-pc'),('other')").unwrap();
         crate::history::refresh(&mut c,now,180).unwrap();
-        let html = page(&c,now).unwrap();
+        let html = page(&c,now,"").unwrap();
         for token in ["&lt;Demo&gt;", "50,0 %", "Claude Code bez potvrzování", "<polyline", "týden <b>1</b>"] {
             assert!(html.contains(token), "{token}");
         }
         assert!(html.contains("<code>bypassPermissions</code>") || html.contains("<code>defaultMode</code>"));
         assert!(!html.to_lowercase().contains("private-"));
         db::change_finding(&c,1,"accepted","private-note",now).unwrap();
-        let html = page(&c,now).unwrap();
+        let html = page(&c,now,"").unwrap();
         assert!(!html.contains("Claude Code bez potvrzování") && !html.contains("private-note"));
     }
 }

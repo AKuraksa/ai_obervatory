@@ -160,8 +160,9 @@ async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + '
     read_dashboard(st, move |c| Html(render(c)).into_response()).await
 }
 
-async fn p_report(State(st): State<Shared>) -> Response {
-    read_dashboard(&st, |c| match report::page(c, now()) {
+async fn p_report(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+    let ou: String = q.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default();
+    read_dashboard(&st, move |c| match report::page(c, now(), &ou) {
         Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }).await
@@ -601,7 +602,7 @@ mod tests {
         db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
         let html = web::overview(&c, &filtered(&c, "/"));
         assert!(html.contains("Stanice s AI (0") && !html.contains("Visual Studio Code"));
-        assert!(report::page(&c,t).unwrap().contains("<strong>0</strong>Uživatelé s AI"));
+        assert!(report::page(&c,t,"").unwrap().contains("<strong>0</strong>Uživatelé s AI"));
         r.hostname = "LAB02".into();
         r.installs.push(Install { name: "GitHub Copilot".into(), tool: "ext-copilot".into(),
             category: "ide-extension".into(), user: Some("developer".into()), ..Default::default() });
@@ -610,7 +611,7 @@ mod tests {
         let all = history::trend(&c,t,"","").unwrap();
         assert_eq!((all.stations, all.users), (vec![1],vec![1]));
         assert_eq!(history::trend(&c,t,"vscode","").unwrap().stations, [0]);
-        let report = report::page(&c,t).unwrap();
+        let report = report::page(&c,t,"").unwrap();
         assert!(report.contains("<strong>1</strong>Stanice s AI") && report.contains("<strong>1</strong>Uživatelé s AI"));
         let overview = web::overview(&c, &filtered(&c, "/"));
         assert!(overview.contains("Stanice s AI (50"));
@@ -647,7 +648,7 @@ mod tests {
         }
         let overview = web::overview(&c,&filtered(&c,"/"));
         assert!(overview.contains("Vysoká rizika · stanic 0") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
-        let report = report::page(&c,t+1).unwrap();
+        let report = report::page(&c,t+1,"").unwrap();
         assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
         assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
@@ -731,7 +732,7 @@ mod tests {
         assert!(overview.contains("Vysoká rizika · stanic 1"));
         assert!(overview.contains("state=short") && overview.contains("(7 dní)</a> · <strong>2</strong>"));
         assert_eq!(web::findings(&c,&filtered(&c,"/findings?state=short&days=7")).matches("trvalo").count(),2);
-        assert!(report::page(&c,now).unwrap().contains("otevření, je <b>2</b>"));
+        assert!(report::page(&c,now,"").unwrap().contains("otevření, je <b>2</b>"));
         let csv = web::export(&c,"findings").unwrap();
         assert!(csv.contains("\"zmizelo\";\"trvání v sekundách\"") && csv.contains(";\"5\"\r\n"));
         assert_eq!(risks::duration(3*3600), "3 h");
@@ -751,6 +752,49 @@ mod tests {
         let count = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_,i64>(0)).unwrap();
         assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=10 AND closed_at=30"),1);
         assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=40 AND closed_at IS NULL"),1);
+    }
+
+    #[test]
+    fn browser_machine_counts_exclude_users_and_missing_reports() {
+        let mut c = db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        let old = sample(false);
+        db::ingest(&mut c,&old,"127.0.0.1",now).unwrap();
+        assert_eq!(web::browser_summary(&c,"").unwrap().matches("bez údajů").count(),2);
+        let mut machine: Report = serde_json::from_str(r#"{"hostname":"IT01","computer_ou":"Org/IT/QA",
+            "findings":[{"code":"edge.copilot-enabled","tool":"edge-copilot","severity":"info"},
+                        {"code":"chrome.gemini-disabled","tool":"chrome-gemini","severity":"info"}]}"#).unwrap();
+        db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
+        let summary = web::browser_summary(&c,"").unwrap();
+        assert!(summary.contains("Copilot v Edge</b> · povoleno na 1 stanici, vypnuto politikou na 0"));
+        assert!(summary.contains("Gemini v Chrome</b> · povoleno na 0 stanicích, vypnuto politikou na 1"));
+        machine.hostname = "OUTSIDE".into();
+        machine.computer_ou = "Org/IT2".into();
+        db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
+        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 2 stanicích"));
+        for html in [web::overview(&c,&filtered(&c,"/?ou=Org%2FIT")), report::page(&c,now,"Org/IT").unwrap()] {
+            assert!(html.contains(&summary.replace("<h2>AI v prohlížečích</h2>","")));
+        }
+        let report = report::page(&c,now,"").unwrap();
+        assert!(report.contains("Informativní<strong>0 ") && report.contains("Žádné nové aktivní"));
+        assert!(!db::change_finding(&c,1,"accepted","test",now).unwrap());
+        assert!(!risks::detail(&c,1).unwrap().unwrap().contains("Přijmout riziko"));
+    }
+
+    #[test]
+    fn user_browser_policy_is_only_counted_in_details() {
+        let mut c = db::open(":memory:").unwrap();
+        let r: Report = serde_json::from_str(r#"{"hostname":"PC","findings":[
+            {"code":"chrome.gemini-enabled","tool":"chrome-gemini","severity":"info"},
+            {"code":"chrome.gemini-disabled","tool":"chrome-gemini","user":"Amy","severity":"info",
+             "detail":"GeminiSettings=1 (HKCU)"}]}"#).unwrap();
+        db::ingest(&mut c,&r,"127.0.0.1",1_800_000_000).unwrap();
+        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 1 stanici, vypnuto politikou na 0"));
+        let mut host = filtered(&c,"/host");
+        host.host = "PC".into();
+        for html in [web::host(&c,&host).unwrap(), web::user(&c,&filtered(&c,"/user?name=Amy"))] {
+            assert!(html.contains("Uživatel (HKCU) · vypnuto politikou") && html.contains("GeminiSettings=1 (HKCU)"));
+        }
     }
 
     fn filtered(c: &Connection, url: &str) -> View {
