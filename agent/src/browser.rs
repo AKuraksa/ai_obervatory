@@ -29,6 +29,7 @@ use std::path::Path;
 
 use proto::{Finding, Severity};
 
+use crate::watch;
 use crate::win::Profile;
 
 pub const EDGE_KEY: &str = "SOFTWARE\\Policies\\Microsoft\\Edge";
@@ -150,9 +151,9 @@ pub fn evaluate(chrome_browser: bool, installed: bool, machine: &Values, users: 
     out
 }
 
-fn read_values(root: &winreg::RegKey, path: &str, names: &[&'static str]) -> Values {
+fn read_values(root: &winreg::RegKey, label: &str, path: &str, names: &[&'static str]) -> Values {
     let mut out = Values::new();
-    if let Ok(key) = root.open_subkey(path) {
+    if let Ok(key) = watch::reg_open(root, label, path, winreg::enums::KEY_READ) {
         for name in names {
             if let Ok(v) = key.get_value::<u32, _>(name) {
                 out.insert(name, v);
@@ -168,14 +169,15 @@ pub fn scan(profiles: &[Profile]) -> Vec<Finding> {
     let hku = winreg::RegKey::predef(HKEY_USERS);
     let mut out = Vec::new();
     for (is_chrome, key, names, exes) in [(false, EDGE_KEY, EDGE_POLICIES, EDGE_EXE), (true, CHROME_KEY, CHROME_POLICIES, CHROME_EXE)] {
-        let machine = read_values(&hklm, key, names);
+        let machine = read_values(&hklm, "HKLM", key, names);
         // User policy is readable while the user's hive is loaded (signed in).
         let users: Vec<(String, Values)> = profiles
             .iter()
             .filter(|p| !p.sid.is_empty())
-            .map(|p| (p.user.clone(), read_values(&hku, &format!("{}\\{key}", p.sid), names)))
+            .map(|p| (p.user.clone(), read_values(&hku, "HKU", &format!("{}\\{key}", p.sid), names)))
             .collect();
-        let installed = exes.iter().any(|p| Path::new(p).is_file()) || (is_chrome && profiles.iter().any(|p| p.dir.join(CHROME_USER_EXE).is_file()));
+        // Whether the browser is installed is inventory, not a setting: left to the regular scan.
+        let installed = exes.iter().any(|p| Path::new(p).is_file()) || (is_chrome && profiles.iter().any(|p| p.dir.join(CHROME_USER_EXE).is_file())); // watch: not a setting
         out.extend(evaluate(is_chrome, installed, &machine, &users));
     }
     out
