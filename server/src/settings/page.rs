@@ -13,6 +13,25 @@ const TABS: [(&str, &str); 4] = [
     ("data", "Data"),
 ];
 
+/// Settings heading and tabs. Accounts and notification status keep their own
+/// addresses (forms post there) but show as tabs of the settings page.
+pub fn header(current: &str) -> String {
+    let mut html = String::from(r#"<h1>Nastavení</h1><nav class="tabs" aria-label="Záložky nastavení">"#);
+    for (id, href, label) in [
+        ("login", "/settings?tab=login", "Přihlášení"),
+        ("accounts", "/accounts", "Účty"),
+        ("notify", "/settings?tab=notify", "Upozornění"),
+        ("notifications", "/notifications", "Stav upozornění"),
+        ("security", "/settings?tab=security", "Zabezpečení"),
+        ("data", "/settings?tab=data", "Data"),
+    ] {
+        let on = if id == current { r#" aria-current="page""# } else { "" };
+        let _ = write!(html, r#"<a href="{href}"{on}>{label}</a>"#);
+    }
+    html.push_str("</nav>");
+    html
+}
+
 pub fn tab(value: &str) -> &'static str {
     TABS.iter().find(|(id, _)| *id == value).map_or("login", |(id, _)| id)
 }
@@ -133,7 +152,7 @@ fn login(st: &Shared, store: &Store, draft: Option<&Draft>) -> String {
 fn notifications(st: &Shared, store: &Store, draft: Option<&Draft>) -> String {
     let mut html = String::from(
         r#"<p>Kanál začne nebo přestane doručovat do několika sekund po uložení. Zprávy čekající ve frontě se při změně nesmažou.
-        Stav fronty a doručení je na stránce <a href="/notifications">Upozornění</a>.</p>"#,
+        Stav fronty a doručení je na záložce <a href="/notifications">Stav upozornění</a>.</p>"#,
     );
     let test = r#"<button class="outline" name="action" value="test">Odeslat zkušební zprávu</button>"#;
     for group in GROUPS.iter().filter(|g| g.channel.is_some()) {
@@ -144,14 +163,8 @@ fn notifications(st: &Shared, store: &Store, draft: Option<&Draft>) -> String {
 }
 
 pub fn render(st: &Shared, store: &Store, tab: &'static str, notice: Option<&Notice>, draft: Option<&Draft>) -> String {
-    let mut html = String::from(
-        r#"<h1>Nastavení serveru</h1><p class="muted">Jen pro server. Agenti z nástěnky nedostávají nic, jejich nastavení přichází jen z GPO a registru. Hodnota v server.env má vždy přednost.</p><nav class="tabs" aria-label="Záložky nastavení">"#,
-    );
-    for (id, label) in TABS {
-        let on = if id == tab { r#" aria-current="page""# } else { "" };
-        let _ = write!(html, r#"<a href="/settings?tab={id}"{on}>{label}</a>"#);
-    }
-    html.push_str("</nav>");
+    let mut html = header(tab);
+    html.push_str(r#"<p class="muted">Jen pro server. Agenti z nástěnky nedostávají nic, jejich nastavení přichází jen z GPO a registru. Hodnota v server.env má vždy přednost.</p>"#);
     for (id, message) in st.settings.warnings() {
         let title = super::group(id).map_or(id, |g| g.title);
         let _ = write!(html, r#"<p class="notice" role="alert">{}: {}</p>"#, esc(title), esc(&message));

@@ -750,6 +750,8 @@ pub fn routes() -> Router<Shared> {
                 .post(login),
         )
         .route("/logout", post(logout))
+        .route("/theme", get(crate::web::set_theme))
+        .route("/rail", get(crate::web::set_rail))
         .route(
             "/password",
             get(|| async { Html(pages::password("")) }).post(accounts::password),
@@ -773,14 +775,15 @@ pub async fn access(
     next: Next,
 ) -> Response {
     let post = req.method() == Method::POST;
+    let prefs = crate::web::Prefs::from_headers(req.headers());
     let access = authorize(st, addr, path.as_str(), req.headers(), post)
         .await
         .unwrap_or_else(|status| Access::Denied(status.into_response()));
     let mut response = match access {
-        Access::Login => next.run(req).await,
+        Access::Login => crate::web::PREFS.scope(prefs, next.run(req)).await,
         Access::Authenticated(actor) => {
             req.extensions_mut().insert(actor.clone());
-            VIEWER.scope(actor, next.run(req)).await
+            crate::web::PREFS.scope(prefs, VIEWER.scope(actor, next.run(req))).await
         }
         Access::Denied(response) => {
             // Dropping a POST with unread bytes can reset the connection on
@@ -815,7 +818,7 @@ async fn authorize(
     let ip = addr.ip().to_string();
     let personal = matches!(path, "/logout" | "/password");
     // Settings hold secrets: administrators with a real session only.
-    let management = matches!(path, "/accounts" | "/audit" | "/settings");
+    let management = matches!(path, "/accounts" | "/audit" | "/settings" | "/notifications");
     let mut actor = if st.auth.disabled {
         if !addr.ip().is_loopback()
             || personal
@@ -831,7 +834,8 @@ async fn authorize(
                 (StatusCode::FORBIDDEN, "Pro přihlášení k nástěnce zapněte HTTPS.").into_response(),
             ));
         }
-        if path == "/login" {
+        // The theme switch only sets a display cookie, also on the sign-in page.
+        if path == "/login" || path == "/theme" {
             return Ok(Access::Login);
         }
         // Browsers keep Basic credentials from the dashboard before WP-15 and
