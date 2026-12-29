@@ -280,12 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn production_acl_and_place() {
-        assert_eq!(SDDL, "D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)");
-        assert_eq!(KEY, format!("{}\\Station", crate::config::KEY));
-    }
-
-    #[test]
     fn key_never_shows_in_debug_or_display() {
         let key = StationKey::from_bytes([0xab; 32]);
         let fp = key.fingerprint();

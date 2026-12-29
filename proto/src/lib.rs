@@ -457,6 +457,12 @@ mod tests {
         assert_eq!(back.user_ous, r.user_ous);
         let partial: Report = serde_json::from_str(r#"{"user_ous":[{"user":"FIRMA\\jan"}]}"#).unwrap();
         assert_eq!(partial.user_ous[0].ou, "");
+        // Fields from a newer agent that this version does not know are ignored.
+        let newer: Report = serde_json::from_str(
+            r#"{"hostname":"PC-1","future_field":1,"findings":[{"tool":"x","severity":"high","new":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!((newer.hostname.as_str(), newer.findings[0].severity), ("PC-1", Severity::High));
         // A report from before WP-25 is a regular report with unknown interval and boot time.
         let r: Report = serde_json::from_str(old).unwrap();
         assert_eq!((r.state.as_str(), r.interval_s, r.boot_time), (state::REGULAR, 0, 0));

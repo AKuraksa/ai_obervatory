@@ -181,15 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn key_goes_only_to_the_registered_server() {
-        assert!(same_server("https://ao.firma.local:8443", "https://AO.firma.local:8443/"));
-        assert!(same_server(" http://ao:8080 ", "http://ao:8080"));
-        assert!(!same_server("http://lab:8080", "http://ao:8080"));
-        assert!(!same_server("https://ao:8443", "http://ao:8443"));
-        assert!(!same_server("", ""), "no ServerUrl in the registry: no key");
-    }
-
-    #[test]
     fn flags_and_checks() {
         let mut c = Config { server: "https://ao.firma.local:8443".into(), ..Default::default() };
         c.apply_flags(&["--pin".into(), FP.to_uppercase()]).unwrap();

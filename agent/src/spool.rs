@@ -293,6 +293,11 @@ mod tests {
         assert!(!path.exists());
         std::fs::write(&path, br#"{"format":1,"dropped":5}"#).unwrap();
         assert!(load(&path).is_empty());
+        // A spool from before the risky counter loads with zero.
+        std::fs::write(&path, br#"{"format":2,"current":{"since":1,"until":2,"dropped":7}}"#).unwrap();
+        let s = load(&path);
+        assert_eq!((s.current.dropped, s.current.dropped_risky), (7, 0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -315,29 +320,13 @@ mod tests {
         assert_eq!(p.dropped_risky, 0, "only info activity had to go");
         assert!(p.activity.windows(2).all(|w| w[0].ts <= w[1].ts));
         assert_eq!(p.usage.len(), 1);
-    }
 
-    #[test]
-    fn trim_counts_risky_activity_it_drops() {
-        let mut p = batch("ping 127.0.0.1");
+        // With only risky activity, everything dropped is counted as risky.
+        p.activity = (0..50).map(|i| act(2_000 + i, Severity::High, &format!("high {i} {long}"))).collect();
         p.dropped = 0;
-        p.activity.clear();
-        let long = "x".repeat(500);
-        for i in 0..50 {
-            p.activity.push(act(2_000 + i, Severity::High, &format!("high {i} {long}")));
-        }
-        trim(&mut p, 8 * 1024);
+        trim(&mut p, max);
         assert!(p.dropped > 0);
         assert_eq!(p.dropped_risky, p.dropped);
-    }
-
-    #[test]
-    fn spool_without_risky_counter_loads() {
-        let path = tmp("no-risky");
-        std::fs::write(&path, br#"{"format":2,"current":{"since":1,"until":2,"dropped":7}}"#).unwrap();
-        let s = load(&path);
-        assert_eq!((s.current.dropped, s.current.dropped_risky), (7, 0));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
