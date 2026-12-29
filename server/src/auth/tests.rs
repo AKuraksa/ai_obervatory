@@ -128,11 +128,9 @@ async fn login_cookie_slides_expires_and_cannot_be_replayed_after_logout() {
         let r = client.get("/hosts", "", 303);
         assert_eq!(r.header("Location"), Some("/login"));
         assert!(r.header("WWW-Authenticate").is_none());
-        assert!(client
-            .get("/login", "", 200)
-            .into_string()
-            .unwrap()
-            .contains("current-password"));
+        let page = client.get("/login", "", 200).into_string().unwrap();
+        // Without AO_ALLOW_HTTP_LOGIN the page has no plain-HTTP warning.
+        assert!(page.contains("current-password") && !page.contains("Nešifrované přihlášení"));
         // Without AO_BASIC_AUTH a Basic header (e.g. remembered by the browser
         // from an older version) is ignored: the request goes to the form.
         client.script("root", "first-password", 303);
@@ -445,15 +443,6 @@ async fn plain_http_sign_in_uses_a_cookie_browsers_keep_without_tls() {
         let out = client.post("/logout", pair, "", 303);
         assert!(out.header("Set-Cookie").unwrap().starts_with("ao=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
         assert_eq!(client.get("/hosts", pair, 303).header("Location"), Some("/login"));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn without_the_switch_the_login_page_has_no_plain_warning() {
-    with_server(false, |client| {
-        let page = client.get("/login", "", 200).into_string().unwrap();
-        assert!(!page.contains("Nešifrované přihlášení"));
     })
     .await;
 }

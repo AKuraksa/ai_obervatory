@@ -400,7 +400,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 256 testů prošlo (107 agent, 8 protokol, 135 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Automatické testy agenta, protokolu, serveru a sestavení | 240 testů prošlo (97 agent, 8 protokol, 129 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
 | Nastavení v nástěnce | Na 127.0.0.1 se syntetickým LDAPS a příjemcem webhooku ověřeno uložení a projevení bez restartu (AD, kanál, nečinnost, retence), přednost a zamčení `server.env`, odmítnutí neplatné skupiny beze změny, start s neplatnou hodnotou v databázi, tajné hodnoty mimo HTML a audit, odmítnutí čtenáře a cizího původu, testy AD s i bez servisního účtu (vložené PEM i otisk), ukončení relací při ztrátě členství, zákazu účtu a změně role, migrace ze schématu 18. Proti skutečnému AD a skutečným chatovacím službám zatím neověřeno. |
 | Dostupnost stanic | Na syntetických hlášeních ověřeny přechody, starý agent, migrace ze schémat 16 a 17, filtry, historie a sloučená upozornění na 127.0.0.1. Testy prodlevy zahrnují návrat po minutě, hromadný restart služeb na 300 stanicích a opětovné otevření databáze při čekání na upozornění. Skutečné vypnutí a obnovení stanice ve VM zatím neověřeno. |
 | Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
