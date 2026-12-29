@@ -85,7 +85,9 @@ install -m 644 deploy/debian/ai-observatory.service release/debian/
 wintarget=x86_64-pc-windows-gnu
 agent_ok=0
 if rustup target list --installed | grep -Fxq "$wintarget" || rustup target add "$wintarget"; then
+    # TLS (ring) compiles C and assembly for the agent, also with mingw.
     if CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+        CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar \
         cargo build --locked --release -p ao-agent --target "$wintarget"; then
         mkdir -p release/debian/agent
         install -m 644 "target/$wintarget/release/ao-agent.exe" deploy/gpo/{Install,Uninstall}-AOAgent.ps1 release/debian/agent/

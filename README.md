@@ -2,10 +2,10 @@
 
 Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s jakými oprávněními**. Hlavním cílem je odhalit nebezpečné nastavení AI agentů, třeba když uživatel povolí agentovi spouštět příkazy bez ptaní, připojí MCP server se shellem nebo agent začne skenovat síť.
 
-- **Agent pro Windows** (`ao-agent.exe`, 1,3 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
+- **Agent pro Windows** (`ao-agent.exe`, 2,4 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
 - **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP/HTTPS API, databázi SQLite a českou webovou nástěnku.
 
-> Nová instalace serveru používá **HTTPS**. Před nasazením ověřte, že agent podporuje `--pin`. Agent v této větvi tento přepínač zatím nemá. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token a hlášení nešifrovaně.
+> Nová instalace serveru používá **HTTPS**. Agent ověřuje certifikát podle otisku `--pin`. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token a hlášení nešifrovaně.
 
 ## Co agent zjišťuje
 
@@ -147,13 +147,37 @@ Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho
 ### 3. Nasazení přes AD (GPO)
 
 1. Zkopírujte obsah `release/windows/` do `\\DOMENA\NETLOGON\AIObservatory\`. Zápis povolte jen správcům.
-2. V předvolbách počítače nastavte pod `HKLM\SOFTWARE\AIObservatory` hodnoty `ServerUrl` a `Token` typu REG_SZ, případně `IntervalMinutes` typu REG_DWORD.
+2. V předvolbách počítače nastavte pod `HKLM\SOFTWARE\AIObservatory` hodnoty `ServerUrl` a `Token` typu REG_SZ, případně `IntervalMinutes` typu REG_DWORD a pro `https://` server `ServerCertSha256` typu REG_SZ (otisk certifikátu, viz níže). Podklíč `Station` nenastavujte, ten si agent vytvoří sám.
 3. Na testovací OU přidejte `Install-AOAgent.ps1` bez parametru `-Server` do *Konfigurace počítače → Zásady → Nastavení systému Windows → Skripty → Po spuštění → PowerShell*. Skript hledá binárku vedle sebe, poté v uvedené složce NETLOGON. Jinou složku lze zvolit parametrem `-Share`.
 4. Po restartu ověřte službu **AI Observatory Agent** a log v `C:\ProgramData\AIObservatory\`.
 
 Skript si při prvním běhu zaregistruje naplánovanou úlohu **\AI Observatory\Update** (SYSTEM, při startu a každou hodinu), která ho znovu spouští ze sdílené složky. Novou verzi proto nasadíte jen výměnou `ao-agent.exe` ve sdílené složce. Stanice si ji vezmou do hodiny, bez restartu a bez odinstalace. Při shodné binárce se nic nestane. Pro odinstalaci nahraďte instalační skript souborem `Uninstall-AOAgent.ps1`, který odstraní i úlohu, konfiguraci a logy.
 
 Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu. Neodeslané události ukládá do `spool.json` s limitem 1 MiB. Server podle `report_id` rozpozná opakované doručení stejné dávky.
+
+### Zabezpečení spojení (TLS a klíč stanice)
+
+**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server si má při prvním hlášení stanice uložit otisk klíče a další hlášení téže stanice s jiným klíčem odmítnout, dokud správce vazbu nezruší. Tuto část server zatím nemá, hlavičku dnes ignoruje. Starší agent bez klíče bude server dál přijímat a označí ho „bez klíče“.
+
+- **Opakovaná instalace** (GPO skript při každém startu, hodinová úloha, `ao-agent install` přes starou verzi) klíč nemění.
+- **Odinstalace** (`ao-agent uninstall` i s `--purge`, `Uninstall-AOAgent.ps1`) klíč smaže. Po nové instalaci má stanice nový klíč, proto je potřeba na serveru zrušit její starou vazbu, jinak server hlášení odmítne. Totéž platí po reinstalaci Windows nebo obnovení stanice z image.
+- Neplatnou hodnotu `Key` (ruční úprava) agent nahradí novým klíčem. I pak je potřeba vazbu zrušit.
+- `ao-agent send` spuštěný bez práv správce klíč nepřečte a hlášení odejde jako od agenta bez klíče.
+
+**TLS s ověřením otisku.** Pro `https://` adresu uložte SHA-256 otisk certifikátu serveru do `ServerCertSha256`. Agent pak věří **jen tomuto certifikátu**. Certifikační autority, jméno serveru ani doba platnosti nehrají roli, stačí tedy certifikát podepsaný sám sebou. Spojení s jiným certifikátem agent odmítne ještě před odesláním tokenu a `status` ukáže `OTISK NESOUHLASÍ` i s otiskem, který server předložil. Při výměně certifikátu na serveru proto nejdřív rozešlete nový otisk.
+
+```powershell
+# Otisk z certifikátu (PowerShell), na Debianu: openssl x509 -in cert.pem -noout -fingerprint -sha256
+(New-Object Security.Cryptography.X509Certificates.X509Certificate2 .\server.crt).GetCertHashString('SHA256')
+# Jedna stanice (jako správce), oddělovače : jsou povolené
+.\ao-agent.exe install --server https://SERVER:8443 --pin 3F2A9C1B...
+# Nebo instalační skript (ručně i v GPO)
+.\Install-AOAgent.ps1 -Server https://SERVER:8443 -Pin 3F2A9C1B...
+```
+
+- Bez otisku se chování nemění. `http://` funguje jako dřív, `status` u něj ukáže `šifrování: NEŠIFROVANÉ SPOJENÍ` a ve výsledku upozornění „nešifrované spojení“ (výsledek zůstává v pořádku).
+- `https://` bez otisku ověřuje certifikát podle veřejných certifikačních autorit přibalených v agentovi. Firemní CA ani úložiště certifikátů Windows se nepoužívají, pro interní server proto otisk nastavte.
+- Otisk spolu s adresou `http://` agent odmítne jako chybu nastavení, aby se ověření potichu nevypnulo. `--no-pin` otisk odstraní.
 
 ## Aktualizace (bez přeinstalace)
 
@@ -233,8 +257,10 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 | Co | Stav |
 |---|---|
 | Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 164 testů prošlo (73 agent, 4 protokol, 87 server) |
-| HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu a agent s pinningem zatím neověřeny. |
+| HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
+| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. Vazbu klíče na serveru zatím server nemá |
+| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Proti skutečnému serveru **zatím neověřeno** |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | před zavedením TLS ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |

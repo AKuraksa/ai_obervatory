@@ -1,6 +1,7 @@
 ﻿<#
   AI Observatory: odinstalace agenta (GPO startup skript nebo ručně jako správce).
-  Odstraní službu, program, naplánovanou úlohu aktualizace, konfiguraci v registru i logy.
+  Odstraní službu, program, naplánovanou úlohu aktualizace, konfiguraci v registru (včetně klíče stanice) i logy.
+  Po nové instalaci má stanice nový klíč: na serveru je potřeba zrušit její starou vazbu.
   Při nasazení přes GPO nahraďte tímto skriptem Install-AOAgent.ps1, jinak by úloha agenta znovu nainstalovala.
 #>
 Unregister-ScheduledTask -TaskPath '\AI Observatory\' -TaskName 'Update' -Confirm:$false -ErrorAction SilentlyContinue

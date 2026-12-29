@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod advice;
+pub mod station;
 
 pub const PROTOCOL: u32 = 1;
 
