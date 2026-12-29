@@ -164,6 +164,8 @@ fn install_service(changed_cfg: bool) -> Result<String, String> {
     }
 
     if let Some(svc) = &existing {
+        // The running agent then skips its stop report; the new version reports "start".
+        crate::mark_upgrade();
         let _ = svc.stop();
         wait_state(svc, ServiceState::Stopped, 30);
     }

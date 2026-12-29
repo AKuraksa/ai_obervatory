@@ -220,6 +220,33 @@ impl ClockWatch {
     }
 }
 
+/// Marker written by `install` just before it stops the running service to
+/// replace the binary. The new version starts seconds later and says "start",
+/// so the old one sends no stop report (the server would announce a stopped agent).
+fn upgrade_marker(spool: &std::path::Path) -> PathBuf {
+    spool.with_file_name("upgrade.flag")
+}
+
+/// A marker older than this is left over from an install that failed.
+const UPGRADE_MARKER_AGE: i64 = 5 * 60;
+
+pub fn mark_upgrade() {
+    let p = upgrade_marker(&spool::default_path());
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&p, now().to_string()) {
+        log!("značku aktualizace {} nejde zapsat: {e}", p.display());
+    }
+}
+
+fn upgrade_pending(spool: &std::path::Path, now: i64) -> bool {
+    std::fs::read_to_string(upgrade_marker(spool))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|at| (0..=UPGRADE_MARKER_AGE).contains(&(now - at)))
+}
+
 fn wall_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -509,6 +536,8 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     let collected = Arc::new(Mutex::new(Collected::default()));
     let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now(), unsent: None };
 
+    // This is the new version an upgrade started, or the marker is stale.
+    let _ = std::fs::remove_file(upgrade_marker(&opts.spool));
     let saved = spool::load(&opts.spool);
     // A spool file exists until everything is delivered.
     let mut spooled = !saved.is_empty();
@@ -771,7 +800,9 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     // Tell the server, with the events not yet delivered. Without a scan in
     // this run there is no inventory to repeat, and an empty one would clear
     // the station on a server that does not know `state`.
+    let upgrade = final_state == proto::state::STOP && upgrade_pending(&opts.spool, now());
     match &last_scan {
+        _ if upgrade => log!("zastavení kvůli aktualizaci agenta, hlášení o zastavení se neposílá"),
         None => log!("hlášení o zastavení neodesláno: v tomto běhu zatím neproběhl sken"),
         Some(inventory) => {
             let batch = state.next_batch();
@@ -1629,6 +1660,34 @@ mod loop_tests {
         let h = status::load(&status::path_next_to(&path)).unwrap();
         assert!(h.last_error.starts_with("hlášení o zastavení neodesláno"), "{}", h.last_error);
         assert_ne!(h.last_state, proto::state::STOP);
+    }
+
+    #[test]
+    fn stop_for_an_upgrade_sends_no_stop_report_but_keeps_the_events() {
+        let path = tmp_spool("state-upgrade");
+        let (port, requests) = scripted_server(vec![Some(200)]);
+        // A marker left over from an earlier, failed install is removed at start.
+        std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
+        let (stop, runner) = run(state_opts(&path, port));
+        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        assert!(!upgrade_marker(&path).exists(), "stale marker not removed at start");
+        std::thread::sleep(Duration::from_millis(600));
+        // `install` of a new version, just before it stops the service.
+        std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert!(requests.recv_timeout(Duration::from_millis(500)).is_err(), "no stop report during an upgrade");
+
+        // A marker older than five minutes is ignored: the stop report goes out.
+        let (stop, runner) = run(state_opts(&path, port));
+        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        std::thread::sleep(Duration::from_millis(600));
+        std::fs::write(upgrade_marker(&path), (now() - 10 * 60).to_string()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).expect("no stop report").1.state, proto::state::STOP);
+        assert!(upgrade_pending(&path, now() - 10 * 60 + 1) && !upgrade_pending(&path, now()));
+        assert!(!upgrade_pending(&tmp_spool("state-no-marker"), now()));
     }
 
     #[test]
