@@ -121,6 +121,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         computer_dn: ad.computer_dn,
         computer_ou: ad.computer_ou,
         user_ous: ad.users,
+        ..Default::default()
     }
 }
 

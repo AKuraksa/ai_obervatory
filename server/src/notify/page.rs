@@ -23,10 +23,16 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
     };
     let digest = config.digest.map(|t| t.format("%H:%M").to_string()).unwrap_or_else(|| "Vypnuto".into());
     let level = ["Informativní","Nízká","Střední","Vysoká"][config.min as usize];
+    let offline = match config.offline_hours {
+        0 => "Vypnuto".into(),
+        _ if config.offline_delay().is_none() => "Potlačeno minimální závažností".into(),
+        hours => format!("Po {hours} h"),
+    };
     let _ = write!(html, r#"<dl class="facts">
         <div><dt>Minimální závažnost</dt><dd>{level}</dd></div>
         <div><dt>Podrobnosti zpráv</dt><dd>{detail}</dd></div>
         <div><dt>Okno pro slučování</dt><dd>{} s</dd></div>
+        <div><dt>Nedostupná stanice</dt><dd>{offline}</dd></div>
         <div><dt>Denní souhrn podle času serveru</dt><dd>{digest}</dd></div></dl>
         <h2>Zapnuté kanály</h2>"#, config.batch);
     if sent {

@@ -91,7 +91,8 @@ async fn no_webhook_without_url_and_invalid_settings_are_rejected() {
     receive(&st,INPUT).await;
     assert_eq!(queued(&st).await,0);
     let url = "http://127.0.0.1/";
-    for pair in [("AO_NOTIFY_DETAIL","other"),("AO_WEBHOOK_MIN","bad"),("AO_DAILY_DIGEST","25:30")] {
+    for pair in [("AO_NOTIFY_DETAIL","other"),("AO_WEBHOOK_MIN","bad"),("AO_DAILY_DIGEST","25:30"),
+        ("AO_NOTIFY_OFFLINE_HOURS","-1"),("AO_NOTIFY_OFFLINE_HOURS","bad")] {
         assert!(parse(&[("AO_WEBHOOK_URL",url),pair]).is_err());
     }
 }
@@ -420,6 +421,70 @@ async fn insert(st: &crate::Shared, r: &proto::Report, at: i64) {
 
 async fn attempt(st: &crate::Shared, at: i64) -> bool {
     dispatch_at(st,0,3,at*1000).await.unwrap()
+}
+
+#[tokio::test]
+async fn stop_joins_findings_only_once_and_shutdown_is_silent() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url)])));
+    receive(&st,INPUT).await;
+    receive(&st,r#"{"hostname":"OFF","state":"shutdown"}"#).await;
+    for _ in 0..2 {
+        receive(&st,r#"{"hostname":"lab","state":"stop"}"#).await;
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(attempt(&st,crate::now()+61).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["hostname"],"LAB");
+    assert_eq!(body["total"],2);
+    assert_eq!(body["counts"]["high"],2);
+    assert!(body.to_string().contains("Agent zastaven bez vypnutí počítače"));
+    assert_eq!(queued(&st).await,0);
+}
+
+#[tokio::test]
+async fn offline_alert_is_optional_filtered_batched_and_once_per_gap() {
+    let (url,mut messages) = receiver(false).await;
+    let defaults = configured(&[("AO_WEBHOOK_URL",&url)]);
+    let high = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_OFFLINE_HOURS","1")]);
+    let config = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_OFFLINE_HOURS","1"),
+        ("AO_WEBHOOK_MIN","medium"),("AO_NOTIFY_DETAIL","counts")]);
+    let st = state(Some(config.clone()));
+    let limit = T0+2100+3600;
+    let check = |c: &mut Connection,at,cfg| crate::availability::check(c,at,Some(cfg)).unwrap();
+    {
+        let mut c = st.db.lock().await;
+        for host in ["LAB","LAB2"] {
+            db::ingest(&mut c,&proto::Report {hostname:host.into(),..Default::default()},"127.0.0.1",T0).unwrap();
+        }
+        check(&mut c,limit,&config);
+        check(&mut c,limit+1,&defaults);
+        check(&mut c,limit+2,&high);
+    }
+    assert_eq!(queued(&st).await,0);
+    {
+        let mut c = st.db.lock().await;
+        check(&mut c,limit+3,&config);
+        check(&mut c,limit+4,&config);
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(!attempt(&st,limit+62).await);
+    assert!(attempt(&st,limit+63).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["station_count"],2);
+    assert_eq!(body["counts"]["medium"],2);
+    assert_eq!(body["risks"][0]["code"],"station.missing");
+    assert!(!body.to_string().contains("LAB"));
+    assert!(body["url"].as_str().unwrap().ends_with("/hosts"));
+    {
+        let mut c = st.db.lock().await;
+        check(&mut c,limit+100,&config);
+        db::ingest(&mut c,&serde_json::from_str(EMPTY).unwrap(),"127.0.0.1",limit+101).unwrap();
+        check(&mut c,limit+101+5701,&config);
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(attempt(&st,limit+6000).await);
+    assert_eq!(messages.try_recv().unwrap()["total"],1);
 }
 
 #[tokio::test]

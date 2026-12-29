@@ -29,7 +29,11 @@ impl Risks {
     pub fn sorted(self) -> Vec<Risk> {
         let mut risks: Vec<_> = self.0.into_iter().map(|(code,(severity,hosts))| {
             let fallback = if code.is_empty() { "Neznámý nález" } else { &code };
-            let title = proto::advice::finding(&code).map(|a| a.title).unwrap_or(fallback).to_owned();
+            let title = match code.as_str() {
+                super::STOPPED => "Agent zastaven bez vypnutí počítače",
+                super::OFFLINE => "Stanice dlouhodobě nedostupná",
+                _ => proto::advice::finding(&code).map(|a| a.title).unwrap_or(fallback),
+            }.to_owned();
             Risk { code, title, severity, stations: hosts.len() }
         }).collect();
         risks.sort_by_key(|r| std::cmp::Reverse((r.stations,r.severity)));
@@ -125,6 +129,8 @@ impl Message {
     pub(super) fn render(mut self, config: &Config, dest: &Destination) -> Vec<Value> {
         // A restart may have lowered the permitted detail since the event was queued.
         let mut url = config.dashboard.clone();
+        let availability = matches!(&self, Self::Findings { risks, .. }
+            if risks.iter().any(|r| matches!(r.code.as_str(), super::STOPPED | super::OFFLINE)));
         if let Self::Findings { hostname, users, hosts, remaining_hosts, .. } = &mut self {
             if config.detail != Detail::Users { *users = None; }
             if config.detail == Detail::Counts {
@@ -134,6 +140,8 @@ impl Message {
             }
             if let Some(host) = hostname {
                 url.push_str(&format!("/host/{}", crate::web::enc(host)));
+            } else if availability {
+                url.push_str("/hosts");
             } else {
                 url.push_str("/findings");
             }
@@ -164,7 +172,10 @@ impl Message {
                     text.push_str(&format!("\n\nStanice {}", hosts.join(", ")));
                     if remaining_hosts > 0 { text.push_str(&format!(" a dalších {remaining_hosts}")); }
                 }
-                ("Nové a znovu otevřené nálezy",text,risks,users.unwrap_or_default())
+                let title = if availability {
+                    "Upozornění AI Observatory"
+                } else { "Nové a znovu otevřené nálezy" };
+                (title,text,risks,users.unwrap_or_default())
             }
             Self::Digest { opened, resolved, short_lived, stale_hosts, missing_hosts, risks, .. } =>
                 ("Denní souhrn AI Observatory",

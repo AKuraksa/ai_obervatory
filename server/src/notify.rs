@@ -16,6 +16,8 @@ pub use delivery::{expire, start};
 pub use page::{dashboard, test_message};
 
 const STATION_INTERVAL: i64 = 3600;
+const STOPPED: &str = "station.stop";
+const OFFLINE: &str = "station.missing";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channel {
@@ -62,6 +64,7 @@ pub struct Config {
     dashboard: String,
     min: i64,
     batch: i64,
+    offline_hours: u32,
     detail: Detail,
     digest: Option<NaiveTime>,
 }
@@ -136,13 +139,20 @@ impl Config {
         let batch = get("AO_NOTIFY_BATCH","60").parse::<i64>().ok()
             .filter(|seconds| (0..86400).contains(seconds))
             .ok_or("AO_NOTIFY_BATCH vyžaduje 0 až 86 399 sekund.")?;
+        let offline_hours = get("AO_NOTIFY_OFFLINE_HOURS", "0").parse::<u32>()
+            .map_err(|_| "AO_NOTIFY_OFFLINE_HOURS vyžaduje celé nezáporné číslo.")?;
         let digest = match get("AO_DAILY_DIGEST", "").as_str() {
             "" => None,
             s if s.len()==5 => Some(NaiveTime::parse_from_str(s, "%H:%M")
                 .map_err(|_| "AO_DAILY_DIGEST vyžaduje čas HH:MM.")?),
             _ => return Err("AO_DAILY_DIGEST vyžaduje čas HH:MM."),
         };
-        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, detail, digest }))
+        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, offline_hours, detail, digest }))
+    }
+
+    pub fn offline_delay(&self) -> Option<i64> {
+        (self.offline_hours > 0 && self.min <= proto::Severity::Medium.rank())
+            .then_some(i64::from(self.offline_hours) * 3600)
     }
 
     pub fn station_refusal(&self, c: &Connection, host: &str, at: i64, missing: bool) -> Result<()> {
@@ -213,13 +223,26 @@ pub struct Alert {
 }
 
 impl Alert {
+    pub fn stopped(&mut self, config: &Config) {
+        self.add(config, STOPPED.into(), proto::Severity::High);
+    }
+
+    pub fn offline(&mut self, config: &Config) {
+        self.add(config, OFFLINE.into(), proto::Severity::Medium);
+    }
+
+    fn add(&mut self, config: &Config, code: String, severity: proto::Severity) {
+        if severity.rank() < config.min { return; }
+        self.counts[severity.rank() as usize] += 1;
+        self.include_host = config.detail != Detail::Counts;
+        self.risks.insert((code, severity));
+    }
+
     pub fn record(&mut self, config: &Config, f: &proto::Finding) {
         let level = f.severity.rank();
         if level < config.min || f.is_mitigated() || db::informational(&f.code) { return; }
-        self.counts[level as usize] += 1;
-        self.include_host = config.detail != Detail::Counts;
         let code: String = f.code.chars().filter(|c| !c.is_control()).take(128).collect();
-        self.risks.insert((code, f.severity));
+        self.add(config, code, f.severity);
         if config.detail == Detail::Users {
             if let Some(user) = f.user.as_ref().filter(|s| !s.is_empty()) {
                 self.users.insert(user.chars().filter(|c| !c.is_control()).take(128).collect());

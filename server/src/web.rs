@@ -359,8 +359,8 @@ pub fn browser_summary(c: &Connection, ou: &str) -> rusqlite::Result<String> {
 }
 
 pub fn overview(c: &Connection, v: &View) -> String {
-    let hosts = v.count(c, "SELECT COUNT(*) FROM hosts");
-    let online = v.count(c, "SELECT COUNT(*) FROM hosts WHERE last_seen>=?9-86400");
+    let [online, shutdown, stopped, missing] = v.station_counts(c).unwrap_or_default();
+    let hosts = online + shutdown + stopped + missing;
     let ai_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM installs WHERE category NOT IN ('model','host')");
     let ai_users = v.count(c, "SELECT COUNT(DISTINCT user) FROM installs WHERE user!='' AND category NOT IN ('model','host')");
     let high = v.count(c, "SELECT COUNT(*) FROM findings WHERE state='new' AND control=0 AND severity=3");
@@ -384,7 +384,10 @@ pub fn overview(c: &Connection, v: &View) -> String {
         let cls = if alert { "high" } else { "" };
         let _ = write!(b, r#"<a class="{cls}" href="{url}"><div class="v">{value}</div><div class="l">{label}</div></a>"#);
     }
-    let _ = write!(b, r#"<div><div class="v">{online} / {hosts}</div><div class="l">Stanice hlásící za 24 h</div></div>
+    let _ = write!(b, r#"<div class="availability"><a class="v" href="/hosts{all}&amp;state=online">Online {online} / {hosts}</a>
+        <div class="l"><a href="/hosts{all}&amp;state=shutdown">Vypnuto {shutdown}</a> ·
+        <a href="/hosts{all}&amp;state=stop">Agent zastaven {stopped}</a> ·
+        <a href="/hosts{all}&amp;state=missing">Nedostupná {missing}</a></div></div>
         <div><div class="v">{ai_hosts}</div><div class="l">Stanice s AI ({pct} %)</div></div>
         <div><div class="v">{ai_users}</div><div class="l">Uživatelé s AI</div></div></div>"#);
 
@@ -499,6 +502,15 @@ fn department(ou: &str, dn: &str) -> String {
     format!(r#"<span title="{}">{}</span>"#, esc(dn), if ou.is_empty() { "–".into() } else { esc(ou) })
 }
 
+fn status_badge(status: &str, since: i64) -> String {
+    let class = match status {
+        "online" => "ok", "stop" => "high", "missing" => "medium", _ => "low",
+    };
+    let label = crate::availability::STATES.iter().find(|(key,_)| *key == status)
+        .map_or("Neznámý", |(_,label)| *label);
+    format!(r#"<span class="b {class}">{label}</span> <span class="muted">od {}</span>"#, ts(since))
+}
+
 pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
@@ -511,6 +523,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let now = v.now;
     let columns = &[
         ("host", "Stanice", "1 COLLATE station"),
+        ("state", "Stav", "16"),
         ("ou", "Oddělení/OU", "11"),
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
@@ -524,7 +537,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn,h.https,h.station_fingerprint IS NOT NULL,
-                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname)
+                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname),h.status,h.since
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
@@ -537,6 +550,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         let mut key = String::new();
         if !r.get::<_,bool>(13)? { key.push_str(r#"<div><span class="b medium">bez klíče</span></div>"#); }
         let refused: i64 = r.get(14)?;
+        let status = status_badge(&r.get::<_,String>(15)?, r.get(16)?);
         if refused > 0 { let _ = write!(key, r#"<div class="b high">Odmítnutá hlášení · {refused}</div>"#); }
         let users: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
         let users = users.iter().map(|s| user_link(&s.user)).collect::<Vec<_>>().join(", ");
@@ -547,7 +561,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             Some(_) => r#"<span class="b ok">Shodná</span>"#,
             None => "",
         };
-        let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
+        let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td><td>{status}</td>
             <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
@@ -689,6 +703,29 @@ fn station_key(c: &Connection, v: &View) -> rusqlite::Result<String> {
     Ok(html)
 }
 
+fn station_history(c: &Connection, v: &View, pending: Option<i64>) -> rusqlite::Result<String> {
+    // Include a timeout immediately, even before the next background check.
+    let mut st = c.prepare("SELECT at,state FROM (
+        SELECT at,state,id FROM station_events WHERE hostname=?1 AND at BETWEEN ?2 AND ?3
+        UNION ALL SELECT ?4,'missing',NULL WHERE ?4 BETWEEN ?2 AND ?3
+        ) ORDER BY at DESC,id DESC")?;
+    let mut rows = st.query(rusqlite::params![v.host,v.now-7*86400,v.now,pending])?;
+    let mut body = String::new();
+    while let Some(row) = rows.next()? {
+        let text = match row.get::<_,String>(1)?.as_str() {
+            "start" => "Spuštění agenta nebo první hlášení",
+            "shutdown" => "Vypnutí počítače",
+            "stop" => "Agent zastaven",
+            "resume" => "Obnovení hlášení",
+            "missing" => "Stanice nedostupná",
+            _ => continue,
+        };
+        let _ = write!(body, "<tr><td>{}</td><td>{text}</td></tr>", ts(row.get(0)?));
+    }
+    if body.is_empty() { return Ok(empty("Za posledních 7 dní se stav nezměnil.")); }
+    Ok(format!(r#"<div class="results station-history"><table><tr><th>Čas</th><th>Událost</th></tr>{body}</table></div>"#))
+}
+
 pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
@@ -700,12 +737,16 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
                 r.get::<_, String>(10)?, r.get::<_, String>(11)?, r.get::<_, bool>(12)?)),
     ).ok()?;
     let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn, https) = row;
+    let (status, since, boot_time, recorded) = v.station_status(c).ok()?;
+    let badge = status_badge(&status, since);
+    let boot = ts(boot_time);
     let channel = transport(https);
     let sessions: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
     let profiles: Vec<String> = serde_json::from_str(&profs).unwrap_or_default();
     let errors: Vec<String> = serde_json::from_str(&errs).unwrap_or_default();
     let mut b = format!(r#"<a href="/hosts">← Stanice</a><h1>{}</h1>"#, esc(h));
     let _ = write!(b, r#"<dl class="facts">
+         <div><dt>Stav stanice</dt><dd>{badge}</dd></div><div><dt>Poslední spuštění Windows</dt><dd>{boot}</dd></div>
          <div><dt>Oddělení/OU</dt><dd>{}</dd></div><div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
          <div><dt>Přihlášeni</dt><dd>{}</dd></div><div><dt>Profily</dt><dd>{}</dd></div>
          <div><dt>Verze agenta</dt><dd>{}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
@@ -715,6 +756,9 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),
         esc(&ver), ts(first), ts(last), ago(last, now)
     );
+    b.push_str("<h2>Zapnutí a vypnutí stanice (7 dní)</h2>");
+    let pending = (status == "missing" && !recorded).then_some(since);
+    b.push_str(&station_history(c, v, pending).unwrap_or_else(|_| empty("Historii nelze načíst.")));
     b.push_str(&station_key(c,v).unwrap_or_else(|_| empty("Stav klíče nelze načíst.")));
     b.push_str(&v.panel(c));
     if !errors.is_empty() {

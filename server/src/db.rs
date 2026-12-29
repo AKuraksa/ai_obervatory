@@ -246,6 +246,24 @@ pub const MIGRATIONS: &[&str] = &[
      CREATE INDEX login_failures ON audit_log(ip,at) WHERE action='login.failed';",
     "ALTER TABLE accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'local' CHECK(kind IN ('local','ad'));
      ALTER TABLE dashboard_sessions ADD COLUMN hard_expires INTEGER;",
+    "ALTER TABLE hosts ADD COLUMN state TEXT NOT NULL DEFAULT '';
+     ALTER TABLE hosts ADD COLUMN interval_s INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE hosts ADD COLUMN boot_time INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE hosts ADD COLUMN state_since INTEGER;
+     ALTER TABLE hosts ADD COLUMN missing_recorded INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE hosts ADD COLUMN offline_notified INTEGER NOT NULL DEFAULT 0;
+     CREATE VIEW station_clock AS
+        SELECT h.*, CASE WHEN state NOT IN ('stop','shutdown')
+            THEN last_seen + 2 * COALESCE(NULLIF(interval_s,0),900) + 300 END AS deadline
+        FROM hosts h;
+     CREATE TABLE station_events (
+        id INTEGER PRIMARY KEY,
+        hostname TEXT NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+        at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('start','stop','shutdown','resume','missing'))
+     );
+     CREATE INDEX station_events_host ON station_events(hostname,at,id);
+     CREATE INDEX station_events_time ON station_events(at);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -376,24 +394,42 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
         Verdict::Bind(fp) => Some(fp),
         Verdict::Accept | Verdict::AcceptWithoutKey => None,
     };
-    // A duplicate event batch still updates station state. Only actual transitions
-    // to a new finding enqueue alerts, in the same transaction as the report.
+    // A duplicate event batch still updates station state.
     let mut alert = crate::notify::Alert::default();
-
-    tx.execute(
-        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou, https)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12)
-         ON CONFLICT(hostname) DO UPDATE SET domain=?2, os=?3, agent_version=?4, ip=?5, last_seen=?6,
-            sessions=?7, profiles=?8, errors=?9, reports=reports+1, computer_dn=?10, computer_ou=?11, https=?12",
-        params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors),
-            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>(), https],
-    )?;
+    if crate::availability::record(&tx, &host, r, now, ip, https)? {
+        if let Some(config) = config { alert.stopped(config); }
+    }
 
     if let Some(fp) = binding {
         tx.execute("UPDATE hosts SET station_fingerprint=?2,bound_at=?3 WHERE hostname=?1",
             params![host,fp,now])?;
     }
-    tx.execute("DELETE FROM user_ous WHERE hostname=?1", [&host])?;
+    // A farewell has no new scan. It can still carry a final batch of events.
+    if !proto::state::is_final(&r.state) {
+        snapshot(&tx, &host, r, now, config, &mut alert)?;
+    }
+    let fresh = r.report_id.is_empty()
+        || tx.execute(
+            "INSERT OR IGNORE INTO reports (hostname, report_id, received_at) VALUES (?1, ?2, ?3)",
+            params![host, r.report_id, now],
+        )? == 1;
+    if fresh {
+        add_events(&tx, &host, r, now)?;
+    }
+    if let Some(config) = config {
+        alert.enqueue(&tx, config, &host, now)?;
+    }
+    tx.commit()?;
+    Ok(Outcome::Accepted(fresh))
+}
+
+fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
+    config: Option<&crate::notify::Config>, alert: &mut crate::notify::Alert) -> rusqlite::Result<()> {
+    tx.execute("UPDATE hosts SET domain=?2,os=?3,agent_version=?4,sessions=?5,profiles=?6,errors=?7,
+        computer_dn=?8,computer_ou=?9 WHERE hostname=?1",
+        params![host, r.domain, r.os, r.agent_version, json(&r.sessions), json(&r.profiles), json(&r.errors),
+            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>()])?;
+    tx.execute("DELETE FROM user_ous WHERE hostname=?1", [host])?;
     {
         let mut st = tx.prepare("INSERT OR REPLACE INTO user_ous(hostname,user,dn,ou,last_seen) VALUES (?,?,?,?,?)")?;
         for entry in r.user_ous.iter().take(200) {
@@ -412,7 +448,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
             first.insert(k, v);
         }
     }
-    tx.execute("DELETE FROM installs WHERE hostname=?1", [&host])?;
+    tx.execute("DELETE FROM installs WHERE hostname=?1", [host])?;
     {
         let mut st = tx.prepare(
             "INSERT OR REPLACE INTO installs (hostname, tool, name, category, user, version, source, sessions_7d, last_used, first_seen)
@@ -426,7 +462,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
     }
 
     // Replace the active set atomically, even for reports in the same second.
-    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [&host])?;
+    tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [host])?;
     {
         let mut st = tx.prepare(
             "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity)
@@ -469,14 +505,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
             SELECT 1 FROM finding_periods WHERE decision=finding_states.id AND closed_at IS NULL
         )", params![host, now])?;
 
-    // Reports without an id come from older agents and are always counted.
-    let fresh = r.report_id.is_empty()
-        || tx.execute(
-            "INSERT OR IGNORE INTO reports (hostname, report_id, received_at) VALUES (?1, ?2, ?3)",
-            params![host, r.report_id, now],
-        )? == 1;
-
-    tx.execute("DELETE FROM mcp WHERE hostname=?1", [&host])?;
+    tx.execute("DELETE FROM mcp WHERE hostname=?1", [host])?;
     {
         let mut st = tx.prepare(
             "INSERT INTO mcp (hostname, user, client, name, transport, command, args, url, env_keys, tags, auto_approve, source)
@@ -500,14 +529,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
         }
     }
 
-    if fresh {
-        add_events(&tx, &host, r, now)?;
-    }
-    if let Some(config) = config {
-        alert.enqueue(&tx, config, &host, now)?;
-    }
-    tx.commit()?;
-    Ok(Outcome::Accepted(fresh))
+    Ok(())
 }
 
 pub fn unbind(c: &Connection, host: &str, expected: &str) -> rusqlite::Result<bool> {
@@ -559,6 +581,7 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM audit_log WHERE at < ?1", [cutoff])?;
     conn.execute("DELETE FROM dashboard_sessions WHERE expires <= ?1", [now])?;
     conn.execute("DELETE FROM station_refusals WHERE attempted_at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM station_events WHERE at < ?1", [cutoff])?;
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
