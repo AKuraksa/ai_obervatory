@@ -158,7 +158,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 137 testů prošlo (72 agent, 11 protokol, 54 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 114 testů prošlo (56 agent, 4 protokol, 54 server) |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

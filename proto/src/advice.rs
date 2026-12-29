@@ -798,17 +798,13 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_unique_within_each_table() {
+    fn every_entry_is_unique_complete_and_parses() {
         for table in [FINDINGS, COMMAND_TAGS, MCP_TAGS] {
             let mut seen = std::collections::HashSet::new();
             for a in table {
                 assert!(seen.insert(a.key), "duplicate key {}", a.key);
             }
         }
-    }
-
-    #[test]
-    fn every_entry_is_complete() {
         for (table, a) in all() {
             assert!(!a.key.is_empty() && a.key == a.key.trim(), "{table}: bad key {:?}", a.key);
             assert!(!a.title.is_empty() && a.title.chars().count() <= 60, "{table}/{}: title", a.key);
@@ -818,12 +814,6 @@ mod tests {
             let sentences = 1 + a.why.split(". ").skip(1).filter(|s| s.starts_with(char::is_uppercase)).count();
             assert!(sentences <= 4, "{table}/{}: why has {sentences} sentences", a.key);
             assert!(!a.why.contains("  ") && !a.fix.contains("  "), "{table}/{}: double space", a.key);
-        }
-    }
-
-    #[test]
-    fn json_examples_parse() {
-        for (table, a) in all() {
             if a.example.starts_with('{') {
                 serde_json::from_str::<serde_json::Value>(a.example).unwrap_or_else(|e| panic!("{table}/{}: {e}", a.key));
             }

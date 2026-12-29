@@ -261,20 +261,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reinstall_of_same_binary_leaves_running_service_alone() {
+    fn install_plan() {
+        // Reinstalling the same binary leaves a running service alone.
         assert_eq!(plan(true, true, Some(ServiceState::Running)), Plan::KeepRunning);
         assert_eq!(plan(true, true, Some(ServiceState::StartPending)), Plan::KeepRunning);
-    }
-
-    #[test]
-    fn stopped_service_is_started_without_copying() {
+        // A stopped service is started without copying.
         assert_eq!(plan(true, true, Some(ServiceState::Stopped)), Plan::Start);
         assert_eq!(plan(true, true, Some(ServiceState::StopPending)), Plan::Start);
         assert_eq!(plan(true, true, None), Plan::Start);
-    }
-
-    #[test]
-    fn new_binary_upgrades_missing_service_is_created() {
+        // A new binary upgrades, a missing service is created.
         assert_eq!(plan(true, false, Some(ServiceState::Running)), Plan::Upgrade);
         assert_eq!(plan(false, false, None), Plan::Create);
         assert_eq!(plan(false, true, None), Plan::Create);

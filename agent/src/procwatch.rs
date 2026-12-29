@@ -329,7 +329,11 @@ mod tests {
             (23, 22, "arp.exe", None),
             (24, 22, "git.exe", None),
             (25, 21, "nmap.exe", None),
+            (26, 20, "codex-windows-sandbox-setup.exe", None),
         ]);
+        // The app's own core process is not a command of the app, nor is its sandbox setup.
+        assert!(record(&mut w, 20, "codex.exe app-server").is_empty());
+        assert!(record(&mut w, 26, "codex-windows-sandbox-setup.exe --payload eyJhYmMiOiJkZWYifQ").is_empty());
         assert!(record(&mut w, 11, "git.exe --version").is_empty());
         assert!(record(&mut w, 12, "node.exe host-daemon.mjs").is_empty());
         assert!(record(&mut w, 21, "codex-core-command-runner.exe --pipe-in=x").is_empty());
@@ -349,34 +353,6 @@ mod tests {
         assert_eq!((git.len(), git[0].severity), (1, Severity::Info));
         // Risky commands are kept even without a shell in between.
         assert_eq!(record(&mut w, 25, "nmap -sn 10.0.0.0/24")[0].severity, Severity::High);
-    }
-
-    // The Codex app as packaged on the VM: its window is chatgpt.exe from the
-    // OpenAI.Codex package and it starts codex.exe from the same package.
-    #[test]
-    fn codex_app_commands_belong_to_one_tool() {
-        let app = "c:\\program files\\windowsapps\\openai.codex_26.1.2.0_x64__2p2nqsd0c76g0\\app";
-        let window = classify_process("chatgpt.exe", &format!("{app}\\chatgpt.exe"), "");
-        let core = classify_process("codex.exe", &format!("{app}\\resources\\codex.exe"), "");
-        assert_eq!((window, core), (Some("codex-desktop"), Some("codex-desktop")));
-        let mut w = watcher(&[
-            (10, 1, "chatgpt.exe", window),
-            (11, 10, "git.exe", None),
-            (20, 10, "codex.exe", core),
-            (21, 20, "codex-command-runner.exe", None),
-            (22, 21, "pwsh.exe", None),
-            (23, 22, "arp.exe", None),
-            (24, 20, "codex-windows-sandbox-setup.exe", None),
-        ]);
-        // The app's own core process is not a command of the app.
-        assert!(record(&mut w, 20, "codex.exe app-server").is_empty());
-        assert!(record(&mut w, 11, "git.exe --version").is_empty());
-        assert!(record(&mut w, 24, "codex-windows-sandbox-setup.exe --payload eyJhYmMiOiJkZWYifQ").is_empty());
-        let arp = record(&mut w, 23, "arp -a");
-        assert_eq!(arp.len(), 1);
-        assert_eq!(arp[0].agent, "codex-desktop");
-        assert_eq!(arp[0].chain, "codex.exe > codex-command-runner.exe > pwsh.exe > arp.exe");
-        assert!(!arp.iter().any(|a| a.agent == "chatgpt-desktop"));
     }
 
     #[test]

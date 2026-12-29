@@ -132,7 +132,7 @@ fn literal_mcp_tags() -> BTreeSet<String> {
 }
 
 #[test]
-fn every_finding_code_has_advice() {
+fn finding_codes_and_advice_match_both_ways() {
     let (codes, problems) = finding_codes();
     assert!(problems.is_empty(), "{problems:#?}");
     // Sanity: the scan really sees the agent's codes.
@@ -141,19 +141,18 @@ fn every_finding_code_has_advice() {
     }
     let missing: Vec<&String> = codes.iter().filter(|c| advice::finding(c).is_none()).collect();
     assert!(missing.is_empty(), "finding codes without text in proto::advice::FINDINGS: {missing:?}");
+    // Stale texts are harmless but confusing; keep the catalog in step with the agent.
+    let stale: Vec<&str> = advice::FINDINGS.iter().map(|a| a.key).filter(|k| !codes.contains(*k)).collect();
+    assert!(stale.is_empty(), "texts for codes the agent no longer produces: {stale:?}");
 }
 
 #[test]
-fn every_command_tag_has_advice() {
+fn every_command_and_mcp_tag_has_advice() {
     let mut tags: BTreeSet<String> = rules::command_rule_tags().into_iter().map(str::to_string).collect();
     tags.extend(literal_activity_tags());
     assert!(tags.contains("dangerous-mode") && tags.contains("network-scan"), "{tags:?}");
     let missing: Vec<&String> = tags.iter().filter(|t| advice::command_tag(t).is_none()).collect();
     assert!(missing.is_empty(), "command tags without text in proto::advice::COMMAND_TAGS: {missing:?}");
-}
-
-#[test]
-fn every_mcp_tag_has_advice() {
     let mut tags: BTreeSet<String> = rules::mcp_rule_tags().into_iter().map(str::to_string).collect();
     tags.extend(literal_mcp_tags());
     assert!(tags.contains("filesystem-broad") && tags.contains("remote-endpoint"), "{tags:?}");
@@ -162,22 +161,10 @@ fn every_mcp_tag_has_advice() {
 }
 
 #[test]
-fn advice_has_no_entries_the_agent_never_produces() {
-    // Stale texts are harmless but confusing; keep the catalog in step with the agent.
-    let (codes, _) = finding_codes();
-    let stale: Vec<&str> = advice::FINDINGS.iter().map(|a| a.key).filter(|k| !codes.contains(*k)).collect();
-    assert!(stale.is_empty(), "texts for codes the agent no longer produces: {stale:?}");
-}
-
-#[test]
-fn test_modules_are_cut_but_test_items_are_not() {
+fn scanner_cuts_test_modules_and_rejects_non_literal_codes() {
     let src = "a\n#[cfg(test)]\nmod advice_check;\nb\n#[cfg(test)]\nfn helper() {}\nc\n#[cfg(test)]\nmod tests {\n code: \"x.y\"\n}\n";
     let kept = strip_test_modules(src);
     assert!(kept.contains("b\n") && kept.contains("c\n") && !kept.contains("x.y"), "{kept}");
-}
-
-#[test]
-fn scanner_rejects_non_literal_codes() {
     let args = call_args(r#"editor, Severity::High, "editor.x", "t, with comma", format!("{a}", b), &p);"#);
     assert_eq!(args.len(), 6);
     assert_eq!(literal(args[2]).as_deref(), Some("editor.x"));

@@ -369,59 +369,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ou_path_from_computer_dn() {
+    fn ou_path_from_dn() {
         assert_eq!(ou_path("CN=PC01,OU=IT,OU=Praha,OU=Firma,DC=firma,DC=local"), "Firma/Praha/IT");
         // Lowercase attributes and spaces after commas are accepted.
         assert_eq!(ou_path("cn=PC01, ou=IT, dc=firma, dc=local"), "IT");
-    }
-
-    #[test]
-    fn ou_path_with_escaped_comma() {
+        // Escaped and quoted special characters.
         assert_eq!(ou_path(r"CN=Novák\, Jan,OU=Vývoj\, test,OU=Firma,DC=firma,DC=local"), "Firma/Vývoj, test");
         assert_eq!(ou_path(r"CN=X,OU=A\+B \#1,DC=f,DC=l"), "A+B #1");
         assert_eq!(ou_path(r#"CN=X,OU="Praha, Brno",DC=f,DC=l"#), "Praha, Brno");
-    }
-
-    #[test]
-    fn ou_path_with_diacritics() {
+        // Diacritics, also with UTF-8 bytes escaped as hex pairs.
         assert_eq!(ou_path("CN=Jiří Čermák,OU=Účetnictví,OU=Žďár nad Sázavou,DC=firma,DC=cz"), "Žďár nad Sázavou/Účetnictví");
-        // The same name with UTF-8 bytes escaped as hex pairs.
         assert_eq!(ou_path(r"CN=X,OU=\C3\9A\C4\8Detnictv\C3\AD,DC=firma,DC=cz"), "Účetnictví");
-    }
-
-    #[test]
-    fn ou_path_without_ou() {
         // Default containers are named, the object itself and the domain are not.
         assert_eq!(ou_path("CN=PC01,CN=Computers,DC=firma,DC=local"), "Computers");
         assert_eq!(ou_path("CN=Jan Novák,CN=Users,DC=firma,DC=local"), "Users");
-        assert_eq!(ou_path("CN=PC01,DC=firma,DC=local"), "");
-        assert_eq!(ou_path(""), "");
-        assert_eq!(ou_path("   "), "");
-        assert_eq!(ou_path("garbage without equals"), "");
+        for empty in ["CN=PC01,DC=firma,DC=local", "", "   ", "garbage without equals"] {
+            assert_eq!(ou_path(empty), "", "{empty:?}");
+        }
     }
 
     #[test]
-    fn old_report_without_ad_fields_loads() {
+    fn old_and_new_json_load() {
+        // A report from before the AD fields.
         let old = r#"{"protocol":1,"agent_version":"3.0.0-alpha.1+dev","hostname":"LAB01","domain":"firma.local",
             "installs":[{"tool":"demo","name":"Demo"}],"report_id":"abc"}"#;
         let r: Report = serde_json::from_str(old).unwrap();
         assert_eq!(r.hostname, "LAB01");
         assert_eq!(r.installs.len(), 1);
         assert!(r.computer_dn.is_empty() && r.computer_ou.is_empty() && r.user_ous.is_empty());
-    }
-
-    #[test]
-    fn old_finding_without_mitigation_loads() {
+        // A finding from before the mitigation fields, and one with them.
         let f: Finding = serde_json::from_str(r#"{"tool":"claude-code","severity":"high","code":"claude.bypass-permissions"}"#).unwrap();
         assert!(!f.is_mitigated());
         assert_eq!((f.severity, f.raw_severity), (Severity::High, None));
         let m: Finding = serde_json::from_str(r#"{"severity":"info","mitigated_by":"HKLM","raw_severity":"high"}"#).unwrap();
         assert!(m.is_mitigated());
         assert_eq!(m.raw_severity, Some(Severity::High));
-    }
-
-    #[test]
-    fn ad_fields_roundtrip() {
+        // AD fields round-trip; a user entry with missing fields still loads.
         let r = Report {
             hostname: "LAB01".into(),
             computer_dn: "CN=LAB01,OU=IT,DC=firma,DC=local".into(),
@@ -432,7 +415,6 @@ mod tests {
         let back: Report = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.computer_ou, "IT");
         assert_eq!(back.user_ous, r.user_ous);
-        // A user entry with missing fields still loads.
         let partial: Report = serde_json::from_str(r#"{"user_ous":[{"user":"FIRMA\\jan"}]}"#).unwrap();
         assert_eq!(partial.user_ous[0].ou, "");
     }

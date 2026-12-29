@@ -261,7 +261,7 @@ mod tests {
     const CHATGPT_APP: &str = "c:\\program files\\windowsapps\\openai.chatgpt-desktop_1.2026.1.0_x64__2p2nqsd0c76g0\\app";
 
     #[test]
-    fn codex_app_package_is_one_tool() {
+    fn app_packages_and_paths_decide_the_tool() {
         // chatgpt.exe and codex.exe from the OpenAI.Codex package are Codex Desktop.
         assert_eq!(classify_process("chatgpt.exe", &format!("{CODEX_APP}\\chatgpt.exe"), ""), Some("codex-desktop"));
         assert_eq!(classify_process("codex.exe", &format!("{CODEX_APP}\\resources\\codex.exe"), ""), Some("codex-desktop"));
@@ -273,6 +273,11 @@ mod tests {
         assert_eq!(classify_process("chatgpt.exe", "", ""), Some("chatgpt-desktop"));
         assert_eq!(classify_process("codex.exe", "", ""), Some("codex-cli"));
         assert_eq!(classify_process("codex.exe", "c:\\users\\a\\appdata\\roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe", ""), Some("codex-cli"));
+        // Node shipped inside the Codex package is part of the app.
+        assert_eq!(classify_process("node.exe", &format!("{CODEX_APP}\\resources\\node.exe"), ""), Some("codex-desktop"));
+        // Claude Desktop from its MSIX package, Claude Code from the profile.
+        assert_eq!(classify_process("claude.exe", "c:\\program files\\windowsapps\\claude_1.0.0.0_x64__pzs8sxrjxfjjc\\app\\claude.exe", ""), Some("claude-desktop"));
+        assert_eq!(classify_process("claude.exe", "c:\\users\\a\\.local\\bin\\claude.exe", ""), Some("claude-code"));
     }
 
     #[test]
@@ -291,10 +296,14 @@ mod tests {
         // Cloudflare WARP is not Warp.
         assert_eq!(classify_process("warp-svc.exe", "", ""), None);
         assert_eq!(classify_process("cloudflare warp.exe", "", ""), None);
-        // Generic runtimes stay unclaimed.
+        // Generic runtimes stay unclaimed, also with a path outside a known package.
         for name in ["node.exe", "python.exe", "pwsh.exe", "cmd.exe", "git.exe", "docker.exe"] {
             assert_eq!(classify_process(name, "", "node server.js"), None, "{name}");
         }
+        assert_eq!(classify_process("node.exe", "c:\\program files\\nodejs\\node.exe", "node server.js"), None);
+        assert_eq!(appx_tool("c:\\program files\\windowsapps\\microsoft.windowsterminal_1.22.0.0_x64__8wekyb3d8bbwe\\pwsh.exe"), None);
+        assert_eq!(appx_tool("c:\\windows\\system32\\cmd.exe"), None);
+        assert_eq!(appx_tool(""), None);
     }
 
     #[test]
@@ -311,20 +320,5 @@ mod tests {
             }
             assert!(proto::TOOL_NAMES.iter().any(|(id, _)| *id == t.id) || t.category == "host", "{} has no display name", t.id);
         }
-    }
-
-    #[test]
-    fn other_packages_and_paths_are_not_claimed() {
-        assert_eq!(appx_tool("c:\\program files\\windowsapps\\microsoft.windowsterminal_1.22.0.0_x64__8wekyb3d8bbwe\\pwsh.exe"), None);
-        assert_eq!(appx_tool("c:\\windows\\system32\\cmd.exe"), None);
-        assert_eq!(appx_tool(""), None);
-        // Generic runtimes stay unattributed without a known package or script.
-        assert_eq!(classify_process("node.exe", "c:\\program files\\nodejs\\node.exe", "node server.js"), None);
-        assert_eq!(classify_process("pwsh.exe", "", ""), None);
-        // Node shipped inside the Codex package is part of the app.
-        assert_eq!(classify_process("node.exe", &format!("{CODEX_APP}\\resources\\node.exe"), ""), Some("codex-desktop"));
-        // Claude Desktop from its MSIX package, Claude Code from the profile.
-        assert_eq!(classify_process("claude.exe", "c:\\program files\\windowsapps\\claude_1.0.0.0_x64__pzs8sxrjxfjjc\\app\\claude.exe", ""), Some("claude-desktop"));
-        assert_eq!(classify_process("claude.exe", "c:\\users\\a\\.local\\bin\\claude.exe", ""), Some("claude-code"));
     }
 }

@@ -678,7 +678,7 @@ mod scan_text_tests {
     }
 
     #[test]
-    fn shows_ou_of_computer_and_users() {
+    fn shows_ou_inside_and_outside_domain() {
         let r = Report {
             hostname: "LAB01".into(),
             computer_dn: "CN=LAB01,OU=IT,OU=Praha,DC=firma,DC=local".into(),
@@ -690,10 +690,7 @@ mod scan_text_tests {
         assert!(t.contains("OU stanice:   Praha/IT"), "{t}");
         assert!(t.contains("CN=LAB01,OU=IT,OU=Praha,DC=firma,DC=local"), "{t}");
         assert!(t.contains("FIRMA\\jan: Účetnictví"), "{t}");
-    }
-
-    #[test]
-    fn outside_domain_says_so() {
+        // Outside a domain the text says so.
         let t = scan_text(&Report { hostname: "HOME".into(), ..Default::default() });
         assert!(t.contains("mimo doménu nebo bez GPO"), "{t}");
         assert!(t.contains("OU uživatelů: -"), "{t}");
@@ -753,11 +750,13 @@ mod console {
 mod console_tests {
     use super::console::{handle, CLOSE_WAIT};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    /// Waiting for a loop that finishes is covered with the real loop in
+    /// `loop_tests::ctrl_c_during_delivery_writes_the_spool`.
     #[test]
-    fn ctrl_c_and_break_stop_without_waiting() {
+    fn console_events_stop_the_loop_within_limits() {
+        // Ctrl+C and Ctrl+Break stop without waiting.
         for event in [0, 1] {
             let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
             let t = Instant::now();
@@ -765,26 +764,6 @@ mod console_tests {
             assert!(stop.load(Ordering::SeqCst));
             assert!(t.elapsed() < Duration::from_millis(100));
         }
-    }
-
-    #[test]
-    fn close_waits_for_the_loop_but_not_forever() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let (s, d) = (stop.clone(), done.clone());
-        // The "loop" notices the stop and finishes after 200 ms.
-        let worker = std::thread::spawn(move || {
-            while !s.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            d.store(true, Ordering::SeqCst);
-        });
-        let t = Instant::now();
-        assert!(handle(2, &stop, &done, CLOSE_WAIT));
-        let took = t.elapsed();
-        worker.join().unwrap();
-        assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(2), "{took:?}");
         // A loop that never finishes does not hold the handler past its limit.
         let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
         let t = Instant::now();

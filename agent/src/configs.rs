@@ -902,16 +902,11 @@ mod tests {
         let fs = scan.mcp.iter().find(|m| m.name == "fs").unwrap();
         assert!(fs.tags.contains(&"filesystem-broad".to_string()));
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn quiet_profile() {
-        let d = tmp("quiet");
-        std::fs::create_dir_all(d.join(".claude")).unwrap();
-        std::fs::write(d.join(".claude\\settings.json"), r#"{"permissions":{"allow":["Bash(git status:*)","Read"]}}"#).unwrap();
-        let scan = scan_with(&[profile(&d)], &Policies::default());
-        assert!(scan.findings.is_empty(), "{:?}", scan.findings.iter().map(|f| &f.code).collect::<Vec<_>>());
+        // Without a policy the risks stay high and unmitigated.
+        for code in ["claude.bypass-permissions", "claude.allow-any-shell", "codex.yolo"] {
+            let f = by_code(&scan, code);
+            assert_eq!((f.severity, f.is_mitigated(), f.raw_severity), (Severity::High, false, None), "{code}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -927,29 +922,6 @@ mod tests {
 
     fn by_code<'a>(scan: &'a ConfigScan, code: &str) -> &'a Finding {
         scan.findings.iter().find(|f| f.code == code && f.user.is_some()).unwrap_or_else(|| panic!("missing {code}"))
-    }
-
-    #[test]
-    fn clean_station_without_policies_reports_nothing() {
-        let root = policy::tests::tmp("cfg-clean");
-        let home = root.join("Users\\alice");
-        std::fs::create_dir_all(&home).unwrap();
-        let policies = policy::read_from(&policy::tests::sources(&root, None));
-        let scan = scan_with(&[profile(&home)], &policies);
-        assert!(scan.findings.is_empty() && scan.mcp.is_empty() && scan.errors.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn without_policy_risks_stay_high() {
-        let d = tmp("nopolicy");
-        risky_profile(&d);
-        let scan = scan_with(&[profile(&d)], &Policies::default());
-        for code in ["claude.bypass-permissions", "claude.allow-any-shell", "codex.yolo"] {
-            let f = by_code(&scan, code);
-            assert_eq!((f.severity, f.is_mitigated(), f.raw_severity), (Severity::High, false, None), "{code}");
-        }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1168,8 +1140,15 @@ mod tests {
     }
 
     #[test]
-    fn safe_settings_of_new_tools_report_nothing() {
-        let d = tmp("newsafe");
+    fn clean_station_and_safe_settings_report_nothing() {
+        let root = policy::tests::tmp("cfg-clean");
+        let d = root.join("Users\\alice");
+        std::fs::create_dir_all(&d).unwrap();
+        let policies = policy::read_from(&policy::tests::sources(&root, None));
+        let scan = scan_with(&[profile(&d)], &policies);
+        assert!(scan.findings.is_empty() && scan.mcp.is_empty() && scan.errors.is_empty());
+        // Safe settings of every tool on the same station.
+        put(&d, ".claude\\settings.json", r#"{"permissions":{"allow":["Bash(git status:*)","Read"]}}"#);
         put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{"agent": {"tool_permissions": {"default": "confirm", "tools": {"terminal": {"always_allow": [{"pattern": "^cargo\\s+test"}], "always_confirm": [{"pattern": "sudo\\s/"}]}}}}, "theme": "One Dark"}"#);
         put(&d, "AppData\\Local\\warp\\Warp\\config\\cli\\settings.toml", "[agents.execution_profiles.default]\nexecute_commands = \"agent_decides\"\napply_code_diffs = \"always_ask\"\ncommand_allowlist = ['cargo (build|check|test)(\\s.*)?']\n");
         put(&d, ".config\\opencode\\opencode.json", r#"{"permissions": [{"action": "shell", "resource": "git push *", "effect": "deny"}, {"action": "shell", "resource": "git status", "effect": "allow"}]}"#);
@@ -1178,18 +1157,25 @@ mod tests {
         put(&d, ".copilot\\config.json", r#"{"trustedFolders": ["C:\\Users\\alice\\src\\app"]}"#);
         put(&d, "AppData\\Roaming\\Code\\User\\settings.json", r#"{"roo-cline.allowedCommands": ["git", "npm run", "echo"]}"#);
         put(&d, "AppData\\Roaming\\devin\\config.json", r#"{"theme": "dark"}"#);
-        let scan = scan_with(&[profile(&d)], &Policies::default());
+        let scan = scan_with(&[profile(&d)], &policies);
         assert!(scan.findings.is_empty(), "{:?}", found(&scan));
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
-        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn docker_policy_is_a_control() {
+    fn docker_policy_is_a_control_only_when_locked_off() {
         let root = policy::tests::tmp("cfg-docker");
         let src = policy::tests::sources(&root, None);
-        policy::tests::write(&src.docker_admin, r#"{"enableInference": {"locked": true, "value": false}}"#);
+        // Unlocked or enabled is no control.
+        for text in [r#"{"configurationFileVersion":2,"enableInference":{"locked":false,"value":false}}"#, r#"{"enableInference":{"locked":true,"value":true}}"#] {
+            policy::tests::write(&src.docker_admin, text);
+            let policies = policy::read_from(&src);
+            assert!(policies.notes.is_empty() && scan_with(&[], &policies).findings.is_empty(), "{text}");
+        }
+        policy::tests::write(&src.docker_admin, r#"{"configurationFileVersion":2,"enableInference": {"locked": true, "value": false}}"#);
         let scan = scan_with(&[], &policy::read_from(&src));
+        assert_eq!(scan.findings.len(), 1);
         let f = scan.findings.iter().find(|f| f.code == "docker.model-runner-disabled").unwrap();
         assert_eq!((f.severity, f.user.as_deref(), f.tool.as_str()), (Severity::Info, None, "docker-model-runner"));
         let _ = std::fs::remove_dir_all(&root);

@@ -99,10 +99,7 @@ mod tests {
         // Unresolvable SID stays as the SID.
         assert_eq!(ctx.users[1].user, "S-1-5-21-1-2-3-1002");
         assert_eq!(ctx.users[1].ou, "Users");
-    }
-
-    #[test]
-    fn outside_domain_is_empty() {
+        // Outside a domain everything is empty.
         assert_eq!(from_values("", vec![], names), AdContext::default());
         // Blank values and non-user keys are ignored.
         let ctx = from_values("  ", vec![("S-1-5-21-1-2-3-1001".into(), "".into()), ("S-1-5-18".into(), "CN=X,OU=Y,DC=z".into())], names);
