@@ -33,7 +33,7 @@ fn reject(message: &str) -> Response {
     );
     (
         StatusCode::BAD_REQUEST,
-        Html(crate::web::layout("Správa účtů", "/accounts", &content)),
+        Html(crate::web::layout("Správa účtů", "/settings", &content)),
     )
         .into_response()
 }

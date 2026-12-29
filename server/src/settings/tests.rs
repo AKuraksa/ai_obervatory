@@ -149,7 +149,11 @@ async fn receiver() -> (String, tokio::sync::mpsc::Receiver<serde_json::Value>) 
 async fn saved_values_apply_without_restart_and_are_audited() {
     let (url, mut messages) = receiver().await;
     with_server(&[], move |client| {
-        assert!(client.page("login").contains("Nastavení serveru"));
+        let login = client.page("login");
+        assert!(login.contains("<h1>Nastavení</h1>"));
+        // Accounts and notification status are tabs of the settings page, not menu items.
+        assert!(login.contains(r#"<a href="/accounts">Účty</a>"#) && login.contains(r#"<a href="/notifications">Stav upozornění</a>"#));
+        assert!(!login.contains(r#"<a href="/accounts"><svg"#) && !login.contains(r#"<a href="/report""#));
         // Retention and idle time.
         let r = client.submit(&[("group", "data"), ("AO_RETENTION_DAYS", "30")]);
         assert_eq!((r.status, r.location.as_deref()), (303, Some("/settings?tab=data&saved=data")));

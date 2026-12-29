@@ -184,21 +184,15 @@ fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
     Ok(Coverage { total, missing, stale })
 }
 
+/// Counts for the daily digest.
 pub struct Summary {
-    pub total: i64,
     pub missing: usize,
     pub stale: usize,
-    pub week: usize,
 }
 
 pub fn summary(c: &Connection, now: i64) -> rusqlite::Result<Summary> {
-    let Coverage { total, missing, stale } = read(c, now, "")?;
-    Ok(Summary {
-        total,
-        missing: missing.len(),
-        stale: stale.len(),
-        week: stale.iter().filter(|(_, last, _)| *last < now - 7 * DAY).count(),
-    })
+    let Coverage { missing, stale, .. } = read(c, now, "")?;
+    Ok(Summary { missing: missing.len(), stale: stale.len() })
 }
 
 pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {

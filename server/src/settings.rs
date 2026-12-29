@@ -7,6 +7,7 @@
 //! channel) come entirely from server.env as soon as it sets any of their keys.
 //! Values are checked by the same parsers that read server.env.
 mod page;
+pub use page::header;
 #[cfg(test)]
 mod tests;
 

@@ -218,9 +218,24 @@ async fn forced_password_change_roles_revocation_and_account_guards() {
         );
         client.get("/hosts", &initial, 303);
         let reader = client.login("bob", "personal-001", "/");
-        for path in ["/accounts", "/audit", "/host/LAB/delete", "/download/ao-agent.exe"] {
+        for path in ["/accounts", "/audit", "/notifications", "/settings", "/host/LAB/delete", "/download/ao-agent.exe"] {
             client.get(path, &reader, 403);
         }
+        // The management report was removed (WP-27).
+        client.get("/report", &reader, 404);
+        // Display preferences reach pages rendered from the database (blocking pool).
+        let styled = client
+            .get("/hosts", &format!("{reader}; ao_theme=dark; ao_rail=collapsed"), 200)
+            .into_string()
+            .unwrap();
+        assert!(styled.starts_with(r#"<!doctype html><html lang="cs" data-theme="dark" data-rail="collapsed">"#));
+        let r = client.get("/rail?set=collapsed", &reader, 303);
+        assert!(r.header("Set-Cookie").unwrap().starts_with("ao_rail=collapsed;"));
+        // The theme switch also works on the sign-in page, before signing in.
+        let r = client.get("/theme?set=dark", "", 303);
+        assert!(r.header("Set-Cookie").unwrap().starts_with("ao_theme=dark;"));
+        let login = client.get("/login", "ao_theme=dark", 200).into_string().unwrap();
+        assert!(login.starts_with(r#"<!doctype html><html lang="cs" data-theme="dark">"#));
         for path in [
             "/notifications/test",
             "/accounts",
