@@ -4,9 +4,15 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 fn openssl() -> Command {
     #[cfg(windows)]
-    if let Some(path) = std::env::var_os("ProgramFiles")
-        .map(|p| std::path::PathBuf::from(p).join(r"Git\usr\bin\openssl.exe")).filter(|p| p.is_file()) {
-        return Command::new(path);
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        // Prefer native Windows builds. MSYS can fail mounting its root in concurrent tests.
+        let git = std::path::PathBuf::from(root).join("Git");
+        for variant in ["ucrt64", "mingw64", "usr"] {
+            let path = git.join(variant).join(r"bin\openssl.exe");
+            if path.is_file() {
+                return Command::new(path);
+            }
+        }
     }
     Command::new("openssl")
 }
