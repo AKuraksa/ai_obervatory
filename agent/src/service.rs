@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    PowerEventParam, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl,
     ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
     ServiceStatus, ServiceType,
 };
@@ -43,18 +43,29 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_handler = stop.clone();
+    let opts = crate::LoopOpts::service(false);
+    let signals = opts.signals.clone();
     // The handler needs the status handle that registering it returns.
     let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
     let handle_cb = handle.clone();
     let handler = move |event| match event {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
+        ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
+            // Preshutdown comes first while the network is still up; Shutdown only
+            // if Windows skipped it. Either way the report says "shutdown".
+            if !matches!(event, ServiceControl::Stop) {
+                signals.shutting_down();
+            }
             stop_handler.store(true, Ordering::SeqCst);
             if let Some(h) = handle_cb.get() {
                 let _ = h.set_service_status(status_of(ServiceState::StopPending));
             }
             ServiceControlHandlerResult::NoError
         }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        ServiceControl::PowerEvent(PowerEventParam::ResumeAutomatic) => {
+            signals.resumed();
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(_) | ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let status = service_control_handler::register(NAME, handler)?;
@@ -62,7 +73,7 @@ fn run_service() -> windows_service::Result<()> {
     status.set_service_status(status_of(ServiceState::Running))?;
     log!("service started, version {}", proto::version());
     crate::win::lower_priority();
-    crate::agent_loop(&stop, crate::LoopOpts::service(false));
+    crate::agent_loop(&stop, opts);
     status.set_service_status(status_of(ServiceState::Stopped))?;
     log!("service stopped");
     Ok(())
@@ -73,7 +84,7 @@ fn status_of(state: ServiceState) -> ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
         controls_accepted: if state == ServiceState::Running {
-            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::PRESHUTDOWN | ServiceControlAccept::POWER_EVENT
         } else {
             ServiceControlAccept::empty()
         },

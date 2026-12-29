@@ -16,7 +16,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
-use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsDomain, ComputerNameNetBIOS, GetComputerNameExW};
+use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsDomain, ComputerNameNetBIOS, GetComputerNameExW, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -47,6 +47,32 @@ fn computer_name(kind: i32) -> String {
         return String::new();
     }
     OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned()
+}
+
+/// When Windows started, Unix seconds (wall clock minus uptime). Uptime counts
+/// sleep and hibernation, and Fast Startup resumes rather than boots, so this is
+/// the last real boot. The value is kept steady between calls; it moves only
+/// when the wall clock moved by more than a minute (clock set, snapshot restored).
+pub fn boot_time() -> i64 {
+    static BOOT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if now == 0 {
+        return 0;
+    }
+    let uptime = (unsafe { GetTickCount64() } / 1000) as i64;
+    let v = steady_boot(BOOT.load(std::sync::atomic::Ordering::Relaxed), now - uptime);
+    BOOT.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
+}
+
+/// The cached boot time unless a fresh estimate differs by more than a minute;
+/// the estimate itself wobbles by a second between calls.
+pub fn steady_boot(cached: i64, fresh: i64) -> i64 {
+    if cached > 0 && (fresh - cached).abs() <= 60 {
+        cached
+    } else {
+        fresh
+    }
 }
 
 pub fn hostname() -> String {
@@ -380,6 +406,22 @@ pub fn owner_trusted(path: &std::path::Path) -> bool {
         }
         LocalFree(sd as _);
         trusted
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    #[test]
+    fn boot_time_is_in_the_past_and_steady() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let b = super::boot_time();
+        assert!(b > 1_500_000_000 && b <= now, "{b}");
+        assert_eq!(super::boot_time(), b);
+        // One-second wobble is ignored, a jump of the clock is not.
+        assert_eq!(super::steady_boot(1000, 1001), 1000);
+        assert_eq!(super::steady_boot(1000, 940), 1000);
+        assert_eq!(super::steady_boot(1000, 1061), 1061);
+        assert_eq!(super::steady_boot(0, 1001), 1001);
     }
 }
 
