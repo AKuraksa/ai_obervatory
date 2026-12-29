@@ -1,6 +1,7 @@
 mod station;
 
 use super::*;
+use crate::test_support::{listen, serve_local, AUTH};
 use super::delivery::{client, deliver};
 use super::message::Counts;
 use std::time::Duration;
@@ -35,10 +36,13 @@ fn configured(vars: &[(&str,&str)]) -> Config {
 }
 
 fn state(config: Option<Config>) -> crate::Shared {
-    let (db,reader) = crate::connections(":memory:").unwrap();
-    let auth = crate::auth::Config::scripts(&db);
-    Arc::new(crate::AppState { require_station_key:false,tls_install:None,db,reader,notifications:Live::new(config), token:"test-token-1234567890".into(),
-        auth,settings:crate::settings::Live::testing(&[]),agent_dir:Default::default() })
+    state_at(":memory:", config)
+}
+
+fn state_at(path: &str, config: Option<Config>) -> crate::Shared {
+    let mut st = crate::test_support::scripts(path);
+    Arc::get_mut(&mut st).unwrap().notifications = Live::new(config);
+    st
 }
 
 async fn receive(st: &crate::Shared, input: &'static str) {
@@ -54,8 +58,6 @@ async fn queued(st: &crate::Shared) -> i64 {
 }
 
 async fn receiver(stall: bool) -> (String,mpsc::Receiver<Value>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook",listener.local_addr().unwrap());
     let (send,recv) = mpsc::channel(10);
     let app = Router::new().route("/hook",post(move |Json(body): Json<Value>| {
         let tx = send.clone();
@@ -65,8 +67,7 @@ async fn receiver(stall: bool) -> (String,mpsc::Receiver<Value>) {
             StatusCode::ACCEPTED
         }
     }));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
-    (url,recv)
+    (format!("{}/hook", serve_local(app).await), recv)
 }
 
 fn dispatch(st: &crate::Shared, seconds: u64) -> tokio::task::JoinHandle<bool> {
@@ -107,7 +108,7 @@ async fn one_redacted_post_per_opening_survives_resolution() {
     receive(&st,EMPTY).await;
     assert_eq!(queued(&st).await,1);
     assert!(dispatch(&st,3).await.unwrap());
-    let data = timeout(Duration::from_secs(3),messages.recv()).await.unwrap().unwrap();
+    let data = messages.try_recv().unwrap();
     assert_eq!(data["total"],2);
     assert_eq!(data["counts"],json!({"high":1,"medium":1,"low":0,"info":0}));
     assert_eq!(data["hostname"],"LAB");
@@ -117,7 +118,7 @@ async fn one_redacted_post_per_opening_survives_resolution() {
     assert!(!dispatch(&st,3).await.unwrap());
     receive(&st,INPUT).await;
     assert!(dispatch_at(&st,0,3,(crate::now()+61)*1000).await.unwrap());
-    assert_eq!(timeout(Duration::from_secs(3),messages.recv()).await.unwrap().unwrap()["total"],2);
+    assert_eq!(messages.try_recv().unwrap()["total"],2);
     assert_eq!(queued(&st).await,0);
 }
 
@@ -194,7 +195,7 @@ async fn daily_digest_includes_closed_and_reopened_events_and_coverage_once() {
     }
     assert_eq!(queued(&st).await,1);
     assert!(dispatch_at(&st,0,3,at*1000).await.unwrap());
-    let data = timeout(Duration::from_secs(3),messages.recv()).await.unwrap().unwrap();
+    let data = messages.try_recv().unwrap();
     assert_eq!(data["type"],"digest");
     assert_eq!(data["opened"],6);
     assert_eq!(data["resolved"],3);
@@ -206,10 +207,8 @@ async fn daily_digest_includes_closed_and_reopened_events_and_coverage_once() {
 
 #[test]
 fn version_eight_keeps_legacy_payloads_separate_from_channel_queues() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for sql in &db::MIGRATIONS[..8] { c.execute_batch(sql).unwrap(); }
-    c.execute_batch("PRAGMA user_version=8;
-        INSERT INTO webhook_queue(hostname,payload,due,attempts) VALUES('OLD','sensitive',123,2)").unwrap();
+    let mut c = crate::test_support::schema(8);
+    c.execute_batch("INSERT INTO webhook_queue(hostname,payload,due,attempts) VALUES('OLD','sensitive',123,2)").unwrap();
     assert_eq!(db::migrate(&mut c).unwrap(),db::MIGRATIONS.len() as i64);
     let config = configured(&[("AO_SLACK_WEBHOOK_URL","http://127.0.0.1/hook"),
         ("AO_DISCORD_WEBHOOK_URL","http://127.0.0.1/other")]);
@@ -263,8 +262,6 @@ fn privacy_applies_to_every_format_and_to_already_queued_links() {
 
 #[tokio::test]
 async fn five_local_receivers_share_content_and_escape_markup() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = all_channels(&format!("http://{}",listener.local_addr().unwrap()),"users");
     let (send,mut messages) = mpsc::channel(10);
     let handler = move |Json(body): Json<Value>| {
         let tx = send.clone();
@@ -275,13 +272,12 @@ async fn five_local_receivers_share_content_and_escape_markup() {
     };
     let app = Router::new().route("/bot123:secret-token/sendMessage",post(handler.clone()))
         .route("/hook",post(handler));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
-    let st = state(Some(config));
+    let st = state(Some(all_channels(&serve_local(app).await,"users")));
     receive(&st,r#"{"hostname":"lab","findings":[{"code":"x","user":"A<&>","severity":"high"}]}"#).await;
     assert_eq!(queued(&st).await,5);
     for i in 0..5 {
         assert!(dispatch_to(&st,i,3).await.unwrap());
-        let data = timeout(Duration::from_secs(3),messages.recv()).await.unwrap().unwrap();
+        let data = messages.try_recv().unwrap();
         assert!(data.to_string().contains("LAB"));
         match i {
             0 => {
@@ -326,44 +322,38 @@ fn long_messages_split_only_between_complete_escaped_names() {
 
 #[tokio::test]
 async fn authenticated_test_post_and_error_history_never_expose_credentials() {
-    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = all_channels(&format!("http://{}",sink.local_addr().unwrap()),"hosts");
+    let app = Router::new().fallback(|_: Json<Value>| async { (StatusCode::BAD_REQUEST,"token=secret-in-body") });
+    let mut config = all_channels(&serve_local(app).await,"hosts");
     let (url,mut messages) = receiver(false).await;
     config.destinations[4].url = url;
-    let app = Router::new().fallback(|_: Json<Value>| async { (StatusCode::BAD_REQUEST,"token=secret-in-body") });
-    tokio::spawn(async move { axum::serve(sink,app).await.unwrap() });
 
     let st = state(Some(config));
-    let dashboard = crate::dashboard(st.clone()).with_state(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/notifications",listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener,dashboard).await.unwrap() });
+    let base = format!("{}/notifications", listen(&st).await);
     let target = base.clone();
     tokio::task::spawn_blocking(move || {
         let client = client(Duration::from_secs(3));
         let url = &format!("{target}/test");
         assert!(matches!(client.post(url).call(), Err(ureq::Error::Status(401,_))));
-        let auth = "Basic YWRtaW46dGVzdA==";
         let origin = target.strip_suffix("/notifications").unwrap();
         for path in ["/host/LAB/delete", "/host/LAB/unbind", "/finding/1", "/coverage/import", "/notifications/test"] {
             for (key,value) in [("sec-fetch-site","cross-site"), ("sec-fetch-site","same-site"),
                 ("Origin","http://127.0.0.1:1"), ("Origin","null")] {
-                let forged = client.post(&format!("{origin}{path}")).set("Authorization",auth).set(key,value);
+                let forged = client.post(&format!("{origin}{path}")).set("Authorization",AUTH).set(key,value);
                 assert!(matches!(forged.call(), Err(ureq::Error::Status(403,_))), "{path} {value}");
             }
         }
-        let page = client.get(&target).set("Authorization",auth).call().unwrap().into_string().unwrap();
+        let page = client.get(&target).set("Authorization",AUTH).call().unwrap().into_string().unwrap();
         assert!(page.contains("Odeslat zkušební zprávu") && page.contains("Počty a stanice"));
-        let response = client.post(url).set("Authorization",auth).set("Origin",origin).call().unwrap();
+        let response = client.post(url).set("Authorization",AUTH).set("Origin",origin).call().unwrap();
         assert_eq!(response.status(),303);
     }).await.unwrap();
     assert_eq!(queued(&st).await,5);
     for i in 0..5 { assert!(dispatch_to(&st,i,3).await.unwrap()); }
-    let test = timeout(Duration::from_secs(3),messages.recv()).await.unwrap().unwrap();
+    let test = messages.try_recv().unwrap();
     assert_eq!(test["type"],"test");
     assert_eq!(queued(&st).await,4);
     let html = tokio::task::spawn_blocking(move ||
-        client(Duration::from_secs(3)).get(&base).set("Authorization","Basic YWRtaW46dGVzdA==")
+        client(Duration::from_secs(3)).get(&base).set("Authorization",AUTH)
             .call().unwrap().into_string().unwrap()).await.unwrap();
     assert!(html.contains("bot…:***") && html.contains("HTTP 400") && html.contains("Poslední doručení"));
     for secret in ["secret","-412345678","/hook","127.0.0.1","sendMessage"] {
@@ -374,8 +364,6 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
 #[tokio::test]
 async fn retry_resumes_after_last_confirmed_part() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = all_channels(&format!("http://{}",listener.local_addr().unwrap()),"users");
     let (send,mut messages) = mpsc::channel(10);
     let count = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route("/bot123:secret-token/sendMessage",post(move |Json(body): Json<Value>| {
@@ -386,8 +374,7 @@ async fn retry_resumes_after_last_confirmed_part() {
             Json(json!({"ok":n != 1}))
         }
     }));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
-    let st = state(Some(config));
+    let st = state(Some(all_channels(&serve_local(app).await,"users")));
     let users = (0..50).map(|i| format!("name{i:03}{}", "x".repeat(90))).collect();
     let alert = Alert { counts: [0,0,0,50], users, include_host:true, ..Default::default() };
     alert.enqueue(&*st.db.lock().await,st.notifications.get().as_deref().unwrap(),"LAB",crate::now()).unwrap();
@@ -505,8 +492,7 @@ async fn pending_stop_survives_restart_and_fires_once_at_the_original_deadline()
         db::ingest_with_notifications(&mut c,&stopped,"127.0.0.1",T0,false,Some(&config)).unwrap();
     }
     for restart in 0..2 {
-        let mut st = state(Some(config.clone()));
-        Arc::get_mut(&mut st).unwrap().db = Arc::new(tokio::sync::Mutex::new(db::open(path.to_str().unwrap()).unwrap()));
+        let st = state_at(path.to_str().unwrap(), Some(config.clone()));
         if restart == 0 {
             assert_eq!(queued(&st).await,0);
             assert!(!attempt(&st,T0+599).await);
@@ -636,8 +622,7 @@ async fn counts_preserve_catalog_names_severity_and_unknown_codes_across_restart
     {
         let mut cfg = config;
         cfg.batch = 90;
-        let mut st = state(Some(cfg));
-        Arc::get_mut(&mut st).unwrap().db = Arc::new(tokio::sync::Mutex::new(db::open(path.to_str().unwrap()).unwrap()));
+        let st = state_at(path.to_str().unwrap(), Some(cfg));
         insert(&st,&serde_json::from_str(INPUT).unwrap(),T0+29).await;
         assert_eq!(queued(&st).await,1);
         assert!(!attempt(&st,T0+29).await);
@@ -661,15 +646,13 @@ async fn counts_preserve_catalog_names_severity_and_unknown_codes_across_restart
 
 #[tokio::test]
 async fn only_permanent_errors_count_towards_three_and_release_the_channel() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook",listener.local_addr().unwrap());
-    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
     let codes = Arc::new(std::sync::Mutex::new([400,408,429,400,403,204].into_iter()));
     let app = Router::new().route("/hook",post(move |_: Json<Value>| {
         let code = codes.lock().unwrap().next().unwrap();
         async move { StatusCode::from_u16(code).unwrap() }
     }));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    let url = format!("{}/hook", serve_local(app).await);
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
     insert(&st,&report("FIRST"),T0).await;
     insert(&st,&report("SECOND"),T0+1).await;
     for offset in [0,5,35,155] {
@@ -689,9 +672,6 @@ async fn only_permanent_errors_count_towards_three_and_release_the_channel() {
 #[tokio::test]
 async fn two_minute_outage_preserves_fifo_and_rate_limit() {
     use std::sync::atomic::{AtomicBool,Ordering};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook",listener.local_addr().unwrap());
-    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
     let online = Arc::new(AtomicBool::new(false));
     let ready = online.clone();
     let (tx,mut rx) = mpsc::channel(10);
@@ -703,7 +683,8 @@ async fn two_minute_outage_preserves_fifo_and_rate_limit() {
             if ok { StatusCode::NO_CONTENT } else { StatusCode::SERVICE_UNAVAILABLE }
         }
     }));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    let url = format!("{}/hook", serve_local(app).await);
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
     insert(&st,&report("FIRST"),T0).await;
     insert(&st,&report("SECOND"),T0+1).await;
     for offset in [0,5,35] {
@@ -724,15 +705,12 @@ async fn two_minute_outage_preserves_fifo_and_rate_limit() {
 
 #[tokio::test]
 async fn retry_after_header_and_telegram_parameter_delay_the_whole_channel() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}",listener.local_addr().unwrap());
-    let st = state(Some(all_channels(&base,"hosts")));
     let app = Router::new()
         .route("/hook",post(|_: Json<Value>| async { (StatusCode::TOO_MANY_REQUESTS,[("retry-after","41")]) }))
         .route("/bot123:secret-token/sendMessage",post(|_: Json<Value>| async {
             (StatusCode::TOO_MANY_REQUESTS,Json(json!({"ok":false,"parameters":{"retry_after":73}})))
         }));
-    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    let st = state(Some(all_channels(&serve_local(app).await,"hosts")));
     insert(&st,&report("LAB"),T0).await;
     for (index,delay) in [(0,73),(1,41)] {
         let due = T0+60;
@@ -770,10 +748,8 @@ async fn expired_messages_are_counted_once_even_when_backoff_has_not_finished() 
 
 #[test]
 fn version_nine_preserves_existing_retries_and_uses_original_time_for_expiry() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for sql in &db::MIGRATIONS[..9] { c.execute_batch(sql).unwrap(); }
-    c.execute_batch(r#"PRAGMA user_version=9;
-        INSERT INTO webhook_queue(hostname,payload,due,channel,attempts) VALUES
+    let mut c = crate::test_support::schema(9);
+    c.execute_batch(r#"INSERT INTO webhook_queue(hostname,payload,due,channel,attempts) VALUES
         ('LAB','{"type":"findings","at":100,"total":1,"counts":{"high":1,"low":0,"medium":0,"info":0}}',135,'JSON',2);
         INSERT INTO notification_status(channel,delivered_at) VALUES ('JSON',90)"#).unwrap();
     db::migrate(&mut c).unwrap();

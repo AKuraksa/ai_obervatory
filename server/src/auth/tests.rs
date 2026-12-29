@@ -1,20 +1,12 @@
 mod ad;
 use super::*;
+use crate::test_support::expect;
 use std::sync::Arc;
 
 struct Client {
     base: String,
     agent: ureq::Agent,
     db: crate::Database,
-}
-
-fn expect(result: std::result::Result<ureq::Response, ureq::Error>, status: u16) -> ureq::Response {
-    let resp = match result {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(e) => panic!("request failed: {e}"),
-    };
-    assert_eq!(resp.status(), status, "{}", resp.get_url());
-    resp
 }
 
 impl Client {
@@ -99,7 +91,7 @@ async fn with_options(
     http_login: bool,
     test: impl FnOnce(Client) + Send + 'static,
 ) {
-    let mut st = crate::downloads::state(std::path::Path::new("."), ":memory:");
+    let mut st = crate::test_support::state(std::path::Path::new("."), ":memory:");
     Arc::get_mut(&mut st).unwrap().auth = Config::testing(directory, false, basic, http_login);
     let db = st.db.clone();
     {
@@ -108,18 +100,11 @@ async fn with_options(
         let data = r#"{"hostname":"LAB","installs":[{"name":"Demo","tool":"demo","user":"Alice"}]}"#;
         crate::db::ingest(&mut c, &serde_json::from_str(data).unwrap(), "127.0.0.1", now()).unwrap();
     }
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", socket.local_addr().unwrap());
-    let app = crate::routes(st, false, true).into_make_service_with_connect_info::<SocketAddr>();
-    let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(10))
-        .build();
+    let base = crate::test_support::listen(&st).await;
+    let agent = crate::test_support::http_client();
     tokio::task::spawn_blocking(move || test(Client { base, agent, db }))
         .await
         .unwrap();
-    task.abort();
 }
 
 #[tokio::test]
@@ -384,11 +369,8 @@ async fn csrf_limits_and_failed_audit_roll_back_changes() {
 
 #[test]
 fn upgrade_existing_database_bootstraps_once_and_cleanup_keeps_accounts() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for migration in &crate::db::MIGRATIONS[..14] {
-        c.execute_batch(migration).unwrap();
-    }
-    c.execute_batch("PRAGMA user_version=14; INSERT INTO hosts(hostname,first_seen,last_seen) VALUES('KEEP',1,2)")
+    let mut c = crate::test_support::schema(14);
+    c.execute_batch("INSERT INTO hosts(hostname,first_seen,last_seen) VALUES('KEEP',1,2)")
         .unwrap();
     crate::db::migrate(&mut c).unwrap();
     assert!(bootstrap(&mut c, "admin", "").is_err());
