@@ -370,7 +370,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cmdline_redaction() {
+    fn redaction() {
         let r = redact_cmdline(r#"pwsh -Command "$env:OPENAI_API_KEY='sk-proj-abcdefghijklmnop'; codex --api-key k123456 --model o3""#);
         assert!(!r.contains("sk-proj") && !r.contains("k123456"), "{r}");
         assert!(r.contains("--model o3"), "{r}");
@@ -378,30 +378,25 @@ mod tests {
         assert_eq!(redact_cmdline("ping -n 1 127.0.0.1"), "ping -n 1 127.0.0.1");
         assert_eq!(redact_cmdline(r"C:\Windows\arp.exe -a"), r"C:\Windows\arp.exe -a");
         assert_eq!(redact_cmdline("tool eyJ2ZXJzaW9uIjo1LCJvZmZsaW5l"), "tool ***");
+        let args: Vec<String> = ["--api-key", "abc", "--token=xyz", "sk-ant-api03-aaaaaaaaaaaaaaaa", "C:\\data", "https://u:p@h.example/x?key=1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(redact_args(&args), vec!["--api-key", "***", "--token=***", "***", "C:\\data", "https://h.example/x"]);
     }
 
     #[test]
-    fn word_matching() {
+    fn command_tags() {
         assert!(contains_word("c:\\windows\\system32\\ping.exe 10.0.0.1", "ping"));
         assert!(!contains_word("git mapping", "ping"));
         assert!(contains_word("nmap -sn 192.168.1.0/24", "nmap"));
-    }
-
-    #[test]
-    fn scan_is_high() {
-        let (tags, sev) = tag_command("nmap.exe", "nmap -sn 10.0.0.0/24");
-        assert!(tags.contains(&"network-scan".to_string()));
-        assert_eq!(sev, Severity::High);
-        let (tags, sev) = tag_command("powershell.exe", "powershell -c \"1..254 | % { Test-Connection 10.0.0.$_ -Count 1 }\"");
-        assert!(tags.contains(&"network-scan".to_string()));
-        assert_eq!(sev, Severity::High);
-    }
-
-    #[test]
-    fn ordinary_git_is_quiet() {
-        let (tags, sev) = tag_command("git.exe", "git status --porcelain");
-        assert!(tags.is_empty());
-        assert_eq!(sev, Severity::Info);
+        for (process, cmd) in [("nmap.exe", "nmap -sn 10.0.0.0/24"), ("powershell.exe", "powershell -c \"1..254 | % { Test-Connection 10.0.0.$_ -Count 1 }\"")] {
+            let (tags, sev) = tag_command(process, cmd);
+            assert!(tags.contains(&"network-scan".to_string()), "{cmd}");
+            assert_eq!(sev, Severity::High, "{cmd}");
+        }
+        // Ordinary git is quiet.
+        assert_eq!(tag_command("git.exe", "git status --porcelain"), (vec![], Severity::Info));
     }
 
     #[test]
@@ -417,16 +412,6 @@ mod tests {
         assert!(dangerous_flags("cline --auto-approve false \"fix\"").is_none());
         assert!(dangerous_flags("cline --auto-approve=false").is_none());
         assert!(dangerous_flags("tool --allow-allowlist").is_none());
-    }
-
-    #[test]
-    fn redaction() {
-        let args: Vec<String> = ["--api-key", "abc", "--token=xyz", "sk-ant-api03-aaaaaaaaaaaaaaaa", "C:\\data", "https://u:p@h.example/x?key=1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let r = redact_args(&args);
-        assert_eq!(r, vec!["--api-key", "***", "--token=***", "***", "C:\\data", "https://h.example/x"]);
     }
 
     #[test]

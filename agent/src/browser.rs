@@ -194,13 +194,10 @@ mod tests {
     }
 
     #[test]
-    fn clean_station_without_browsers_reports_nothing() {
+    fn without_policy_nothing_or_information_only() {
+        // A clean station without browsers reports nothing.
         assert!(evaluate(false, false, &Values::new(), &[]).is_empty());
         assert!(evaluate(true, false, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]).is_empty());
-    }
-
-    #[test]
-    fn installed_browser_without_policy_is_information_only() {
         let edge = evaluate(false, true, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]);
         assert_eq!(codes(&edge), vec![("edge.copilot-enabled", None)]);
         assert_eq!(edge[0].title, "Copilot v Edge povolen, politika nenastavena");
@@ -223,6 +220,10 @@ mod tests {
         // Explicitly allowed is not "not configured".
         let f = evaluate(true, true, &vals(&[("GeminiSettings", 0)]), &[]);
         assert_eq!(f[0].title, "Gemini v Chrome povolen politikou");
+        // A policy is shown even without the browser installed.
+        let f = evaluate(false, false, &vals(&[("HubsSidebarEnabled", 0)]), &[]);
+        assert_eq!(codes(&f), vec![("edge.copilot-enabled", None)]);
+        assert!(f[0].detail.contains("HubsSidebarEnabled=0"));
     }
 
     #[test]
@@ -240,12 +241,5 @@ mod tests {
         let f = evaluate(true, true, &vals(&[("GeminiSettings", 0)]), &users);
         assert_eq!(codes(&f), vec![("chrome.gemini-enabled", None), ("chrome.gemini-enabled", Some("FIRMA\\jan"))]);
         assert!(f[1].detail.contains("GeminiSettings=0 (HKLM)"), "{}", f[1].detail);
-    }
-
-    #[test]
-    fn policy_without_installed_browser_is_still_shown() {
-        let f = evaluate(false, false, &vals(&[("HubsSidebarEnabled", 0)]), &[]);
-        assert_eq!(codes(&f), vec![("edge.copilot-enabled", None)]);
-        assert!(f[0].detail.contains("HubsSidebarEnabled=0"));
     }
 }

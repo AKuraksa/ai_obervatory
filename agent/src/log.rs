@@ -67,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn new_log_starts_with_bom_once() {
+    fn bom_only_in_new_or_rotated_log() {
         let p = tmp("new");
         append(&p, "1 služba spuštěna\n", MAX_LOG).unwrap();
         append(&p, "2 report odeslán\n", MAX_LOG).unwrap();
@@ -75,18 +75,12 @@ mod tests {
         assert!(bytes.starts_with(BOM));
         assert_eq!(bytes.windows(3).filter(|w| *w == BOM).count(), 1);
         assert_eq!(std::str::from_utf8(&bytes[3..]).unwrap(), "1 služba spuštěna\n2 report odeslán\n");
-    }
-
-    #[test]
-    fn existing_log_is_kept_as_it_is() {
+        // An existing log without a BOM is kept as it is.
         let p = tmp("old");
         std::fs::write(&p, "1 starý záznam\n").unwrap();
         append(&p, "2 nový\n", MAX_LOG).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "1 starý záznam\n2 nový\n");
-    }
-
-    #[test]
-    fn rotated_log_gets_bom() {
+        // A rotated log starts again with a BOM.
         let p = tmp("rotate");
         std::fs::write(&p, "x".repeat(64)).unwrap();
         append(&p, "po rotaci\n", 32).unwrap();

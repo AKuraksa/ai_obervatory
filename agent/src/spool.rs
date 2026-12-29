@@ -246,6 +246,8 @@ mod tests {
     #[test]
     fn roundtrip_keeps_both_batches_and_id() {
         let path = tmp("roundtrip");
+        // A temp file left by an interrupted save does not block the next one.
+        std::fs::write(path.with_extension("json.tmp"), b"garbage").unwrap();
         save(&path, &sample()).unwrap();
         let back = load(&path);
         let u = back.unsent.unwrap();
@@ -256,11 +258,7 @@ mod tests {
         assert_eq!(back.current.usage[0].seconds, 120);
         assert_eq!(back.current.web[0].samples, 3);
         assert!(!path.with_extension("json.tmp").exists());
-    }
-
-    #[test]
-    fn unsent_batch_without_id_gets_one() {
-        let path = tmp("noid");
+        // An unsent batch without an id gets one.
         let mut s = sample();
         s.unsent.as_mut().unwrap().id.clear();
         save(&path, &s).unwrap();
@@ -275,35 +273,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_state_leaves_no_file() {
+    fn missing_empty_corrupt_or_old_file_is_empty() {
         let path = tmp("empty");
+        assert!(load(&path).is_empty());
+        // An empty state removes the file.
         save(&path, &sample()).unwrap();
         save(&path, &Spool::default()).unwrap();
         assert!(!path.exists());
-        assert!(load(&path).is_empty());
-    }
-
-    #[test]
-    fn missing_file_is_empty() {
-        assert!(load(&tmp("missing")).is_empty());
-    }
-
-    #[test]
-    fn corrupt_or_old_file_is_ignored_and_removed() {
-        let path = tmp("corrupt");
+        // A corrupt file is ignored and removed, an old format is ignored.
         std::fs::write(&path, b"{not json").unwrap();
         assert!(load(&path).is_empty());
         assert!(!path.exists());
         std::fs::write(&path, br#"{"format":1,"dropped":5}"#).unwrap();
         assert!(load(&path).is_empty());
-    }
-
-    #[test]
-    fn leftover_temp_file_does_not_block_save() {
-        let path = tmp("leftover");
-        std::fs::write(path.with_extension("json.tmp"), b"garbage").unwrap();
-        save(&path, &sample()).unwrap();
-        assert_eq!(load(&path).current.activity.len(), 1);
     }
 
     #[test]

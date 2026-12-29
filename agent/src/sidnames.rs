@@ -120,10 +120,7 @@ mod tests {
         assert!(!second.contains_key("S-gone"));
         // Each SID was looked up once: a failure is not retried within the hour.
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn no_sids_returns_immediately() {
+        // No SIDs return at once.
         let started = Instant::now();
         assert!(Cache::default().resolve(&[], Duration::from_secs(5), |_| None).is_empty());
         assert!(started.elapsed() < Duration::from_millis(50));

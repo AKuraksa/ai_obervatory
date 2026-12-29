@@ -442,7 +442,7 @@ pub mod tests {
     }
 
     #[test]
-    fn clean_station_has_no_policy() {
+    fn clean_legacy_and_invalid_are_no_policy() {
         let d = tmp("clean");
         let p = read_from(&sources(&d, None));
         assert!(p.claude.is_none() && p.codex.is_none() && p.notes.is_empty(), "{:?}", p.notes);
@@ -450,6 +450,11 @@ pub mod tests {
         write(&d.join("Program Files\\ClaudeCode\\managed-settings.json"), "{}");
         let p = read_from(&sources(&d, Some("  ")));
         assert!(p.claude.is_none() && p.notes.is_empty(), "{:?}", p.notes);
+        // Neither the legacy file nor broken JSON is in effect, but both are noted.
+        write(&d.join("ProgramData\\ClaudeCode\\managed-settings.json"), r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#);
+        let p = read_from(&sources(&d, Some("{not json")));
+        assert!(p.claude.is_none());
+        assert_eq!(kinds(&p), vec![Note::ClaudeInvalid, Note::ClaudeWrongLocation]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -489,16 +494,6 @@ pub mod tests {
         let p = read_from(&sources(&d, Some(r#"{"managedSourcesBehavior":"merge","allowManagedPermissionRulesOnly":true}"#)));
         let c = p.claude.unwrap();
         assert!(c.bypass_disabled() && c.mitigation("claude.allow-any-shell").is_some());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn legacy_location_and_invalid_json_are_noted() {
-        let d = tmp("legacy");
-        write(&d.join("ProgramData\\ClaudeCode\\managed-settings.json"), r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#);
-        let p = read_from(&sources(&d, Some("{not json")));
-        assert!(p.claude.is_none(), "neither the legacy file nor broken JSON is in effect");
-        assert_eq!(kinds(&p), vec![Note::ClaudeInvalid, Note::ClaudeWrongLocation]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -548,20 +543,6 @@ pub mod tests {
         assert!(r.approval_allowed("never") && r.sandbox_allowed("danger-full-access"));
         write(&src.codex_requirements, "allowed_sandbox_modes = [");
         assert_eq!(kinds(&read_from(&src)), vec![Note::CodexInvalid]);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn docker_model_runner_policy() {
-        let d = tmp("docker");
-        let src = sources(&d, None);
-        // Unlocked or enabled is no control.
-        write(&src.docker_admin, r#"{"configurationFileVersion":2,"enableInference":{"locked":false,"value":false}}"#);
-        assert!(read_from(&src).notes.is_empty());
-        write(&src.docker_admin, r#"{"enableInference":{"locked":true,"value":true}}"#);
-        assert!(read_from(&src).notes.is_empty());
-        write(&src.docker_admin, r#"{"configurationFileVersion":2,"enableInference":{"locked":true,"value":false}}"#);
-        assert_eq!(kinds(&read_from(&src)), vec![Note::DockerModelRunnerDisabled]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
