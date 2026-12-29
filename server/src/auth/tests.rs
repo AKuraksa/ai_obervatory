@@ -52,6 +52,18 @@ impl Client {
         pair.to_owned()
     }
 
+    fn stale_basic(&self, path: &str, cookie: &str, status: u16) -> ureq::Response {
+        let encoded = STANDARD.encode("admin:old-shared-password");
+        expect(
+            self.agent
+                .get(&format!("{}{path}", self.base))
+                .set("Cookie", cookie)
+                .set("Authorization", &format!("Basic {encoded}"))
+                .call(),
+            status,
+        )
+    }
+
     fn script(&self, name: &str, password: &str, status: u16) {
         let encoded = STANDARD.encode(format!("{name}:{password}"));
         let r = expect(
@@ -121,7 +133,9 @@ async fn login_cookie_slides_expires_and_cannot_be_replayed_after_logout() {
             .into_string()
             .unwrap()
             .contains("current-password"));
-        client.script("root", "first-password", 401);
+        // Without AO_BASIC_AUTH a Basic header (e.g. remembered by the browser
+        // from an older version) is ignored: the request goes to the form.
+        client.script("root", "first-password", 303);
         let start = std::time::Instant::now();
         let wrong = client.post("/login", "", "username=root&password=bad-secret", 401);
         assert!(start.elapsed() >= Duration::from_millis(240));
@@ -425,6 +439,17 @@ async fn without_the_switch_the_login_page_has_no_plain_warning() {
     with_server(false, |client| {
         let page = client.get("/login", "", 200).into_string().unwrap();
         assert!(!page.contains("Nešifrované přihlášení"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remembered_basic_credentials_do_not_block_the_sign_in_form() {
+    with_server(false, |client| {
+        // The browser still sends Basic from the old shared password.
+        assert_eq!(client.stale_basic("/", "", 303).header("Location"), Some("/login"));
+        let cookie = client.login("root", "first-password", "/");
+        assert!(client.stale_basic("/hosts", &cookie, 200).into_string().unwrap().contains("LAB"));
     })
     .await;
 }

@@ -834,10 +834,10 @@ async fn authorize(
         if path == "/login" {
             return Ok(Access::Login);
         }
-        if let Some(value) = headers.get(header::AUTHORIZATION) {
-            if !st.auth.basic {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
+        // Browsers keep Basic credentials from the dashboard before WP-15 and
+        // send them with every request. Without AO_BASIC_AUTH the header is
+        // ignored, so the sign-in form and its cookie still work.
+        if let Some(value) = headers.get(header::AUTHORIZATION).filter(|_| st.auth.basic) {
             let login = value.to_str().ok().and_then(basic).ok_or(StatusCode::UNAUTHORIZED)?;
             authenticate(&st, ip, login, Mode::Basic).await?.0
         } else {
