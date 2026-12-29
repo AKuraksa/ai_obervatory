@@ -143,6 +143,56 @@ textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius
   .results td,.results th {padding-inline:10px}
 }
 
+.overview>.heading {margin:0}
+.overview-filters {margin:2px 0 8px}
+.overview-filters summary {width:fit-content}
+.totals {display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); background:white;
+  border:1px solid var(--line); border-radius:10px}
+.totals>* {padding:10px 15px 12px; border-inline-start:1px solid var(--line)}
+.totals a:first-child {border:0}
+.totals a:hover {background:#f4faf9}
+.totals .v {font-size:24px; line-height:1.35}
+.totals .l {font-size:13px; line-height:1.35}
+.totals .high .v {color:var(--red)}
+.overview .grid2 {gap:16px}
+.overview .grid2>div {min-width:0}
+.overview .grid2 h2,.attention .heading {margin:20px 0 9px; font-size:17px}
+.overview .attention h2 {margin:0}
+.attention .heading a {font-size:14px; font-weight:600; line-height:26px}
+.overview :is(th,td) {padding:7px 12px; min-width:0}
+.overview :is(th,td) a {line-height:1.4}
+.overview th a {line-height:24px}
+.attention :is(th,td):first-child {width:1%; padding-right:2px}
+.attention :is(th,td):last-child {width:26%}
+.attention small {display:block; color:var(--muted); font-size:12px; margin-top:1px}
+.attention small a {color:inherit; font-weight:400}
+.attention code {white-space:pre-wrap}
+.attention summary {padding:0}
+.overview .pager {padding:0 12px; font-size:13px; gap:12px}
+.overview .empty {padding:14px}
+.graphs {margin-top:20px; border-top:1px solid var(--line)}
+.graphs p {font-size:14px; margin:12px 0 0}
+.graphs .chart svg {max-width:560px; min-width:min(100%,480px)}
+.graphs .chart {padding:4px}
+@media(max-width:1050px) {
+  .totals {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .totals>:nth-child(4) {border-inline-start:0}
+  .totals>:nth-child(n+4) {border-top:1px solid var(--line)}
+}
+@media(max-width:940px) {
+  .overview .grid2 {gap:0}
+}
+@media(max-width:620px) {
+  .totals>* {padding:8px}
+  .totals .v {font-size:20px}
+  .totals .l {font-size:12px}
+  .attention .heading {gap:6px}
+  .overview :is(th,td) {padding:7px}
+  .overview .attention :is(th,td):last-child {width:28%}
+  .overview .attention table {font-size:13px}
+  .overview .notice {padding:4px 8px}
+}
+
 .report {max-width:820px; margin:auto; font-size:15px; line-height:1.4}
 .report section {background:white; padding:5%; margin-bottom:22px; border:1px solid var(--line)}
 .report .folio,.report .metrics {display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}

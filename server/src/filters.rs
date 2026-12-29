@@ -100,7 +100,7 @@ pub struct View {
     desc: bool,
     page: i64,
     path: String,
-    overview: bool,
+    pub overview: bool,
 }
 
 impl View {
@@ -195,7 +195,7 @@ impl View {
         c.query_row(&format!("{} {sql}", self.filters()), self.bind(), |r| r.get(0)).unwrap_or(0)
     }
 
-    fn base(&self, min: i64) -> String {
+    pub fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
@@ -206,6 +206,14 @@ impl View {
             let _ = write!(s, "&amp;name={}", enc(&self.account));
         }
         s
+    }
+
+    pub fn current_filters(&self) -> String {
+        self.base(self.min)
+    }
+
+    pub fn page_size(&self) -> i64 {
+        if self.overview { 5 } else { PAGE_SIZE }
     }
 
     pub fn panel(&self, c: &Connection) -> String {
@@ -254,6 +262,15 @@ impl View {
         }
         s.push_str("</form>");
         s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U vyřešených nálezů rozhoduje čas zmizení. Bez omezení období ukazujeme zmizení za 30 dní. U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost se vztahuje na rizika a příkazy.</details>"#);
+        if self.overview {
+            let custom = self.days != 0 || !self.tool.is_empty() || !self.ou.is_empty() || !self.text.is_empty() || self.min != 2;
+            let (open, title) = if custom {
+                (" open", "Upravit filtry")
+            } else {
+                ("", "Filtry · celé období · rizika a příkazy od střední závažnosti")
+            };
+            return format!(r#"<details class="overview-filters"{open}><summary>{title}</summary>{s}</details>"#);
+        }
         s
     }
 
@@ -282,12 +299,12 @@ impl View {
         }
         let mut read = || -> rusqlite::Result<_> {
             let mut st = c.prepare(&format!("{} {sql} ORDER BY {order} LIMIT ? OFFSET ?", self.filters()))?;
-            let limit = PAGE_SIZE + 1;
-            let offset = (page - 1) * PAGE_SIZE;
+            let limit = self.page_size() + 1;
+            let offset = (page - 1) * self.page_size();
             let paging: [&dyn ToSql; 2] = [&limit, &offset];
             let mut rows = st.query(params_from_iter(self.bind().into_iter().chain(paging)))?;
             let mut body = String::new();
-            for _ in 0..PAGE_SIZE {
+            for _ in 0..self.page_size() {
                 let Some(row) = rows.next()? else { break };
                 render(row, &mut body)?;
             }
