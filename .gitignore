@@ -19,6 +19,8 @@
 !/*/src/**/
 !/*/src/**/*.rs
 !/server/src/dashboard.css
+!/agent/src/testdata/*.der
+!/agent/src/testdata/README.md
 !/deploy/debian/
 !/deploy/gpo/
 !/deploy/debian/*.sh

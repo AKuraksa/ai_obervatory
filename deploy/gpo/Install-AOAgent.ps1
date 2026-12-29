@@ -6,11 +6,17 @@
 # and every hour. A new ao-agent.exe on the share then reaches the stations
 # within an hour, without a reboot and without reinstalling. An identical
 # binary changes nothing. -NoTask skips the task.
+#
+# -Pin stores the SHA-256 fingerprint of the server certificate (ServerCertSha256)
+# for an https:// server; it can also be set by Group Policy Preferences.
+# The station key is created once by the agent and kept on every later run.
 [CmdletBinding()]
 param(
     [string]$Share,
-    [ValidatePattern('^http://[a-zA-Z0-9._-]+(:[0-9]+)?/?$')]
+    [ValidatePattern('^https?://[a-zA-Z0-9._-]+(:[0-9]+)?/?$')]
     [string]$Server,
+    [ValidatePattern('^[0-9A-Fa-f: ]{64,95}$')]
+    [string]$Pin,
     [switch]$NoTask
 )
 $ErrorActionPreference = 'Stop'
@@ -28,13 +34,15 @@ $tmp = Join-Path $env:TEMP ("ao-agent-" + [guid]::NewGuid().ToString('N') + '.ex
 $oldToken = $env:AO_TOKEN
 try {
     Copy-Item -LiteralPath $src -Destination $tmp
+    $extra = @()
+    if ($Pin) { $extra = @('--pin', ($Pin -replace '[: ]', '')) }
     if ($Server) {
         $secret = Read-Host 'Token ze serveru' -AsSecureString
         if ($secret.Length -lt 16) { throw 'Token musí mít alespoň 16 znaků.' }
         $env:AO_TOKEN = [Net.NetworkCredential]::new('', $secret).Password
-        & $tmp install --server $Server
+        & $tmp install --server $Server @extra
     } else {
-        & $tmp install
+        & $tmp install @extra
     }
     if ($LASTEXITCODE -ne 0) { throw "Instalace agenta selhala s kódem $LASTEXITCODE." }
 } finally {
@@ -50,6 +58,7 @@ if ($isSystem -and !$Server -and !$NoTask) {
     $taskPath = '\AI Observatory\'
     $taskName = 'Update'
     $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -Share `"$Share`""
+    if ($Pin) { $arguments += " -Pin $($Pin -replace '[: ]', '')" }
     $existing = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue
     $current = if ($existing) { ($existing.Actions | Select-Object -First 1).Arguments } else { $null }
     if ($current -ne $arguments) {

@@ -15,12 +15,14 @@ mod etw;
 mod inventory;
 #[macro_use]
 mod log;
+mod net;
 mod policy;
 mod procwatch;
 mod rules;
 mod service;
 mod sidnames;
 mod spool;
+mod stationkey;
 mod status;
 mod watch;
 mod win;
@@ -127,18 +129,28 @@ pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
         return Err("není nastaven server (ServerUrl)".into());
     }
     let url = format!("{}/api/v1/report", cfg.server.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .redirects(0)
-        .build();
-    match agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token)).send_json(report) {
+    let client = net::Client::new(cfg, Duration::from_secs(10), Duration::from_secs(30))?;
+    let mut req = client.agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token));
+    // Without a key (older install, or `send` run without admin rights) the server sees an agent "bez klíče".
+    if let Some(k) = &cfg.station_key {
+        req = req.set(proto::station::HEADER, k.wire());
+    }
+    match req.send_json(report) {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
+            let body = net::scrub(&resp.into_string().unwrap_or_default(), cfg);
             Err(format!("server vrátil {code}: {}", body.chars().take(200).collect::<String>()))
         }
-        Err(e) => Err(format!("spojení se serverem {url}: {e}")),
+        Err(e) => Err(net::scrub(&client.explain(&url, &e), cfg)),
+    }
+}
+
+/// Make sure the station has its key; logs only the fingerprint.
+fn ensure_station_key() {
+    match stationkey::ensure(&stationkey::Store::machine()) {
+        Ok((k, true)) => log!("klíč stanice vygenerován, {k}"),
+        Ok((_, false)) => {}
+        Err(e) => log!("{e}; hlášení odejdou bez klíče stanice"),
     }
 }
 
@@ -188,6 +200,8 @@ pub struct LoopOpts {
     pub extra_gap: Duration,
     pub config: Box<dyn Fn() -> Config + Send>,
     pub build: BuildFn,
+    /// Create the station key in HKLM when it is missing (service and `run`).
+    pub station_key: bool,
 }
 
 impl LoopOpts {
@@ -208,6 +222,7 @@ impl LoopOpts {
             extra_gap: EXTRA_GAP,
             config: Box::new(Config::load),
             build: Arc::new(full_report),
+            station_key: true,
         }
     }
 }
@@ -386,6 +401,9 @@ fn lock(m: &Mutex<Collected>) -> Option<std::sync::MutexGuard<'_, Collected>> {
 /// `STOP_BUDGET` of `stop` being set, also while a delivery is in flight;
 /// undelivered events go to the spool.
 pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
+    if opts.station_key {
+        ensure_station_key();
+    }
     let collected = Arc::new(Mutex::new(Collected::default()));
     let mut state = State { collected: collected.clone(), web: HashMap::new(), since: now(), unsent: None };
 
@@ -627,27 +645,68 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
 }
 
 /// Ask the server's public /health endpoint for its version (no token involved).
-fn server_health(server: &str) -> Result<String, String> {
-    let url = format!("{}/health", server.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(0).build();
-    let body = agent.get(&url).call().map_err(|e| format!("{e}"))?.into_string().map_err(|e| e.to_string())?;
+/// Uses the same TLS settings as the reports, so a wrong pin shows here too.
+fn server_health(cfg: &Config) -> Result<String, String> {
+    let url = format!("{}/health", cfg.server.trim_end_matches('/'));
+    let client = net::Client::new(cfg, Duration::from_secs(5), Duration::from_secs(5))?;
+    let body = client.agent.get(&url).call().map_err(|e| client.explain(&url, &e))?.into_string().map_err(|e| e.to_string())?;
     Ok(serde_json::from_str::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string))
         .unwrap_or_else(|| "odpovídá (starší server bez verze)".into()))
 }
 
+/// The station key line of `ao-agent status`: never the key, only its fingerprint.
+fn station_key_line(found: &stationkey::Found) -> String {
+    match found {
+        stationkey::Found::Key(k) => format!("nastaven, {k}"),
+        stationkey::Found::Missing => "chybí (vytvoří ho služba nebo `ao-agent install`)".into(),
+        stationkey::Found::Invalid => "neplatný (služba vytvoří nový, na serveru pak zrušte vazbu stanice)".into(),
+        stationkey::Found::Denied => "nelze přečíst (spusťte jako správce)".into(),
+    }
+}
+
+/// Lines and problems about the connection settings, without contacting the server.
+fn connection_lines(cfg: &Config, found: &stationkey::Found) -> (Vec<String>, Vec<&'static str>, Vec<&'static str>) {
+    let mut lines = Vec::new();
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    lines.push(format!("  server:        {}", if cfg.server.is_empty() { "(nenastaven)" } else { &cfg.server }));
+    lines.push(format!("  token:         {}", if cfg.token.is_empty() { "(nenastaven)" } else { "nastaven" }));
+    lines.push(format!("  klíč stanice:  {}", station_key_line(found)));
+    lines.push(format!("  interval:      {} min", cfg.interval_min));
+    if cfg.server.is_empty() || cfg.token.is_empty() {
+        problems.push("chybí ServerUrl nebo Token v HKLM\\SOFTWARE\\AIObservatory");
+    }
+    if matches!(found, stationkey::Found::Missing | stationkey::Found::Invalid) {
+        problems.push("chybí klíč stanice");
+    }
+    if !cfg.server.is_empty() {
+        match cfg.check() {
+            Ok(()) => {
+                lines.push(format!("  šifrování:     {}", net::describe(cfg)));
+                if net::mode(cfg) == net::Mode::Plain {
+                    warnings.push("nešifrované spojení");
+                }
+            }
+            Err(e) => {
+                lines.push(format!("  šifrování:     CHYBA NASTAVENÍ ({e})"));
+                problems.push("chybné nastavení spojení");
+            }
+        }
+    }
+    (lines, problems, warnings)
+}
+
 fn print_status() -> i32 {
     let cfg = Config::load();
     let now = now();
-    let mut problems = Vec::new();
     println!("AI Observatory agent {}", proto::version());
     println!("  služba:        {}", service::status());
-    println!("  server:        {}", if cfg.server.is_empty() { "(nenastaven)" } else { &cfg.server });
-    println!("  token:         {}", if cfg.token.is_empty() { "(nenastaven)" } else { "nastaven" });
-    println!("  interval:      {} min", cfg.interval_min);
-    if cfg.server.is_empty() || cfg.token.is_empty() {
-        problems.push("chybí ServerUrl nebo Token v HKLM\\SOFTWARE\\AIObservatory");
+    let found = stationkey::read(&stationkey::Store::machine());
+    let (lines, mut problems, warnings) = connection_lines(&cfg, &found);
+    for l in lines {
+        println!("{l}");
     }
     match status::load(&status::path_next_to(&spool::default_path())) {
         Some(h) => {
@@ -658,7 +717,11 @@ fn print_status() -> i32 {
             println!("  poslední OK:   {}", status::age(h.last_ok, now));
             if !h.last_error.is_empty() {
                 println!("  poslední chyba: {} (neúspěchů po sobě: {})", h.last_error, h.failures);
-                problems.push("poslední odeslání selhalo");
+                problems.push(if h.last_error.starts_with(net::PIN_MISMATCH) {
+                    "poslední odeslání selhalo, otisk certifikátu nesouhlasí"
+                } else {
+                    "poslední odeslání selhalo"
+                });
             }
             println!("  sledování změn: {}", status::places(h.watched));
             println!("  mimořádné hlášení: {}", status::age(h.last_extra, now));
@@ -674,9 +737,13 @@ fn print_status() -> i32 {
         }
         None => println!("  běh agenta:    zatím žádný záznam (služba ještě neodeslala hlášení)"),
     }
-    if !cfg.server.is_empty() {
-        match server_health(&cfg.server) {
+    if !cfg.server.is_empty() && cfg.check().is_ok() {
+        match server_health(&cfg) {
             Ok(v) => println!("  spojení:       server odpovídá, verze {v}"),
+            Err(e) if e.starts_with(net::PIN_MISMATCH) => {
+                println!("  spojení:       OTISK NESOUHLASÍ ({e})");
+                problems.push("otisk certifikátu serveru nesouhlasí");
+            }
             Err(e) => {
                 println!("  spojení:       NEDOSTUPNÝ ({e})");
                 problems.push("server není dostupný");
@@ -684,13 +751,21 @@ fn print_status() -> i32 {
         }
     }
     println!("  log:           {}", log::data_dir().join("agent.log").display());
+    println!("\n{}", verdict_line(&problems, &warnings));
     if problems.is_empty() {
-        println!("\nVýsledek: v pořádku");
         0
     } else {
-        println!("\nVýsledek: {}", problems.join("; "));
         1
     }
+}
+
+/// Last line of `status`. A warning alone keeps the result "v pořádku" (exit 0).
+fn verdict_line(problems: &[&str], warnings: &[&str]) -> String {
+    let mut s = if problems.is_empty() { "Výsledek: v pořádku".to_string() } else { format!("Výsledek: {}", problems.join("; ")) };
+    if !warnings.is_empty() {
+        s.push_str(&format!(" (upozornění: {})", warnings.join("; ")));
+    }
+    s
 }
 
 /// Human-readable summary of a report for `ao-agent scan`.
@@ -741,8 +816,11 @@ fn usage_text() -> &'static str {
 
 Použití:
   ao-agent install --server http://SERVER:8080 --token TOKEN [--interval 15]
+                   [--pin SHA256 | --no-pin]
                      nainstaluje službu (spusťte jako správce, GPO startup skript)
-  ao-agent uninstall [--purge]   odstraní službu (a s --purge i konfiguraci a logy)
+                     --pin: SHA-256 otisk certifikátu serveru pro https:// (uloží ServerCertSha256)
+                     klíč stanice vytvoří jen jednou, opakovaná instalace ho nemění
+  ao-agent uninstall [--purge]   odstraní službu a klíč stanice (s --purge i konfiguraci a logy)
   ao-agent status                diagnostika: služba, verze, poslední odeslání, ETW, spojení
   ao-agent scan [--json]         jednorázový sken, vypíše souhrn (s --json celé hlášení), nic neodesílá
   ao-agent send [--server URL --token T]
@@ -804,6 +882,11 @@ fn main() {
             if let Err(e) = cfg.apply_flags(rest) {
                 eprintln!("{e}");
                 std::process::exit(2);
+            }
+            // As administrator the key is created if missing; without admin rights the report goes without it.
+            if cfg.station_key.is_none() && win::is_elevated_or_system() {
+                ensure_station_key();
+                cfg.station_key = Config::load().station_key;
             }
             let mut web = HashMap::new();
             dns::sample(&mut web);
@@ -1020,8 +1103,9 @@ mod loop_tests {
             watch: false,
             quiet: QUIET,
             extra_gap: EXTRA_GAP,
-            config: Box::new(move || Config { server: format!("http://127.0.0.1:{port}"), token: "test-token".into(), interval_min: 15 }),
+            config: Box::new(move || Config { server: format!("http://127.0.0.1:{port}"), token: "test-token".into(), interval_min: 15, ..Default::default() }),
             build: Arc::new(events_only),
+            station_key: false,
         }
     }
 
@@ -1173,6 +1257,141 @@ mod loop_tests {
         assert_eq!(unsent.activity.len(), 1, "events lost after a failed delivery");
         assert_eq!(unsent.usage[0].seconds, 90);
         assert!(kept.current.usage.is_empty(), "usage counted twice");
+    }
+
+    // ------------------------------------------------------------ station key (WP-14)
+
+    /// Answers every request with `status` and the request echoed in the body,
+    /// like a careless proxy would. Requests go to the channel.
+    fn echo_server(status: u16) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { return };
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let req = net::tests::read_request(&mut s);
+                let body = if status == 200 { r#"{"ok":true}"#.to_string() } else { format!("refused: {}", req.replace("\r\n", " ")) };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = tx.send(req);
+            }
+        });
+        (port, rx)
+    }
+
+    fn keyed(port: u16, key: &stationkey::StationKey) -> Config {
+        Config { server: format!("http://127.0.0.1:{port}"), token: "test-token-1234567890".into(), interval_min: 15, station_key: Some(key.clone()), ..Default::default() }
+    }
+
+    #[test]
+    fn report_carries_the_station_key_header() {
+        let key = stationkey::StationKey::from_bytes([0x5a; 32]);
+        let (port, rx) = echo_server(200);
+        send(&keyed(port, &key), &Report { hostname: "TEST-PC".into(), ..Default::default() }).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let head = &req[..req.find("\r\n\r\n").unwrap()];
+        let line = head.lines().find(|l| l.to_ascii_lowercase().starts_with("x-ao-station-key:")).expect("no station key header");
+        let value = line.split_once(':').unwrap().1.trim();
+        assert_eq!(value, key.wire());
+        assert_eq!(proto::station::fingerprint(value).unwrap(), key.fingerprint());
+        assert!(head.contains("Authorization: Bearer test-token-1234567890"));
+        // The key is not part of the report body.
+        assert!(!req[head.len()..].contains(key.wire()));
+
+        // Without a key the report goes as from an older agent.
+        let mut cfg = keyed(port, &key);
+        cfg.station_key = None;
+        send(&cfg, &Report::default()).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!req.to_ascii_lowercase().contains("x-ao-station-key"), "{req}");
+    }
+
+    #[test]
+    fn station_key_never_reaches_log_or_status() {
+        let key = stationkey::StationKey::from_bytes([0xc3; 32]);
+        // The server refuses and echoes the whole request, header included.
+        let (port, rx) = echo_server(403);
+        let e = send(&keyed(port, &key), &Report::default()).unwrap_err();
+        assert!(e.starts_with("server vrátil 403"), "{e}");
+        assert!(!e.contains(key.wire()) && !e.contains("test-token-1234567890"), "{e}");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().contains(key.wire()), "server must have seen the key");
+
+        // Through the service loop: the error lands in the log and in status.json.
+        let path = tmp_spool("keylog");
+        spool::save(&path, &synthetic("whoami")).unwrap();
+        let mut o = opts(path.clone(), port);
+        let k = key.clone();
+        o.config = Box::new(move || keyed(port, &k));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let runner = std::thread::spawn(move || agent_loop(&s, o));
+        rx.recv_timeout(Duration::from_secs(10)).expect("agent sent nothing");
+        let status_path = status::path_next_to(&path);
+        let until = Instant::now() + Duration::from_secs(5);
+        while status::load(&status_path).is_none_or(|h| h.last_error.is_empty()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        let raw = std::fs::read_to_string(&status_path).unwrap();
+        assert!(raw.contains("server vrátil 403"), "{raw}");
+        let log = log::CAPTURED.lock().unwrap().clone();
+        assert!(log.contains("server vrátil 403"), "loop did not log the failure");
+        let spooled = std::fs::read_to_string(&path).unwrap_or_default();
+        for (what, text) in [("status.json", &raw), ("log", &log), ("spool", &spooled)] {
+            assert!(!text.contains(key.wire()), "station key in {what}");
+            assert!(!text.to_ascii_lowercase().contains(&key.wire()[..16]), "part of the key in {what}");
+        }
+
+        // `ao-agent status` shows only the fingerprint.
+        let (lines, problems, warnings) = connection_lines(&keyed(port, &key), &stationkey::Found::Key(key.clone()));
+        let text = lines.join("\n");
+        assert!(text.contains(&format!("klíč stanice:  nastaven, otisk {}", key.short())), "{text}");
+        assert!(!text.contains(key.wire()) && !text.contains("test-token-1234567890"), "{text}");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(warnings, vec!["nešifrované spojení"]);
+        assert!(text.contains("šifrování:     NEŠIFROVANÉ SPOJENÍ"), "{text}");
+    }
+
+    #[test]
+    fn status_lines_for_key_and_transport() {
+        let pin = "bd725797b9655e88330ead5a7ee284f5aa133368479af9371130df599f93f7b8";
+        let mut cfg = Config { server: "https://ao.firma.local".into(), token: "t".repeat(20), pin: pin.into(), ..Default::default() };
+        let (lines, problems, warnings) = connection_lines(&cfg, &stationkey::Found::Missing);
+        let text = lines.join("\n");
+        assert!(text.contains("TLS s ověřením otisku certifikátu bd72 5797 b965 5e88"), "{text}");
+        assert!(warnings.is_empty());
+        assert_eq!(problems, vec!["chybí klíč stanice"]);
+        let (lines, problems, _) = connection_lines(&cfg, &stationkey::Found::Denied);
+        assert!(lines.join("\n").contains("nelze přečíst (spusťte jako správce)"));
+        assert!(problems.is_empty());
+        cfg.pin.clear();
+        assert!(connection_lines(&cfg, &stationkey::Found::Denied).0.join("\n").contains("veřejných certifikačních autorit"));
+        // A pin with http:// is a configuration error, not just a warning.
+        cfg.server = "http://ao:8080".into();
+        cfg.pin = pin.into();
+        let (lines, problems, _) = connection_lines(&cfg, &stationkey::Found::Denied);
+        assert!(lines.join("\n").contains("CHYBA NASTAVENÍ"), "{lines:?}");
+        assert_eq!(problems, vec!["chybné nastavení spojení"]);
+        assert_eq!(verdict_line(&[], &["nešifrované spojení"]), "Výsledek: v pořádku (upozornění: nešifrované spojení)");
+        assert_eq!(verdict_line(&["a", "b"], &[]), "Výsledek: a; b");
+    }
+
+    #[test]
+    fn pin_mismatch_shows_in_status_error() {
+        let (port, _rx) = net::tests::tls_server(net::tests::CERT_B, net::tests::KEY_B, 200);
+        let key = stationkey::StationKey::from_bytes([0x11; 32]);
+        let mut cfg = keyed(port, &key);
+        cfg.server = format!("https://127.0.0.1:{port}");
+        cfg.pin = net::tests::fp(net::tests::CERT_A);
+        let e = send(&cfg, &Report::default()).unwrap_err();
+        assert!(e.starts_with(net::PIN_MISMATCH), "{e}");
+        let e = server_health(&cfg).unwrap_err();
+        assert!(e.starts_with(net::PIN_MISMATCH), "{e}");
+        // The right pin delivers over TLS with the key header.
+        cfg.pin = net::tests::fp(net::tests::CERT_B);
+        send(&cfg, &Report::default()).unwrap();
     }
 
     // ------------------------------------------------------------ settings watch
@@ -1413,6 +1632,7 @@ mod loop_tests {
     fn service_uses_the_agreed_limits() {
         let o = LoopOpts::service(false);
         assert!(o.watch);
+        assert!(o.station_key, "the service creates a missing station key");
         assert_eq!((o.quiet, o.extra_gap), (Duration::from_secs(2), Duration::from_secs(30)));
     }
 
