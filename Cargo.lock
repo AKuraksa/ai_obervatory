@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "ao-agent"
-version = "3.0.0-alpha.1"
+version = "3.0.0-beta.1"
 dependencies = [
  "ao-proto",
  "ferrisetw",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "ao-buildtools"
-version = "3.0.0-alpha.1"
+version = "3.0.0-beta.1"
 dependencies = [
  "ao-proto",
  "serde_json",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ao-proto"
-version = "3.0.0-alpha.1"
+version = "3.0.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "ao-server"
-version = "3.0.0-alpha.1"
+version = "3.0.0-beta.1"
 dependencies = [
  "ao-proto",
  "axum",

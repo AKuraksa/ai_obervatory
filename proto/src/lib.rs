@@ -23,7 +23,7 @@ pub const BUILD: &str = match option_env!("AO_BUILD") {
     None => "dev",
 };
 
-/// Version shown on the dashboard and in `ao-agent status`, e.g. "3.0.0-alpha.1+4af634e.20261228T1912".
+/// Version shown on the dashboard and in `ao-agent status`, e.g. "3.0.0-beta.1+4af634e.20261228T1912".
 pub fn version() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), BUILD)
 }

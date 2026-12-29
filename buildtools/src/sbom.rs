@@ -32,7 +32,7 @@ pub struct Meta {
 /// Inputs that are not in the lockfile.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Product name and version, e.g. "ai-observatory", "3.0.0-alpha.1+4af634e.20261229T1722".
+    /// Product name and version, e.g. "ai-observatory", "3.0.0-beta.1+4af634e.20261229T1722".
     pub product: String,
     pub version: String,
     /// Unix seconds of the commit (SOURCE_DATE_EPOCH); no timestamp when None.
