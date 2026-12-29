@@ -8,7 +8,7 @@ use proto::{Finding, Install, Severity};
 use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
-use crate::catalog::{EXTENSIONS, EXTENSION_DIRS, TOOLS};
+use crate::catalog::{EXTENSION_DIRS, TOOLS};
 use crate::win::Profile;
 
 const UNINSTALL: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -217,13 +217,8 @@ pub fn scan(profiles: &[Profile], findings: &mut Vec<Finding>) -> Vec<Install> {
             let Ok(rd) = std::fs::read_dir(prof.dir.join(rel)) else { continue };
             for e in rd.flatten() {
                 let folder = e.file_name().to_string_lossy().to_lowercase();
-                for (prefix, id, name) in EXTENSIONS {
-                    let Some(rest) = folder.strip_prefix(prefix) else { continue };
-                    let Some(version) = rest.strip_prefix('-') else { continue };
-                    if !version.starts_with(|c: char| c.is_ascii_digit()) {
-                        continue;
-                    }
-                    let version = version.split('-').next().unwrap_or(version).to_string();
+                if let Some((id, name, version)) = crate::catalog::extension_id(&folder) {
+                    let version = version.to_string();
                     let item = Install {
                         tool: id.to_string(),
                         name: format!("{name} ({editor})"),

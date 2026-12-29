@@ -157,3 +157,47 @@ fn start_user(tx: Sender<Start>) -> Result<Etw, String> {
     });
     Ok(Etw { _trace: Trace::User(trace), kernel: false })
 }
+
+const DNS_CLIENT: u128 = 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d;
+const DNS_SESSION_NAME: &str = "AIObservatoryAgentDns";
+/// DNS-Client "query called" and "query completed". Both are logged in the
+/// process that asks (dnsapi.dll), so the event header carries its PID.
+const DNS_QUERY_EVENTS: [u16; 2] = [3006, 3008];
+
+/// A process asked the system resolver for a catalog domain.
+pub struct DnsQuery {
+    pub pid: u32,
+    pub domain: &'static str,
+}
+
+/// Held only so that Drop stops the session.
+pub struct DnsTrace {
+    _trace: UserTrace,
+}
+
+/// Starts Microsoft-Windows-DNS-Client in its own session. Only names in the
+/// catalog leave the callback; other names are neither kept nor sent.
+pub fn start_dns(tx: Sender<DnsQuery>) -> Result<DnsTrace, String> {
+    let callback = move |record: &EventRecord, locator: &SchemaLocator| {
+        if !DNS_QUERY_EVENTS.contains(&record.event_id()) {
+            return;
+        }
+        let Ok(schema) = locator.event_schema(record) else { return };
+        let parser = Parser::create(record, &schema);
+        let Ok(name) = parser.try_parse::<String>("QueryName") else { return };
+        if let Some(domain) = crate::dns::domain_of(&name.to_lowercase()) {
+            let _ = tx.send(DnsQuery { pid: record.process_id(), domain });
+        }
+    };
+    let provider = Provider::by_guid(DNS_CLIENT).add_callback(callback).build();
+    stop_leftover(DNS_SESSION_NAME);
+    let (trace, handle) = UserTrace::new()
+        .named(DNS_SESSION_NAME.to_string())
+        .enable(provider)
+        .start()
+        .map_err(|e| format!("ETW DNS: {e:?}"))?;
+    std::thread::spawn(move || {
+        let _ = UserTrace::process_from_handle(handle);
+    });
+    Ok(DnsTrace { _trace: trace })
+}

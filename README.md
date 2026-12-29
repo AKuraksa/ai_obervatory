@@ -230,12 +230,12 @@ Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data sta
 ## Omezení, o kterých je dobré vědět
 
 - **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code; agent ukazuje, kde je nasazená), AppLocker a firewall.
-- **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není.
+- **Webové AI** se poznají jen podle DNS: víme, že stanice komunikovala s chatgpt.com, ale ne kdo a k čemu. Podrobnosti by dalo rozšíření prohlížeče, které ale zatím není. Agent pod SYSTEM sleduje i to, který proces se na doménu ptal (ETW DNS-Client). Doménu, na kterou se ptaly jen AI nástroje (např. Codex v aplikaci nebo v editoru volá chatgpt.com), mezi weby AI nepočítá. Bez práv správce bere celou DNS cache jako dřív. Pod SYSTEM zatím není ověřeno ve VM.
 - **Bez práv SYSTEM/admin** (např. při ručním `scan`) agent vidí jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
 - **Oddělení/OU** ve Stanicích patří počítači, v Uživatelích se bere z nejnovějšího záznamu účtu napříč stanicemi. Celé DN najdete po najetí na OU a v CSV ve Stanicích. Export OU uživatelů zahrnuje i dřívější účty ze stavu GPO. Přítomnost účtu nedokládá používání AI.
 - **Okamžité hlášení změn** sleduje složky s nastavením v profilech a firemní politiky v `C:\Program Files`, `C:\ProgramData` a `HKLM\SOFTWARE\Policies`. Nastavení, které existovalo kratší dobu než ~2 s, se může minout. Při mnoha změnách po sobě se spojí do jednoho hlášení za 30 s a mezistavy se nemusí odeslat. Nastavení v projektových složkách (`.claude` v projektu), politiky uživatele (HKCU) a síťové disky se hlídají jen při pravidelném skenu: sledování by bránilo přejmenování projektové složky a odhlášení uživatele.
 - Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
-- **Codex v rozšíření editoru** (VS Code, Cursor, Windsurf) se zatím hlásí jako OpenAI Codex CLI, protože rozšíření spouští vlastní `codex.exe`. Příkazy, které spustí, se zachytí, nesedí jen název nástroje.
+- **Codex a Claude Code v rozšíření editoru** (VS Code, Cursor, Windsurf…) spouští vlastní `codex.exe` a `claude.exe` ze složky rozšíření. Agent je podle cesty hlásí jako rozšíření („OpenAI Codex (rozšíření)“, „Claude Code (rozšíření)“), ne jako CLI ani Codex Desktop. Ověřeno testy s cestami z vývojové stanice, ve VM zatím ne.
 - Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
 - **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
 
@@ -258,7 +258,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 191 testů prošlo (92 agent, 7 protokol, 92 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 195 testů prošlo (96 agent, 7 protokol, 92 server) |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |
 | Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení jen pro server z `ServerUrl`, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. |

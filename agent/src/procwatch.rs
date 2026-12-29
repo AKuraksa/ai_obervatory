@@ -37,6 +37,9 @@ const NOISE: &[&str] = &[
     "rg.exe", "esbuild.exe", "fsnotifier.exe", "tsserver.exe", "winpty-agent.exe", "cygpath.exe",
 ];
 
+/// Web browsers: their DNS queries are web use.
+const BROWSERS: &[&str] = &["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
+
 /// Commands left out of a report because of the limits; `risky` is the part
 /// rated above info and is included in `total`.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +139,9 @@ pub struct Watcher {
     users_at: Option<Instant>,
     events: Option<Receiver<etw::Start>>,
     _etw: Option<etw::Etw>,
+    /// Catalog domains asked for by a process (DNS-Client ETW).
+    dns_events: Option<Receiver<etw::DnsQuery>>,
+    _dns: Option<etw::DnsTrace>,
     first: bool,
     /// Print every recorded event to stdout (console mode).
     pub verbose: bool,
@@ -171,7 +177,16 @@ impl Watcher {
                 (None, None)
             }
         };
-        Watcher { tree: HashMap::new(), users: HashMap::new(), users_at: None, events, _etw: etw, first: true, verbose: false }
+        let (dns_tx, dns_rx) = channel();
+        let (dns, dns_events) = match etw::start_dns(dns_tx) {
+            Ok(d) => (Some(d), Some(dns_rx)),
+            Err(e) => {
+                crate::log!("DNS dotazy nejde přiřadit procesům ({e}), weby AI beru z celé DNS cache");
+                (None, None)
+            }
+        };
+        crate::dns::set_attributed(dns.is_some());
+        Watcher { tree: HashMap::new(), users: HashMap::new(), users_at: None, events, _etw: etw, dns_events, _dns: dns, first: true, verbose: false }
     }
 
     pub fn uses_etw(&self) -> bool {
@@ -247,6 +262,14 @@ impl Watcher {
             *out.usage.entry((tool.to_string(), user)).or_default() += dt;
         }
 
+        // Who asked for AI domains: the tree now holds the asking processes.
+        if let Some(rx) = &self.dns_events {
+            let queries: Vec<etw::DnsQuery> = rx.try_iter().collect();
+            for q in queries {
+                crate::dns::note_query(q.domain, self.asked_by_ai(q.pid));
+            }
+        }
+
         // 3. Attribute new processes.
         for f in fresh {
             self.inspect(out, f);
@@ -255,6 +278,28 @@ impl Watcher {
         // 4. Forget processes that ended a while ago.
         self.tree.retain(|pid, n| procs.contains_key(pid) || n.last_alive.elapsed().as_secs() < KEEP_DEAD_SECS);
         self.first = false;
+    }
+
+    /// A DNS query from this process is the tool's own traffic, not web use:
+    /// the process or an ancestor is an AI tool or its host (Code.exe runs the
+    /// Codex extension's views). A browser counts as web even when an AI tool
+    /// started it.
+    fn asked_by_ai(&self, pid: u32) -> bool {
+        let mut cursor = pid;
+        for _ in 0..16 {
+            let Some(n) = self.tree.get(&cursor) else { return false };
+            if BROWSERS.contains(&n.name.as_str()) {
+                return false;
+            }
+            if n.tool.is_some() {
+                return true;
+            }
+            if n.ppid == 0 || n.ppid == 4 || n.ppid == cursor {
+                return false;
+            }
+            cursor = n.ppid;
+        }
+        false
     }
 
     fn inspect(&mut self, out: &mut Collected, f: Fresh) {
@@ -344,7 +389,7 @@ mod tests {
         for &(pid, ppid, name, tool) in procs {
             tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now() });
         }
-        Watcher { tree, users: HashMap::new(), users_at: None, events: None, _etw: None, first: false, verbose: false }
+        Watcher { tree, users: HashMap::new(), users_at: None, events: None, _etw: None, dns_events: None, _dns: None, first: false, verbose: false }
     }
 
     fn cmd(i: usize, severity: Severity) -> Activity {
@@ -452,5 +497,26 @@ mod tests {
         let cmd = &a[0].cmdline;
         assert!(!cmd.contains("abcdef0123456789") && !cmd.contains("u:p@") && !cmd.contains("token=1"), "{cmd}");
         assert!(cmd.contains("Bearer ***") && cmd.contains("https://x.local/a"), "{cmd}");
+    }
+
+    #[test]
+    fn dns_queries_of_ai_tools_and_their_hosts_are_not_web() {
+        let w = watcher(&[
+            (1, 0, "code.exe", Some("vscode")),
+            (2, 1, "codex.exe", Some("ext-codex")),
+            (3, 0, "chatgpt.exe", Some("codex-desktop")),
+            (4, 3, "msedgewebview2.exe", None),
+            (5, 0, "msedge.exe", None),
+            (6, 1, "pwsh.exe", None),
+            (7, 6, "chrome.exe", None),
+            (8, 0, "explorer.exe", None),
+        ]);
+        for pid in [1, 2, 3, 4] {
+            assert!(w.asked_by_ai(pid), "{pid}");
+        }
+        // Browsers are web, also one started from an editor terminal; unknown processes too.
+        for pid in [5, 7, 8, 99] {
+            assert!(!w.asked_by_ai(pid), "{pid}");
+        }
     }
 }

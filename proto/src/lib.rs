@@ -359,6 +359,8 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
     ("ext-cline", "Cline"),
     ("ext-roo", "Roo Code"),
     ("ext-kilo", "Kilo Code"),
+    ("ext-codex", "OpenAI Codex (rozšíření)"),
+    ("ext-claude-code", "Claude Code (rozšíření)"),
 ];
 
 pub fn tool_name(id: &str) -> &str {
