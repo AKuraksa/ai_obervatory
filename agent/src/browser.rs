@@ -162,32 +162,47 @@ fn brave(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
     s.out
 }
 
+// Firefox's WindowsGPOParser replaces each top-level policy as a unit.
+// Policies.sys.mjs ignores GenerativeAI whenever AIControls is active.
 fn firefox(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
-    let uv = user.map(|(_, v)| v);
     let mut s = Sink { out: vec![], user: user.map(|(u, _)| u.to_string()), source: source(FIREFOX_KEY, user.is_some()) };
-    // Report registry settings only. Never read the selected provider from a profile.
-    let setting = ["AIControls\\SidebarChatbot", "AIControls\\Default", "Chatbot", "Enabled"]
-        .into_iter().find_map(|name| effective(machine, uv, name).map(|(value, scope)| (name, value, scope)));
     let mut detail = String::from("žádná politika chatu nenastavena");
-    if let Some((name, value, scope)) = setting {
-        let (key, locked) = match name {
-            "AIControls\\SidebarChatbot" => ("AIControls\\SidebarChatbot", "SidebarChatbotLocked"),
-            "AIControls\\Default" => ("AIControls\\Default", "DefaultLocked"),
-            _ => ("GenerativeAI", "Locked"),
-        };
-        s.source.push_str(&format!("\\{key}"));
-        detail = if key == "GenerativeAI" {
-            format!("{key}\\{name}={value} ({scope})")
+    let mut setting = None;
+    for group in ["AIControls", "GenerativeAI"] {
+        let Some((scope, policy)) = std::iter::once(("HKLM", machine))
+            .chain(user.map(|(_, values)| ("HKCU", values)))
+            .find(|(_, values)| values.contains_key(group)) else { continue };
+        s.source = format!("{scope}\\{FIREFOX_KEY}\\{group}");
+        let locked = if group == "AIControls" {
+            let item = if policy.contains_key("AIControls\\SidebarChatbot") {
+                "AIControls\\SidebarChatbot"
+            } else {
+                "AIControls\\Default"
+            };
+            setting = policy.get(item).copied();
+            if let Some(value) = setting {
+                let state = if value == 0 { "blocked" } else { "available" };
+                detail = format!("{item}\\Value={state} ({scope})");
+                s.source = format!("{scope}\\{FIREFOX_KEY}\\{item}");
+            }
+            policy.get("SidebarChatbotLocked").filter(|_| item == "AIControls\\SidebarChatbot")
+                .or_else(|| policy.get("DefaultLocked"))
         } else {
-            let state = if value == 0 { "blocked" } else { "available" };
-            format!("{key}\\Value={state} ({scope})")
+            // Enabled supplies the default only when Chatbot is absent.
+            let name = if policy.contains_key("Chatbot") { "Chatbot" } else { "Enabled" };
+            setting = policy.get(name).copied();
+            if let Some(value) = setting {
+                detail = format!("{group}\\{name}={value} ({scope})");
+            }
+            policy.get("Locked")
         };
-        if let Some((v, scope)) = effective(machine, uv, locked) {
+        if let (Some(_), Some(v)) = (setting, locked) {
             detail.push_str(&format!(", Locked={v} ({scope})"));
         }
+        break;
     }
     match setting {
-        Some((_, 0, _)) => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-disabled", "Chatbot ve Firefoxu vypnut politikou", detail),
+        Some(0) => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-disabled", "Chatbot ve Firefoxu vypnut politikou", detail),
         Some(_) => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-enabled", "Chatbot ve Firefoxu povolen politikou", detail),
         None => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-enabled", "Chatbot ve Firefoxu bez nastavené politiky", detail),
     }
@@ -230,13 +245,28 @@ fn firefox_value(value: &str) -> Option<u32> {
 }
 
 fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Values {
-    let mut values = read_values(root, label, &format!("{path}\\GenerativeAI"), &["Enabled", "Chatbot", "Locked"]);
+    let mut values = Values::new();
+    // A policy for another feature can still shadow a user or legacy policy.
+    // Inspect key counts without collecting unrelated settings.
+    for group in ["AIControls", "GenerativeAI"] {
+        let Ok(key) = watch::reg_open(root, label, &format!("{path}\\{group}"), winreg::enums::KEY_READ) else { continue };
+        if key.query_info().is_ok_and(|info| info.sub_keys > 0 || info.values > 0) {
+            values.insert(group, 1);
+        }
+        if group == "GenerativeAI" {
+            for name in ["Enabled", "Chatbot", "Locked"] {
+                if let Ok(value @ 0..=1) = key.get_value::<u32, _>(name) {
+                    values.insert(name, value);
+                }
+            }
+        }
+    }
     for (name, locked) in [("AIControls\\SidebarChatbot", "SidebarChatbotLocked"), ("AIControls\\Default", "DefaultLocked")] {
         if let Ok(key) = watch::reg_open(root, label, &format!("{path}\\{name}"), winreg::enums::KEY_READ) {
             if let Some(v) = key.get_value::<String, _>("Value").ok().and_then(|v| firefox_value(&v)) {
                 values.insert(name, v);
             }
-            if let Ok(v) = key.get_value::<u32, _>("Locked") {
+            if let Ok(v @ 0..=1) = key.get_value::<u32, _>("Locked") {
                 values.insert(locked, v);
             }
         }
@@ -294,16 +324,44 @@ mod tests {
     }
 
     #[test]
-    fn firefox_specific_policy_overrides_default_and_legacy_settings() {
+    fn firefox_machine_policy_replaces_the_whole_user_policy() {
         assert_eq!(firefox_value("unexpected"), None);
-        let m = vals(&[("AIControls\\Default", firefox_value("blocked").unwrap()), ("Enabled", 1)]);
-        assert_eq!(firefox(&m, None)[0].code, "firefox.chatbot-disabled");
-        let u = vals(&[("AIControls\\SidebarChatbot", firefox_value("available").unwrap()), ("SidebarChatbotLocked", 1)]);
+        let m = vals(&[("AIControls", 1), ("AIControls\\Default", firefox_value("blocked").unwrap())]);
+        let u = vals(&[("AIControls", 1), ("AIControls\\SidebarChatbot", firefox_value("available").unwrap()), ("SidebarChatbotLocked", 1)]);
+        let f = firefox(&m, Some(("Amy", &u)));
+        assert_eq!(f[0].code, "firefox.chatbot-disabled");
+        assert_eq!(f[0].detail, "AIControls\\Default\\Value=blocked (HKLM)");
+        assert!(f[0].source.starts_with("HKLM\\"));
+        assert_eq!(f[0].user.as_deref(), Some("Amy"));
+        let f = firefox(&Values::new(), Some(("Amy", &u)));
+        assert!(f[0].detail.contains("Value=available (HKCU), Locked=1 (HKCU)"));
+        let m = vals(&[("GenerativeAI", 1), ("Enabled", 0)]);
+        let u = vals(&[("GenerativeAI", 1), ("Chatbot", 1)]);
+        assert_eq!(firefox(&m, Some(("Amy", &u)))[0].code, "firefox.chatbot-disabled");
+    }
+
+    #[test]
+    fn firefox_specific_settings_override_defaults_in_the_same_policy() {
+        let mut m = vals(&[("AIControls", 1), ("AIControls\\Default", 0), ("DefaultLocked", 1),
+            ("AIControls\\SidebarChatbot", 1)]);
+        let f = firefox(&m, None);
+        assert_eq!(f[0].code, "firefox.chatbot-enabled");
+        assert!(f[0].detail.contains("Value=available (HKLM), Locked=1 (HKLM)"));
+        m.insert("SidebarChatbotLocked", 0);
+        assert!(firefox(&m, None)[0].detail.contains("Locked=0 (HKLM)"));
+        for (default, chatbot, expected) in [(0, 1, "firefox.chatbot-enabled"), (1, 0, "firefox.chatbot-disabled")] {
+            let legacy = vals(&[("GenerativeAI", 1), ("Enabled", default), ("Chatbot", chatbot)]);
+            assert_eq!(firefox(&legacy, None)[0].code, expected);
+        }
+    }
+
+    #[test]
+    fn firefox_modern_policy_suppresses_legacy_even_without_chat_settings() {
+        let m = vals(&[("GenerativeAI", 1), ("Chatbot", 0)]);
+        let u = vals(&[("AIControls", 1)]);
         let f = firefox(&m, Some(("Amy", &u)));
         assert_eq!(f[0].code, "firefox.chatbot-enabled");
-        assert!(f[0].detail.contains("Value=available (HKCU), Locked=1 (HKCU)"));
-        let legacy = vals(&[("Enabled", 1), ("Chatbot", 0)]);
-        assert_eq!(firefox(&legacy, None)[0].code, "firefox.chatbot-disabled");
+        assert_eq!(f[0].detail, "žádná politika chatu nenastavena");
     }
 
     #[test]
