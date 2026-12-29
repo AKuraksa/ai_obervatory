@@ -11,6 +11,7 @@
 //!   AO_ADMIN_USER      dashboard login, default admin
 //!   AO_ADMIN_PASSWORD  first administrator password, required on bootstrap
 //!   AO_BASIC_AUTH      opt in to preemptive Basic for scripts (1)
+//!   AO_ALLOW_HTTP_LOGIN  allow dashboard sign-in over plain HTTP from other hosts (1, debugging only)
 //!   AO_SESSION_IDLE_SECONDS  idle session lifetime, default 28800
 //!   AO_LDAP_URL        optional LDAPS controller (see README for domain, groups and trust)
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
@@ -438,6 +439,11 @@ async fn main() {
     };
     let auth = auth::Config::from_env(&mut *db.lock().await)
         .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    if auth.http_login && identity.is_none() {
+        eprintln!("POZOR: AO_ALLOW_HTTP_LOGIN=1, přihlášení do nástěnky jde po síti nešifrovaně. Jen pro vývoj a ladění.");
+    } else if auth.http_login {
+        eprintln!("AO_ALLOW_HTTP_LOGIN nemá účinek, nástěnka běží na HTTPS.");
+    }
     maintain(&mut *db.lock().await, now(), retention_days);
     let notifications = notify::Config::from_env(&listen, identity.is_some()).unwrap_or_else(|e| {
         eprintln!("Upozornění vypnuta. {e}");

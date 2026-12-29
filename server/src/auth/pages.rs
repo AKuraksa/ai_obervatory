@@ -24,7 +24,12 @@ fn panel(title: &str, message: &str, form: &str) -> String {
     )
 }
 
-pub(super) fn login(message: &str, directory: bool) -> Html<String> {
+pub(super) fn login(message: &str, directory: bool, plain: bool) -> Html<String> {
+    let warning = if plain {
+        r#"<p class="notice" role="note">Nešifrované přihlášení (AO_ALLOW_HTTP_LOGIN=1). Heslo jde po síti čitelně, používejte jen pro vývoj a ladění.</p>"#
+    } else {
+        ""
+    };
     let hint = if directory {
         r#"<p class="muted">Použijte místní účet nebo účet AD. V AD můžete zadat jméno, DOMÉNA\jméno nebo jméno@doména. Při shodě jmen použijte pro AD doménu.</p>"#
     } else {
@@ -34,7 +39,7 @@ pub(super) fn login(message: &str, directory: bool) -> Html<String> {
         "Přihlášení",
         message,
         &format!(
-            r#"{hint}<form action="/login" method="post">
+            r#"{warning}{hint}<form action="/login" method="post">
         <label>Uživatelské jméno<input name="username" autocomplete="username" required autofocus></label>
         <label>Heslo<input name="password" type="password" autocomplete="current-password" required></label>
         <button>Přihlásit se</button></form>"#

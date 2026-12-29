@@ -73,6 +73,7 @@ AO_TLS_CERT=$cert
 AO_TLS_KEY=$key
 # AO_LISTEN_HTTP=0.0.0.0:8081
 # AO_REQUIRE_STATION_KEY=1
+# AO_ALLOW_HTTP_LOGIN=1   # jen vývoj: přihlášení do nástěnky přes HTTP, heslo jde po síti čitelně
 AO_DB=/var/lib/ai-observatory/ao.db
 AO_TOKEN=$token
 AO_ADMIN_USER=admin

@@ -79,6 +79,8 @@ Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`)
 
 **Skripty** mohou po nastavení `AO_BASIC_AUTH=1` poslat hlavičku Basic rovnou s požadavkem přes HTTPS. Výchozí stav je vypnuto. Platí stejná hesla, role a omezení pokusů. Dočasné heslo nejprve změňte v prohlížeči. Přepínač `AO_NO_AUTH=1` slouží pouze k místním testům na `127.0.0.1`. Správa účtů, audit, test upozornění a rušení vazby jsou v tomto režimu nedostupné. Přihlašování agentů se nemění.
 
+**Přihlášení přes HTTP (jen vývoj a ladění).** Bez HTTPS se k nástěnce lze přihlásit jen přímo ze serveru (`127.0.0.1`). Na serveru bez grafického prostředí, nebo než zapnete HTTPS, lze přihlášení z jiných počítačů výslovně povolit v `server.env` volbou `AO_ALLOW_HTTP_LOGIN=1` a restartem služby. Heslo i přihlašovací cookie pak jdou po síti čitelně. Server to při startu vypíše do logu a přihlašovací stránka zobrazí upozornění. Ve výchozím stavu je volba vypnutá. Jakmile běží HTTPS, nemá účinek. Po zapnutí HTTPS ji odstraňte.
+
 V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní) se mažou při startu a poté každou hodinu.
 
 #### Přihlášení účtem Active Directory přes LDAPS
@@ -374,7 +376,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 215 testů prošlo (97 agent, 7 protokol, 105 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Automatické testy agenta, protokolu, serveru a sestavení | 218 testů prošlo (97 agent, 7 protokol, 108 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
 | Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
@@ -384,7 +386,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 | TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív, otisk jiného typu než REG_SZ ověření nevypne | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Spojení služby na stanici s nasazeným serverem **zatím neověřeno** |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM ověřeno: zapnutí i vypnutí rizikového nastavení Claude Code odešlo hlášení do 2 s, na nástěnce vyřešený krátkodobý nález |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | před zavedením TLS ověřeno ve VM |
-| Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
+| Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM na dvou stanicích (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |
 | ETW jádra s příkazovým řádkem i u velmi krátkých příkazů | ověřeno ve VM: `arp -a` a `ping` spuštěné Codex Desktop zachyceny s celým příkazovým řádkem, příkazy zadané ručně uživatelem se nezobrazí |
 | Neodeslané události přežijí restart služby a odešlou se znovu se stejným ID | ověřeno ve VM, že server je započítá jen jednou, ověřují testy |
@@ -392,7 +394,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 | Výkon nástěnky na 300 stanicích | změřeno na syntetických datech |
 | Firemní politiky Claude Code (`HKLM\SOFTWARE\Policies\ClaudeCode`) a Codexu (`requirements.toml`) | ověřeno ve VM: agent politiku rozpozná, rizikové nastavení uživatele označí jako zmírněné a nástěnka ukáže původní závažnost. Odmítnutí režimu bez potvrzování samotným Claude Code zatím neověřeno |
 | Politiky AI v prohlížečích (Copilot v Edge, Gemini v Chrome) | ověřeno ve VM: politika počítače, politika přihlášeného uživatele čtená agentem pod SYSTEM a přednost politiky počítače před uživatelem, shoda s `edge://policy` |
-| Nasazení a aktualizace přes GPO (naplánovaná úloha), druhá stanice | **zatím neověřeno** |
+| Nasazení a aktualizace přes GPO (naplánovaná úloha) | **zatím neověřeno** |
 | Reprodukovatelné sestavení ve Windows (`build.ps1 Reproduce`) | ověřeno: dvě sestavení jednoho commitu ve dvou různých složkách dala bajtově shodných všech 7 souborů z `SHA256SUMS` (agent, server, oba archivy, skripty, SBOM), razítko PE = čas commitu. Na jiném počítači a pod jiným účtem zatím neověřeno, v binárce už ale nejsou cesty s účtem |
 | Reprodukovatelné sestavení na Debianu (`bash build.sh reproduce`), shoda razítka PE z mingw | **zatím neověřeno** (skript zkontrolován jen syntakticky) |
 | SBOM (`release/sbom.json`) | ověřeno testem: všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem z lockfile |
