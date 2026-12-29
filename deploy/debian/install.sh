@@ -72,6 +72,7 @@ AO_LISTEN=0.0.0.0:$port
 AO_TLS_CERT=$cert
 AO_TLS_KEY=$key
 # AO_LISTEN_HTTP=0.0.0.0:8081
+# AO_REQUIRE_STATION_KEY=1
 AO_DB=/var/lib/ai-observatory/ao.db
 AO_TOKEN=$token
 AO_ADMIN_USER=admin

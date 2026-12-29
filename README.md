@@ -5,7 +5,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **Agent pro Windows** (`ao-agent.exe`, 2,4 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
 - **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP/HTTPS API, databázi SQLite a českou webovou nástěnku.
 
-> Nová instalace serveru používá **HTTPS**. Agent ověřuje certifikát podle otisku `--pin`. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token a hlášení nešifrovaně.
+> Nová instalace serveru používá **HTTPS**. Agent ověřuje certifikát podle otisku `--pin`. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token, případný klíč stanice a hlášení nešifrovaně. Nové agenty nastavte rovnou na HTTPS.
 
 ## Co agent zjišťuje
 
@@ -107,7 +107,7 @@ Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
 | Slack | V aplikaci Slack aktivujte [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/), zvolte **Add New Webhook to Workspace**, vyberte kanál a adresu vložte do `AO_SLACK_WEBHOOK_URL`. |
 | Discord | V nastavení serveru otevřete [Integrace a webhooky](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks), vytvořte webhook pro vybraný kanál a zkopírujte jeho URL do `AO_DISCORD_WEBHOOK_URL`. |
 | Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez dalšího přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
-| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
+| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest`, `station_key` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
 
 Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a celkový počet zahozených zpráv. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
 
@@ -122,20 +122,15 @@ Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevř
 
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
-Pro verzi agenta s podporou HTTPS použijte v PowerShellu jako správce příkaz ze stránky **Stanice** a doplňte adresu, token a ověřený otisk. Příklad pro přechodné nastavení výše
+Na stránce **Stanice** stáhněte agenta a instalační skript do stejné složky. V PowerShellu jako správce použijte adresu serveru a ověřený otisk. Skript si vyžádá token. Pro přechodné nastavení výše platí příkaz
 
 ```powershell
-.\ao-agent.exe install --server https://SERVER:8443 --token TOKEN --pin OTISK_SHA256
+.\Install-AOAgent.ps1 -Server https://SERVER:8443 -Pin OTISK_SHA256
 ```
 
-Následující příkazy platí pro **starého agenta a port HTTP 8080**. Při čerstvé instalaci je 8080 ve výchozím stavu port HTTPS. Spusťte PowerShell jako správce a token zadejte na výzvu.
+Pro čerstvou instalaci změňte v příkazu port na `8080`. Pokud máte balíček `release/ai-observatory-agent-windows.zip`, rozbalte ho a spusťte stejný příkaz v jeho složce. Kompilátor nepotřebujete. Ze zdrojů nejdřív spusťte `.\build.ps1 Agent` a přejděte do `release/windows`. Zkratka `.\build.ps1 Install` zatím podporuje jen HTTP.
 
-```powershell
-.\build.ps1 Install -Server http://SERVER:8080
-& "$env:ProgramFiles\AIObservatory\ao-agent.exe" status
-```
-
-Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho složce spusťte `.\Install-AOAgent.ps1 -Server http://SERVER:8080`. Tato varianta nevyžaduje kompilátor. Ve složce s binárkou můžete po konfiguraci služby použít také:
+Stav služby ověříte příkazem `& "$env:ProgramFiles\AIObservatory\ao-agent.exe" status`. Ve složce s binárkou můžete po konfiguraci služby použít také
 
 ```powershell
 .\ao-agent.exe scan    # vypíše souhrn hlášení včetně OU bez odeslání (--json celé hlášení)
@@ -157,8 +152,11 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 
 ### Zabezpečení spojení (TLS a klíč stanice)
 
-**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server si má při prvním hlášení stanice uložit otisk klíče a další hlášení téže stanice s jiným klíčem odmítnout, dokud správce vazbu nezruší. Tuto část server zatím nemá, hlavičku dnes ignoruje. Starší agent bez klíče bude server dál přijímat a označí ho „bez klíče“.
+**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server nejdřív ověří sdílený token. Při prvním přijatém hlášení s klíčem uloží ke jménu stanice jen otisk SHA-256 klíče a čas vazby. Zkrácený otisk v detailu porovnejte s výpisem `ao-agent status`. Při prvním kontaktu rozhoduje první přijatý klíč, proto před nasazením chraňte přístup k serveru a sdílenému tokenu.
 
+- **Starý agent** může posílat bez klíče, dokud stanice nemá vazbu. V seznamu stanic i detailu má štítek „bez klíče“. Po přechodu všech stanic nastavte v `server.env` volbu `AO_REQUIRE_STATION_KEY=1` a restartujte službu. Pak i první hlášení bez klíče skončí chybou 403.
+- **Odmítnuté hlášení** u svázané stanice s jiným nebo chybějícím klíčem vrátí 403. Stav stanice ani události se nezmění. V detailu uvidíte počet a posledních pět pokusů s časem, IP a případným zkráceným otiskem. Platí retence `AO_RETENTION_DAYS`. Každý takový pokus zařadí upozornění do aktivních kanálů bez IP a otisku, v režimu `counts` i bez jména. Neplatný formát klíče vrací 400, neplatný sdílený token 401.
+- **Zrušení vazby** vyžaduje přihlášení. V detailu stanice rozbalte **Zrušit vazbu klíče**, napište jméno stanice a potvrďte. Historie zůstane zachovaná. Další přijaté hlášení s klíčem vytvoří novou vazbu. Úplné smazání stanice odstraní i vazbu a odmítnuté pokusy.
 - **Opakovaná instalace** (GPO skript při každém startu, hodinová úloha, `ao-agent install` přes starou verzi) klíč nemění.
 - **Odinstalace** (`ao-agent uninstall` i s `--purge`, `Uninstall-AOAgent.ps1`) klíč smaže. Po nové instalaci má stanice nový klíč, proto je potřeba na serveru zrušit její starou vazbu, jinak server hlášení odmítne. Totéž platí po reinstalaci Windows nebo obnovení stanice z image.
 - Neplatnou hodnotu `Key` (ruční úprava) agent nahradí novým klíčem. I pak je potřeba vazbu zrušit.
@@ -170,7 +168,7 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 # Otisk z certifikátu (PowerShell), na Debianu: openssl x509 -in cert.pem -noout -fingerprint -sha256
 (New-Object Security.Cryptography.X509Certificates.X509Certificate2 .\server.crt).GetCertHashString('SHA256')
 # Jedna stanice (jako správce), oddělovače : jsou povolené
-.\ao-agent.exe install --server https://SERVER:8443 --pin 3F2A9C1B...
+.\ao-agent.exe install --server https://SERVER:8443 --token TOKEN --pin 3F2A9C1B...
 # Nebo instalační skript (ručně i v GPO)
 .\Install-AOAgent.ps1 -Server https://SERVER:8443 -Pin 3F2A9C1B...
 ```
@@ -256,11 +254,12 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 164 testů prošlo (73 agent, 4 protokol, 87 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 186 testů prošlo (89 agent, 7 protokol, 90 server) |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
-| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. Vazbu klíče na serveru zatím server nemá |
-| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Proti skutečnému serveru **zatím neověřeno** |
+| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. |
+| Vazba na serveru | Na 127.0.0.1 ověřena první vazba, odmítnutí cizího a chybějícího klíče, oznámení, rušení vazby, starší agent, povinný klíč a návrat změn při chybě zápisu. |
+| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Spojení služby na stanici s nasazeným serverem **zatím neověřeno** |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | před zavedením TLS ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |

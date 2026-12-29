@@ -65,9 +65,12 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
     tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new().tls_config(Arc::new(client)).timeout(Duration::from_secs(5)).build();
         let send = |base: &str| {
-            let response = agent.post(&format!("{base}/api/v1/report"))
-                .set("Authorization","Bearer tttttttttttttttt").set("X-Forwarded-Proto","https")
-                .send_string(r#"{"hostname":"LAB"}"#).unwrap();
+            let mut request = agent.post(&format!("{base}/api/v1/report"))
+                .set("Authorization","Bearer tttttttttttttttt").set("X-Forwarded-Proto","https");
+            if base.starts_with("https://") {
+                request = request.set(proto::station::HEADER,&"5a".repeat(32));
+            }
+            let response = request.send_string(r#"{"hostname":"LAB"}"#).unwrap();
             assert_eq!(response.status(),200);
         };
         let page = |path: &str| agent.get(&format!("{secure}{path}")).call().unwrap().into_string().unwrap();
@@ -80,7 +83,14 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
         let html = page("/hosts");
         assert!(html.contains(&format!("--server {secure} --token TOKEN --pin {fingerprint}")));
         assert!(html.contains("HTTPS") && !html.contains("nešifrováno"));
-        assert!(page("/host/LAB").contains("HTTPS"));
+        let detail = page("/host/LAB");
+        let expected = proto::station::fingerprint(&"5a".repeat(32)).unwrap();
+        assert!(detail.contains("HTTPS") && detail.contains(&proto::station::short(&expected)));
+        assert!(html.contains(&format!("-Server {secure} -Pin {fingerprint}")));
+        let downgrade = agent.post(&format!("{http}/api/v1/report")).set("Authorization","Bearer tttttttttttttttt")
+            .send_string(r#"{"hostname":"LAB"}"#);
+        assert!(matches!(downgrade,Err(ureq::Error::Status(403,_))));
+        assert!(!page("/hosts").contains("nešifrováno"));
     }).await.unwrap();
     drop(slow);
     tx.send(()).unwrap();

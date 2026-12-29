@@ -2,6 +2,10 @@
 //!
 //! Configuration (environment, e.g. /etc/ai-observatory/server.env):
 //!   AO_LISTEN          address to bind, default 0.0.0.0:8080
+//!   AO_TLS_CERT        PEM certificate chain (leaf first)
+//!   AO_TLS_KEY         matching PEM key
+//!   AO_LISTEN_HTTP     optional plaintext address for older agents during migration
+//!   AO_REQUIRE_STATION_KEY  reject reports without a station key when set to 1
 //!   AO_DB              SQLite file, default /var/lib/ai-observatory/ao.db
 //!   AO_TOKEN           shared token the agents send (required)
 //!   AO_ADMIN_USER      dashboard login, default admin
@@ -41,6 +45,7 @@ use proto::{Ack, Report};
 type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
+    require_station_key: bool,
     tls_install: Option<(String, String)>,
     notifications: Option<notify::Config>,
     db: Database,
@@ -96,6 +101,12 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     if auth.strip_prefix("Bearer ") != Some(st.token.as_str()) {
         return ack(StatusCode::UNAUTHORIZED, false, "neplatný token");
     }
+    let mut keys = headers.get_all(proto::station::HEADER).iter();
+    let key = match (keys.next(), keys.next()) {
+        (None, _) => proto::station::presented(None),
+        (Some(value), None) => proto::station::presented(Some(value.to_str().unwrap_or(""))),
+        _ => proto::station::Presented::Malformed,
+    };
     let report: Report = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return ack(StatusCode::BAD_REQUEST, false, &format!("neplatný JSON: {e}")),
@@ -106,20 +117,24 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let at = now();
-        db::ingest_with_notifications(&mut conn, &report, &ip, at, https, st.notifications.as_ref())
-            .map_err(|e| e.to_string()).map(|fresh| (report, fresh))
+        let context = db::Reception { ip: &ip, now: now(), https, config: st.notifications.as_ref(),
+            key, required: st.require_station_key };
+        db::receive(&mut conn, &report, context).map(|result| (report, result))
     })
     .await;
     match res {
-        Ok(Ok((r, true))) => {
+        Ok(Ok((_, db::Outcome::Malformed))) => ack(StatusCode::BAD_REQUEST, false, "neplatný formát klíče stanice"),
+        Ok(Ok((_, db::Outcome::Required))) => ack(StatusCode::FORBIDDEN, false, "chybí povinný klíč stanice"),
+        Ok(Ok((_, db::Outcome::Refused))) =>
+            (StatusCode::FORBIDDEN, Json(serde_json::json!({"ok":false,"error":"station key mismatch"}))).into_response(),
+        Ok(Ok((r, db::Outcome::Accepted(true)))) => {
             println!(
                 "report {} ({}): {} nástrojů, {} nálezů, {} událostí",
                 r.hostname, addr.ip(), r.installs.len(), r.findings.len(), r.activity.len()
             );
             ack(StatusCode::OK, true, "přijato")
         }
-        Ok(Ok((r, false))) => {
+        Ok(Ok((r, db::Outcome::Accepted(false)))) => {
             // The agent resent a batch whose first delivery arrived; confirm it so the agent drops it.
             println!("report {} ({}): opakovaná dávka {}, události už jsou uložené", r.hostname, addr.ip(), r.report_id);
             ack(StatusCode::OK, true, "přijato, dávka už byla uložena")
@@ -239,8 +254,10 @@ async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> R
     }).await
 }
 async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    let can_unbind = !st.admin_password.is_empty();
     read_dashboard(&st, move |c| {
         let mut view = View::new(c, &q, "/host", now());
+        view.can_unbind = can_unbind;
         view.host = h;
         match web::host(c, &view) {
             Some(html) => Html(html).into_response(),
@@ -248,6 +265,24 @@ async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query
         }
     }).await
 }
+async fn p_unbind(State(st): State<Shared>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
+    if st.admin_password.is_empty() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !valid_hostname(&h) || form.get("confirm").map(|s| s.trim()) != Some(h.as_str()) {
+        return (StatusCode::BAD_REQUEST, "Název stanice nesouhlasí. Vazba zůstala zachována.").into_response();
+    }
+    let c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let expected = form.get("fingerprint").map(String::as_str).unwrap_or("");
+        match db::unbind(&c, &h, expected) {
+            Ok(true) => Redirect::to(&format!("/host/{h}")).into_response(),
+            Ok(false) => (StatusCode::CONFLICT, "Vazba již neodpovídá. Obnovte detail stanice.").into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn p_host_confirm(State(st): State<Shared>, Path(h): Path<String>) -> Response {
     read_dashboard(&st, move |c| {
         if db::host_exists(c, &h) {
@@ -413,7 +448,11 @@ async fn main() {
         eprintln!("Upozornění vypnuta. {e}");
         None
     });
-    let state: Shared = Arc::new(AppState { tls_install, db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
+    let require_station_key = match env("AO_REQUIRE_STATION_KEY", "0").as_str() {
+        "0" => false, "1" => true,
+        _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
+    };
+    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -506,6 +545,7 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))
         .route("/host/{h}", get(p_host))
+        .route("/host/{h}/unbind", post(p_unbind))
         .route("/host/{h}/delete", get(p_host_confirm).post(p_host_delete))
         .route("/users", get(p_users))
         .route("/user", get(p_user))
@@ -1366,6 +1406,7 @@ mod downloads {
     pub(super) fn state(dir: &std::path::Path, path: &str) -> Shared {
         let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
+            require_station_key: false,
             tls_install: None,
             notifications: None,
             db, reader,

@@ -481,7 +481,8 @@ fn downloads(available: Option<&str>, install: Option<&(String, String)>) -> Str
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)))
             .unwrap_or("SERVER:8080");
         let _ = write!(setup, r#"<p>Otisk certifikátu SHA-256 <code>{pin}</code></p>
-            <p>Porovnejte otisk s výpisem instalátoru serveru. Pro agenta s podporou <code>--pin</code> nahraďte TOKEN hodnotou AO_TOKEN.</p>
+            <p>Porovnejte otisk s výpisem instalátoru serveru. Skript si token vyžádá. Při přímé instalaci nahraďte TOKEN hodnotou AO_TOKEN.</p>
+            <pre>.\Install-AOAgent.ps1 -Server https://{address} -Pin {pin}</pre>
             <pre>.\ao-agent.exe install --server https://{address} --token TOKEN --pin {pin}</pre>"#);
     }
     let Some(version) = available else {
@@ -521,7 +522,8 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host')),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
-                h.computer_ou,h.computer_dn,h.https
+                h.computer_ou,h.computer_dn,h.https,h.station_fingerprint IS NOT NULL,
+                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname)
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
@@ -531,6 +533,10 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             r.get::<_, i64>(8)?, r.get::<_, i64>(9)?
         );
         let channel = transport(r.get(12)?);
+        let mut key = String::new();
+        if !r.get::<_,bool>(13)? { key.push_str(r#"<div><span class="b medium">bez klíče</span></div>"#); }
+        let refused: i64 = r.get(14)?;
+        if refused > 0 { let _ = write!(key, r#"<div class="b high">Odmítnutá hlášení · {refused}</div>"#); }
         let users: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
         let users = users.iter().map(|s| user_link(&s.user)).collect::<Vec<_>>().join(", ");
         let risk = format!("{}{}", if high > 0 { format!("<span class=\"b high\">{high} vys.</span> ") } else { String::new() }, if med > 0 { format!("<span class=\"b medium\">{med} stř.</span>") } else { String::new() });
@@ -541,7 +547,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             None => "",
         };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
-            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}</td>
+            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
             host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
@@ -641,6 +647,47 @@ pub fn web(c: &Connection, v: &View) -> String {
     layout("Webové AI", "/web", &b)
 }
 
+fn station_key(c: &Connection, v: &View) -> rusqlite::Result<String> {
+    let h = &v.host;
+    let (fp, bound): (Option<String>,Option<i64>) = c.query_row(
+        "SELECT station_fingerprint,bound_at FROM hosts WHERE hostname=?1", [h],
+        |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut html = String::from(r#"<section class="banner"><h2>Klíč stanice</h2>"#);
+    if let Some(fp) = fp {
+        let short = proto::station::short(&fp);
+        let _ = write!(html, "<p>Otisk <code>{}</code> · svázáno {}</p>", esc(&short), ts(bound.unwrap_or_default()));
+        if v.can_unbind {
+            let _ = write!(html, r#"<details><summary>Zrušit vazbu klíče…</summary>
+                <p>Po zrušení vazby rozhodne první hlášení s klíčem. Nejdřív ověřte, že jde o vaši stanici.</p>
+                <form method="post" action="/host/{}/unbind">
+                <input type="hidden" name="fingerprint" value="{}">
+                <label>Pro potvrzení napište přesně <strong>{}</strong>
+                <input required name="confirm" autocomplete="off" maxlength="63"></label>
+                <button class="danger" type="submit">Zrušit vazbu klíče</button></form></details>"#,
+                enc(h), esc(&short.replace(' ', "")), esc(h));
+        }
+    } else {
+        html.push_str(r#"<p><span class="b medium">bez klíče</span> První hlášení s klíčem vytvoří vazbu.</p>"#);
+    }
+    let total: i64 = c.query_row("SELECT COUNT(*) FROM station_refusals WHERE hostname=?1", [h], |r| r.get(0))?;
+    if total > 0 {
+        let _ = write!(html, r#"<h3>Odmítnutá hlášení · {total}</h3><p>Posledních až 5 pokusů</p><ul>"#);
+        let mut st = c.prepare("SELECT attempted_at,ip,short_fingerprint FROM station_refusals
+            WHERE hostname=?1 ORDER BY id DESC LIMIT 5")?;
+        let mut rows = st.query([h])?;
+        while let Some(row) = rows.next()? {
+            let reason = match row.get::<_,Option<String>>(2)? {
+                Some(short) => format!("pokus o hlášení s cizím klíčem · otisk <code>{}</code>",esc(&short)),
+                None => "pokus o hlášení bez klíče u svázané stanice".into(),
+            };
+            let _ = write!(html, "<li>{} · {} · {reason}</li>", ts(row.get(0)?), esc(&row.get::<_,String>(1)?));
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str("</section>");
+    Ok(html)
+}
+
 pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
@@ -667,6 +714,7 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),
         esc(&ver), ts(first), ts(last), ago(last, now)
     );
+    b.push_str(&station_key(c,v).unwrap_or_else(|_| empty("Stav klíče nelze načíst.")));
     b.push_str(&v.panel(c));
     if !errors.is_empty() {
         let _ = write!(b, "<h2>Upozornění agenta</h2><ul>{}</ul>", errors.iter().map(|e| format!("<li class=\"mono\">{}</li>", esc(e))).collect::<String>());
@@ -711,7 +759,7 @@ pub fn confirm_delete(host: &str, mismatch: bool) -> String {
     let h = esc(host);
     let path = enc(host);
     let body = format!(r#"<section class="confirm"><h1>Smazat data stanice {h}?</h1>
-        <p>Ze serveru trvale odstraníte záznam stanice, inventář, rizika, MCP servery, příkazy, dobu běhu a záznamy DNS. <strong>Tuto akci nelze vrátit.</strong></p>
+        <p>Ze serveru trvale odstraníte záznam stanice, vazbu klíče, odmítnuté pokusy, inventář, rizika, MCP servery, příkazy, dobu běhu a záznamy DNS. <strong>Tuto akci nelze vrátit.</strong></p>
         <p>Agent zůstane nainstalovaný. Při dalším hlášení se stanice znovu objeví bez původní historie. Seznam z AD zůstane zachovaný.</p>
         <form method="post" action="/host/{path}/delete">{error}
         <label>Pro potvrzení napište přesně <strong>{h}</strong>

@@ -365,6 +365,7 @@ mod tests {
 
         let (db, reader) = crate::connections(":memory:").unwrap();
         let state = Arc::new(crate::AppState {
+            require_station_key: false,
             tls_install: None,
             notifications: None,
             db,

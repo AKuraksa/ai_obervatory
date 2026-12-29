@@ -2,7 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use proto::Report;
+use proto::{station::{self, Presented, Verdict}, Report};
 
 /// Connection settings, applied on every open (not allowed inside a transaction).
 const PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;";
@@ -201,6 +201,17 @@ pub const MIGRATIONS: &[&str] = &[
      CREATE INDEX notification_host ON notification_events(hostname);",
     "ALTER TABLE webhook_queue ADD COLUMN permanent_failures INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE hosts ADD COLUMN https INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE hosts ADD COLUMN station_fingerprint TEXT;
+     ALTER TABLE hosts ADD COLUMN bound_at INTEGER;
+     CREATE TABLE station_refusals (
+         id INTEGER PRIMARY KEY,
+         hostname TEXT NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+         attempted_at INTEGER NOT NULL,
+         ip TEXT NOT NULL,
+         short_fingerprint TEXT
+     );
+     CREATE INDEX station_refusals_host ON station_refusals(hostname,id);
+     CREATE INDEX station_refusals_time ON station_refusals(attempted_at);"
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -287,12 +298,52 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
     ingest_with_notifications(conn, r, ip, now, false, None)
 }
 
-/// A duplicate event batch still updates station state. Only actual transitions
-/// to a new finding enqueue alerts, in the same transaction as the report.
+#[cfg(test)]
 pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, now: i64,
     https: bool, config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
-    let tx = conn.transaction()?;
-    let host = r.hostname.to_uppercase();
+    let context = Reception { ip, now, https, config, key: Presented::Missing, required: false };
+    match receive(conn, r, context)? {
+        Outcome::Accepted(fresh) => Ok(fresh),
+        _ => panic!("unexpected key refusal in legacy fixture"),
+    }
+}
+
+pub struct Reception<'a> {
+    pub ip: &'a str,
+    pub now: i64,
+    pub https: bool,
+    pub config: Option<&'a crate::notify::Config>,
+    pub key: Presented,
+    pub required: bool,
+}
+
+pub enum Outcome { Accepted(bool), Refused, Required, Malformed }
+
+pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rusqlite::Result<Outcome> {
+    let Reception { ip, now, https, config, key, required } = context;
+    let host = r.hostname.to_ascii_uppercase();
+    // Serialize the first binding with the entire snapshot, even across connections.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let bound: Option<String> = tx.query_row("SELECT station_fingerprint FROM hosts WHERE hostname=?1",
+        [&host], |row| row.get(0)).optional()?.flatten();
+    let binding = match station::verdict(bound.as_deref(), &key) {
+        Verdict::Malformed => return Ok(Outcome::Malformed),
+        Verdict::AcceptWithoutKey if required => return Ok(Outcome::Required),
+        Verdict::Refuse => {
+            let short = match key { Presented::Key(fp) => Some(station::short(&fp)), _ => None };
+            tx.execute("INSERT INTO station_refusals(hostname,attempted_at,ip,short_fingerprint)
+                VALUES (?1,?2,?3,?4)", params![host,now,ip,short])?;
+            if let Some(config) = config {
+                config.station_refusal(&tx, &host, now, short.is_none())?;
+            }
+            tx.commit()?;
+            return Ok(Outcome::Refused);
+        }
+        Verdict::Bind(fp) => Some(fp),
+        Verdict::Accept | Verdict::AcceptWithoutKey => None,
+    };
+    // A duplicate event batch still updates station state. Only actual transitions
+    // to a new finding enqueue alerts, in the same transaction as the report.
     let mut alert = crate::notify::Alert::default();
 
     tx.execute(
@@ -304,6 +355,10 @@ pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, no
             r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>(), https],
     )?;
 
+    if let Some(fp) = binding {
+        tx.execute("UPDATE hosts SET station_fingerprint=?2,bound_at=?3 WHERE hostname=?1",
+            params![host,fp,now])?;
+    }
     tx.execute("DELETE FROM user_ous WHERE hostname=?1", [&host])?;
     {
         let mut st = tx.prepare("INSERT OR REPLACE INTO user_ous(hostname,user,dn,ou,last_seen) VALUES (?,?,?,?,?)")?;
@@ -418,7 +473,13 @@ pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, no
         alert.enqueue(&tx, config, &host, now)?;
     }
     tx.commit()?;
-    Ok(fresh)
+    Ok(Outcome::Accepted(fresh))
+}
+
+pub fn unbind(c: &Connection, host: &str, expected: &str) -> rusqlite::Result<bool> {
+    // A stale confirmation must not revoke a replacement key.
+    Ok(c.execute("UPDATE hosts SET station_fingerprint=NULL,bound_at=NULL
+        WHERE hostname=?1 AND substr(station_fingerprint,1,16)=?2", params![host,expected])? == 1)
 }
 
 /// Event sections: usage, activity and web are added to what is stored.
@@ -461,6 +522,7 @@ fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> r
 pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Result<()> {
     let cutoff = now - retention_days * 86400;
     let cutoff_day = day_of(cutoff);
+    conn.execute("DELETE FROM station_refusals WHERE attempted_at < ?1", [cutoff])?;
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;

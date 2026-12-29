@@ -1,3 +1,5 @@
+mod station;
+
 use super::*;
 use super::delivery::{client, deliver};
 use super::message::Counts;
@@ -34,7 +36,7 @@ fn configured(vars: &[(&str,&str)]) -> Config {
 
 fn state(config: Option<Config>) -> crate::Shared {
     let (db,reader) = crate::connections(":memory:").unwrap();
-    Arc::new(crate::AppState { tls_install:None,db,reader,notifications:config, token:"test-token-1234567890".into(),
+    Arc::new(crate::AppState { require_station_key:false,tls_install:None,db,reader,notifications:config, token:"test-token-1234567890".into(),
         admin_user:"admin".into(),admin_password:"test".into(),retention_days:180,agent_dir:Default::default() })
 }
 
@@ -340,7 +342,7 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
         assert!(matches!(client.post(url).call(), Err(ureq::Error::Status(401,_))));
         let auth = "Basic YWRtaW46dGVzdA==";
         let origin = target.strip_suffix("/notifications").unwrap();
-        for path in ["/host/LAB/delete", "/finding/1", "/coverage/import", "/notifications/test"] {
+        for path in ["/host/LAB/delete", "/host/LAB/unbind", "/finding/1", "/coverage/import", "/notifications/test"] {
             for (key,value) in [("sec-fetch-site","cross-site"), ("sec-fetch-site","same-site"),
                 ("Origin","http://127.0.0.1:1"), ("Origin","null")] {
                 let forged = client.post(&format!("{origin}{path}")).set("Authorization",auth).set(key,value);

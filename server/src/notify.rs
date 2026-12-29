@@ -143,6 +143,13 @@ impl Config {
         Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, detail, digest }))
     }
 
+    pub fn station_refusal(&self, c: &Connection, host: &str, at: i64, missing: bool) -> Result<()> {
+        let hostname = (self.detail != Detail::Counts).then(|| host.to_owned());
+        let text = if missing { "pokus o hlášení bez klíče u svázané stanice" }
+                   else { "pokus o hlášení s cizím klíčem" };
+        self.queue(c, host, at, Message::StationKey { at, hostname, text: text.into() })
+    }
+
     fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
         let payload = serde_json::to_string(&data)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
