@@ -86,7 +86,7 @@ pub fn detail(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
         if !active { b.push_str("<p>Poslední hlášení už nález neobsahuje.</p>"); }
         if let Some(a) = advice { b.push_str(&explain(a)); }
         else { b.push_str("<p>vysvětlení zatím není</p>"); }
-        if !control && active && source.is_empty() {
+        if !control && active && source.is_empty() && crate::auth::show_controls() {
             let note = field("note")?;
             let _ = write!(b, r#"<h2>Stav nálezu</h2><div class="banner"><strong>{}</strong> · {}<p class="note">{}</p>
                 <form method="post" action="/finding/{id}"><label>Poznámka (povinná při přijetí rizika)

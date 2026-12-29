@@ -9,10 +9,15 @@
 //!   AO_DB              SQLite file, default /var/lib/ai-observatory/ao.db
 //!   AO_TOKEN           shared token the agents send (required)
 //!   AO_ADMIN_USER      dashboard login, default admin
-//!   AO_ADMIN_PASSWORD  dashboard password (required)
+//!   AO_ADMIN_PASSWORD  first administrator password, required on bootstrap
+//!   AO_BASIC_AUTH      opt in to preemptive Basic for scripts (1)
+//!   AO_SESSION_IDLE_SECONDS  idle session lifetime, default 28800
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
 
 pub mod charts;
+mod auth;
+use auth::Actor;
+use axum::Extension;
 mod coverage;
 mod db;
 mod web;
@@ -31,13 +36,12 @@ use tokio::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
-use base64::Engine;
 use rusqlite::Connection;
 
 use proto::{Ack, Report};
@@ -51,8 +55,7 @@ struct AppState {
     db: Database,
     reader: Database,
     token: String,
-    admin_user: String,
-    admin_password: String,
+    auth: auth::Config,
     retention_days: i64,
     /// Agent build offered for download (filled by build.sh / install.sh).
     agent_dir: std::path::PathBuf,
@@ -165,35 +168,17 @@ fn same_origin(headers: &HeaderMap, https: bool) -> bool {
     })
 }
 
-async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    if req.method() == axum::http::Method::POST && !same_origin(req.headers(), st.tls_install.is_some()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if st.admin_password.is_empty() {
-        return next.run(req).await;
-    }
-    let ok = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .is_some_and(|s| s == format!("{}:{}", st.admin_user, st.admin_password));
-    if ok {
-        next.run(req).await
-    } else {
-        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"AI Observatory\", charset=\"UTF-8\"")], "Přihlaste se").into_response()
-    }
-}
-
 // Queue readers asynchronously so waiting pages cannot exhaust the blocking pool.
 // A single deferred transaction keeps the whole page on one WAL snapshot.
 async fn read_dashboard(st: &Shared, render: impl FnOnce(&Connection) -> Response + Send + 'static) -> Response {
+    let viewer = auth::VIEWER.try_with(Clone::clone).ok();
     let mut reader = st.reader.clone().lock_owned().await;
     tokio::task::spawn_blocking(move || {
         let Ok(tx) = reader.transaction() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-        render(&tx)
+        match viewer {
+            Some(user) => auth::VIEWER.sync_scope(user, || render(&tx)),
+            None => render(&tx),
+        }
     }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -225,7 +210,7 @@ async fn p_coverage(State(st): State<Shared>, Query(q): Query<filters::Query>) -
     .await
 }
 
-async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn p_coverage_import(State(st): State<Shared>, Extension(actor): Extension<Actor>, headers: HeaderMap, body: Bytes) -> Response {
     let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let computers = match coverage::file(kind, &body).and_then(coverage::parse) {
         Ok(list) => list,
@@ -234,13 +219,11 @@ async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: B
             return (StatusCode::BAD_REQUEST, Html(web::layout("Chyba importu", "/coverage", &b))).into_response();
         }
     };
-    let mut c = st.db.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || match coverage::import(&mut c, computers) {
-        Ok(()) => Redirect::to("/coverage").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Seznam se nepodařilo uložit.").into_response(),
-    })
-    .await
-    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    auth::admin_write(&st, actor, move |tx, actor| {
+        coverage::replace(tx, computers)?;
+        actor.log(tx, "coverage.import", "AD")?;
+        Ok(Redirect::to("/coverage").into_response())
+    }).await
 }
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
@@ -253,9 +236,10 @@ async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> R
         web::hosts(c, &v)
     }).await
 }
-async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
-    let can_unbind = !st.admin_password.is_empty();
-    read_dashboard(&st, move |c| {
+async fn p_host(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    let can_unbind = actor.admin && !st.auth.disabled;
+    let target = h.clone();
+    let response = read_dashboard(&st, move |c| {
         let mut view = View::new(c, &q, "/host", now());
         view.can_unbind = can_unbind;
         view.host = h;
@@ -263,24 +247,21 @@ async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query
             Some(html) => Html(html).into_response(),
             None => (StatusCode::NOT_FOUND, Html(web::layout("Nenalezeno", "/hosts", "<h1>Stanice nenalezena</h1>"))).into_response(),
         }
-    }).await
+    }).await;
+    auth::viewed(&st, actor, "host.view", target, response).await
 }
-async fn p_unbind(State(st): State<Shared>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
-    if st.admin_password.is_empty() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn p_unbind(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
     if !valid_hostname(&h) || form.get("confirm").map(|s| s.trim()) != Some(h.as_str()) {
         return (StatusCode::BAD_REQUEST, "Název stanice nesouhlasí. Vazba zůstala zachována.").into_response();
     }
-    let c = st.db.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || {
+    auth::admin_write(&st, actor, move |tx, actor| {
         let expected = form.get("fingerprint").map(String::as_str).unwrap_or("");
-        match db::unbind(&c, &h, expected) {
-            Ok(true) => Redirect::to(&format!("/host/{h}")).into_response(),
-            Ok(false) => (StatusCode::CONFLICT, "Vazba již neodpovídá. Obnovte detail stanice.").into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        if !db::unbind(tx, &h, expected)? {
+            return Ok((StatusCode::CONFLICT, "Vazba již neodpovídá. Obnovte detail stanice.").into_response());
         }
-    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        actor.log(tx, "host.unbind", &h)?;
+        Ok(Redirect::to(&format!("/host/{h}")).into_response())
+    }).await
 }
 
 async fn p_host_confirm(State(st): State<Shared>, Path(h): Path<String>) -> Response {
@@ -292,26 +273,42 @@ async fn p_host_confirm(State(st): State<Shared>, Path(h): Path<String>) -> Resp
         }
     }).await
 }
-async fn p_host_delete(State(st): State<Shared>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
+async fn p_host_delete(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
     if !valid_hostname(&h) || form.get("confirm").map(|s| s.trim()) != Some(h.as_str()) {
         return (StatusCode::BAD_REQUEST, Html(web::confirm_delete(&h, true))).into_response();
     }
-    let mut c = st.db.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || {
-        if db::host_exists(&c, &h) && db::delete_host(&mut c, &h).is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    auth::admin_write(&st, actor, move |tx, actor| {
+        if db::host_exists(tx, &h) {
+            db::delete_host_data(tx, &h)?;
+            actor.log(tx, "host.delete", &h)?;
         }
-        Redirect::to("/hosts").into_response()
-    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        Ok(Redirect::to("/hosts").into_response())
+    }).await
 }
 async fn p_users(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     page(&st, move |c| web::users(c, &View::new(c, &q, "/users", now()))).await
 }
-async fn p_user(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
+async fn p_user(State(st): State<Shared>, Extension(actor): Extension<Actor>, Query(q): Query<filters::Query>) -> Response {
     if q.get("name").is_none_or(|name| name.is_empty()) {
         return Redirect::to("/users").into_response();
     }
-    page(&st, move |c| web::user(c, &View::new(c, &q, "/user", now()))).await
+    let target = q["name"].clone();
+    // Do not copy arbitrary query text into the audit log.
+    let response = read_dashboard(&st, move |c| {
+        let known = c.query_row("SELECT EXISTS(
+            SELECT 1 FROM user_ous WHERE user=?1 UNION ALL SELECT 1 FROM installs WHERE user=?1
+            UNION ALL SELECT 1 FROM activity WHERE user=?1 UNION ALL SELECT 1 FROM usage WHERE user=?1
+            UNION ALL SELECT 1 FROM mcp WHERE user=?1 UNION ALL SELECT 1 FROM findings WHERE user=?1
+            UNION ALL SELECT 1 FROM hosts,json_each(sessions) WHERE value->>'user'=?1
+            UNION ALL SELECT 1 FROM hosts,json_each(profiles) WHERE value=?1)",
+            [&q["name"]], |r| r.get::<_, bool>(0));
+        match known {
+            Ok(true) => Html(web::user(c, &View::new(c, &q, "/user", now()))).into_response(),
+            Ok(false) => (StatusCode::NOT_FOUND, "Uživatel nenalezen.").into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await;
+    auth::viewed(&st, actor, "user.view", target, response).await
 }
 async fn p_tools(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     page(&st, move |c| web::tools(c, &View::new(c, &q, "/tools", now()))).await
@@ -331,16 +328,15 @@ async fn p_finding(State(st): State<Shared>, Path(id): Path<i64>) -> Response {
     }).await
 }
 
-async fn p_change_finding(State(st): State<Shared>, Path(id): Path<i64>, Form(form): Form<filters::Query>) -> Response {
-    let c = st.db.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || {
+async fn p_change_finding(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(id): Path<i64>, Form(form): Form<filters::Query>) -> Response {
+    auth::admin_write(&st, actor, move |tx, actor| {
         let field = |key| form.get(key).map(String::as_str).unwrap_or("");
-        match db::change_finding(&c, id, field("state"), field("note"), now()) {
-            Ok(true) => Redirect::to(&format!("/finding/{id}")).into_response(),
-            Ok(false) => (StatusCode::BAD_REQUEST, "Stav nelze uložit. Přijaté riziko vyžaduje poznámku do 2 000 znaků.").into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        if !db::change_finding(tx, id, field("state"), field("note"), now())? {
+            return Ok((StatusCode::BAD_REQUEST, "Stav nelze uložit. Přijaté riziko vyžaduje poznámku do 2 000 znaků.").into_response());
         }
-    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        actor.log(tx, &format!("finding.{}", field("state")), &id.to_string())?;
+        Ok(Redirect::to(&format!("/finding/{id}")).into_response())
+    }).await
 }
 
 async fn p_findings(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
@@ -355,9 +351,10 @@ async fn p_mcp(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Res
 async fn p_web(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     page(&st, move |c| web::web(c, &View::new(c, &q, "/web", now()))).await
 }
-async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+async fn p_export(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(file): Path<String>) -> Response {
     let kind = file.trim_end_matches(".csv").to_string();
-    read_dashboard(&st, move |c| {
+    let target = format!("{kind}.csv");
+    let response = read_dashboard(&st, move |c| {
         match web::export(c, &kind) {
             Some(csv) => (
                 [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
@@ -366,7 +363,8 @@ async fn p_export(State(st): State<Shared>, Path(file): Path<String>) -> Respons
                 .into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         }
-    }).await
+    }).await;
+    auth::viewed(&st, actor, "export", target, response).await
 }
 
 async fn p_download(State(st): State<Shared>, Path(file): Path<String>) -> Response {
@@ -417,17 +415,11 @@ async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
     let db_path = env("AO_DB", "/var/lib/ai-observatory/ao.db");
     let token = env("AO_TOKEN", "");
-    let admin_user = env("AO_ADMIN_USER", "admin");
-    let admin_password = env("AO_ADMIN_PASSWORD", "");
     let retention_days: i64 = env("AO_RETENTION_DAYS", "180").parse().unwrap_or(180).clamp(7, 3650);
     let agent_dir = std::path::PathBuf::from(env("AO_AGENT_DIR", "/usr/local/share/ai-observatory"));
 
     if token.len() < 16 {
         eprintln!("AO_TOKEN musí mít alespoň 16 znaků.");
-        std::process::exit(2);
-    }
-    if admin_password.is_empty() && std::env::var("AO_NO_AUTH").as_deref() != Ok("1") {
-        eprintln!("Nastavte AO_ADMIN_PASSWORD (nebo AO_NO_AUTH=1 pro test bez přihlášení).");
         std::process::exit(2);
     }
     let http = env("AO_LISTEN_HTTP", "");
@@ -443,6 +435,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let auth = auth::Config::from_env(&mut *db.lock().await)
+        .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     maintain(&mut *db.lock().await, now(), retention_days);
     let notifications = notify::Config::from_env(&listen, identity.is_some()).unwrap_or_else(|e| {
         eprintln!("Upozornění vypnuta. {e}");
@@ -452,7 +446,7 @@ async fn main() {
         "0" => false, "1" => true,
         _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
     };
-    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
+    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, auth, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -559,7 +553,8 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/web", get(p_web))
         .route("/export/{file}", get(p_export))
         .route("/download/{file}", get(p_download))
-        .route_layer(middleware::from_fn_with_state(state, basic_auth))
+        .merge(auth::routes())
+        .route_layer(middleware::from_fn_with_state(state, auth::access))
 }
 
 #[cfg(test)]
@@ -1411,8 +1406,7 @@ mod downloads {
             notifications: None,
             db, reader,
             token: "t".repeat(16),
-            admin_user: "admin".into(),
-            admin_password: String::new(),
+            auth: auth::Config::local(),
             retention_days: 180,
             agent_dir: dir.to_path_buf(),
         })
@@ -1540,7 +1534,7 @@ mod downloads {
         assert!(html.contains(r#"href="/host/LAB01">Zrušit"#) && html.contains("nelze vrátit"));
         for name in [None, Some("LAB02"), Some("LAB01")] {
             let form = name.map(|n| ("confirm".into(), n.to_string())).into_iter().collect();
-            let result = p_host_delete(State(st.clone()), path(), Form(form)).await;
+            let result = p_host_delete(State(st.clone()), Extension(Actor::local("127.0.0.1".into())), path(), Form(form)).await;
             let ok = name == Some("LAB01");
             assert_eq!(result.status(), if ok { StatusCode::SEE_OTHER } else { StatusCode::BAD_REQUEST });
             let c = st.db.lock().await;

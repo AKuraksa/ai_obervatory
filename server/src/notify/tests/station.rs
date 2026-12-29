@@ -96,6 +96,8 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
     }).await.unwrap();
     let mut c = st.db.lock().await;
     assert_eq!(stored(&c).0,Some(other));
+    assert_eq!(c.query_row("SELECT count(*) FROM audit_log WHERE action='host.unbind' AND target='LAB'
+        AND actor='admin' AND ip='127.0.0.1'", [], |r| r.get::<_,i64>(0)).unwrap(),1);
     db::delete_host(&mut c,"LAB").unwrap();
     for table in ["station_refusals","station_key_alerts","hosts","webhook_queue"] {
         assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r| r.get::<_,i64>(0)).unwrap(),0);

@@ -9,7 +9,7 @@ use crate::filters::View;
 use proto::{tool_name, Severity};
 use crate::charts::{bar_chart, Orientation};
 
-const CSS: &str = include_str!("dashboard.css");
+pub const CSS: &str = include_str!("dashboard.css");
 
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
@@ -117,6 +117,7 @@ pub fn layout(title: &str, active: &str, body: &str) -> String {
         let on = if href == active { r#" aria-current="page""# } else { "" };
         let _ = write!(n, r#"<a href="{href}"{on}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{icon}"/></svg>{label}</a>"#);
     }
+    n.push_str(&crate::auth::navigation(active));
     format!(r##"<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>{} · AI Observatory</title><style>{CSS}</style></head><body>
         <a class="skip" href="#content">Přejít na obsah</a>
@@ -502,7 +503,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
     let mut b = format!(r#"<div class="heading"><h1>Stanice</h1>{}</div>{}{panel}"#,
-        agent_notice(c, v), downloads(available, v.tls_install.as_ref()));
+        agent_notice(c, v), if crate::auth::show_controls() { downloads(available, v.tls_install.as_ref()) } else { String::new() });
     if v.other_agent && available.is_none() {
         b.push_str(&empty("Bez dostupné verze nelze porovnat agenty. Zrušte filtry pro zobrazení všech stanic."));
         return layout("Stanice", "/hosts", &b);
@@ -746,9 +747,11 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
     b.push_str(&dns);
     b.push_str("</div></div><h2>Příkazy spuštěné AI agenty</h2>");
     b.push_str(&activity_table(c, v));
-    let _ = write!(b, r#"<section class="manage"><div><h2>Správa dat stanice</h2>
+    if crate::auth::show_controls() {
+        let _ = write!(b, r#"<section class="manage"><div><h2>Správa dat stanice</h2>
         Smazání historie na serveru je nevratné.</div>
         <a class="btn outline" href="/host/{}/delete">Smazat data stanice…</a></section>"#, enc(h));
+    }
     Some(layout(h, "/hosts", &b))
 }
 

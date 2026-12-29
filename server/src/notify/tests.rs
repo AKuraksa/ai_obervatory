@@ -36,8 +36,9 @@ fn configured(vars: &[(&str,&str)]) -> Config {
 
 fn state(config: Option<Config>) -> crate::Shared {
     let (db,reader) = crate::connections(":memory:").unwrap();
+    let auth = crate::auth::Config::scripts(&db);
     Arc::new(crate::AppState { require_station_key:false,tls_install:None,db,reader,notifications:config, token:"test-token-1234567890".into(),
-        admin_user:"admin".into(),admin_password:"test".into(),retention_days:180,agent_dir:Default::default() })
+        auth,retention_days:180,agent_dir:Default::default() })
 }
 
 async fn receive(st: &crate::Shared, input: &'static str) {
@@ -331,7 +332,7 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
     tokio::spawn(async move { axum::serve(sink,app).await.unwrap() });
 
     let st = state(Some(config));
-    let dashboard = crate::dashboard(st.clone()).with_state(st.clone());
+    let dashboard = crate::dashboard(st.clone()).with_state(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/notifications",listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener,dashboard).await.unwrap() });

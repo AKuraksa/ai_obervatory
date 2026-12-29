@@ -223,6 +223,27 @@ pub const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX station_key_due ON station_key_alerts(channel,next_at)
          WHERE pending>0 AND job IS NULL;",
+    "CREATE TABLE accounts (
+         username TEXT PRIMARY KEY NOT NULL,
+         role TEXT NOT NULL CHECK(role IN ('admin','reader')),
+         blocked INTEGER NOT NULL DEFAULT 0,
+         must_change INTEGER NOT NULL DEFAULT 0,
+         revision INTEGER NOT NULL DEFAULT 1,
+         salt BLOB NOT NULL, iterations INTEGER NOT NULL, password_hash BLOB NOT NULL
+     );
+     CREATE TABLE dashboard_sessions (
+         id_hash BLOB PRIMARY KEY NOT NULL,
+         username TEXT NOT NULL REFERENCES accounts(username),
+         expires INTEGER NOT NULL
+     );
+     CREATE INDEX session_owner ON dashboard_sessions(username);
+     CREATE INDEX session_expiry ON dashboard_sessions(expires);
+     CREATE TABLE audit_log (
+         id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+         actor TEXT NOT NULL, ip TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL
+     );
+     CREATE INDEX audit_time ON audit_log(at);
+     CREATE INDEX login_failures ON audit_log(ip,at) WHERE action='login.failed';",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -533,6 +554,8 @@ fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> r
 pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Result<()> {
     let cutoff = now - retention_days * 86400;
     let cutoff_day = day_of(cutoff);
+    conn.execute("DELETE FROM audit_log WHERE at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM dashboard_sessions WHERE expires <= ?1", [now])?;
     conn.execute("DELETE FROM station_refusals WHERE attempted_at < ?1", [cutoff])?;
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
@@ -557,8 +580,14 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
     conn.query_row("SELECT 1 FROM hosts WHERE hostname=?1", [host], |_| Ok(())).optional().ok().flatten().is_some()
 }
 
+#[cfg(test)]
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    delete_host_data(&tx, host)?;
+    tx.commit()
+}
+
+pub fn delete_host_data(tx: &rusqlite::Transaction, host: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM notification_events WHERE hostname=?1", [host])?;
     tx.execute("DELETE FROM webhook_queue WHERE batch_until IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM notification_events WHERE job=webhook_queue.id
@@ -566,7 +595,7 @@ pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
-    tx.commit()
+    Ok(())
 }
 
 pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64) -> rusqlite::Result<bool> {
