@@ -374,12 +374,12 @@ mod tests {
         let state = Arc::new(crate::AppState {
             require_station_key: false,
             tls_install: None,
-            notifications: None,
+            notifications: Default::default(),
             auth: crate::auth::Config::scripts(&db),
             db,
             reader,
             token: "test-token-1234567890".into(),
-            retention_days: 180,
+            settings: crate::settings::Live::testing(&[]),
             agent_dir: Default::default(),
         });
         let app = crate::dashboard(state.clone()).with_state(state).into_make_service_with_connect_info::<std::net::SocketAddr>();

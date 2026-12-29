@@ -2,6 +2,9 @@
 mod accounts;
 mod ldap;
 mod pages;
+#[cfg(test)]
+pub(crate) use ldap::fake;
+pub(crate) use ldap::{Directory, Outcome};
 pub use pages::navigation;
 #[cfg(test)]
 mod tests;
@@ -24,7 +27,15 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use rusqlite::{params, Connection, OptionalExtension, Result, Transaction};
-use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use std::{
+    net::SocketAddr,
+    num::NonZeroU32,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, RwLock,
+    },
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 
 const COOKIE: &str = "__Host-ao";
@@ -36,40 +47,61 @@ const ITERATIONS: u32 = 600_000;
 const ERROR: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
 static HASH_SLOTS: Semaphore = Semaphore::const_new(2);
 
+/// Active directory configuration. The generation changes with every
+/// replacement, so a sign-in verified against an older one cannot finish.
+#[derive(Default)]
+struct Current {
+    generation: u64,
+    directory: Option<Arc<ldap::Directory>>,
+}
+
 pub struct Config {
     pub disabled: bool,
     basic: bool,
     /// AO_ALLOW_HTTP_LOGIN=1: sign-in without TLS from other hosts (debugging only).
     pub http_login: bool,
-    idle: i64,
-    directory: Option<ldap::Directory>,
+    idle: AtomicI64,
+    directory: RwLock<Current>,
+}
+
+/// Idle session lifetime from AO_SESSION_IDLE_SECONDS.
+pub fn idle_seconds(get: impl Fn(&str, &str) -> String) -> std::result::Result<i64, &'static str> {
+    get("AO_SESSION_IDLE_SECONDS", &IDLE.to_string())
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=31_536_000).contains(n))
+        .ok_or("AO_SESSION_IDLE_SECONDS musí být 1 až 31536000.")
 }
 
 impl Config {
     #[cfg(test)]
     pub fn local() -> Self {
+        Self::testing(None, true, false, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing(directory: Option<Directory>, disabled: bool, basic: bool, http_login: bool) -> Self {
         Self {
-            disabled: true,
-            basic: false,
-            http_login: false,
-            idle: IDLE,
-            directory: None,
+            disabled,
+            basic,
+            http_login,
+            idle: AtomicI64::new(IDLE),
+            directory: RwLock::new(Current { generation: 0, directory: directory.map(Arc::new) }),
         }
     }
 
-    pub fn from_env(c: &mut Connection) -> std::result::Result<Self, &'static str> {
+    /// `directory` and `idle` come from the settings (server.env, then the database).
+    pub fn from_env(
+        c: &mut Connection,
+        directory: Option<Directory>,
+        idle: i64,
+    ) -> std::result::Result<Self, &'static str> {
         let disabled = crate::env("AO_NO_AUTH", "0") == "1";
         let http_login = match crate::env("AO_ALLOW_HTTP_LOGIN", "0").as_str() {
             "0" => false,
             "1" => true,
             _ => return Err("AO_ALLOW_HTTP_LOGIN musí být 0 nebo 1."),
         };
-        let idle = crate::env("AO_SESSION_IDLE_SECONDS", &IDLE.to_string())
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (1..=31_536_000).contains(n))
-            .ok_or("AO_SESSION_IDLE_SECONDS musí být 1 až 31536000.")?;
-        let directory = ldap::Directory::parse(crate::env)?;
         if !disabled {
             bootstrap(
                 c,
@@ -83,25 +115,107 @@ impl Config {
         c.execute("DELETE FROM dashboard_sessions WHERE hard_expires IS NOT NULL", [])
             .map_err(|_| "Nelze ukončit staré relace AD.")?;
         Ok(Self {
-            directory,
+            directory: RwLock::new(Current { generation: 0, directory: directory.map(Arc::new) }),
             disabled,
             basic: crate::env("AO_BASIC_AUTH", "0") == "1",
             http_login,
-            idle,
+            idle: AtomicI64::new(idle),
         })
     }
 
     #[cfg(test)]
     pub fn scripts(db: &crate::Database) -> Self {
         bootstrap(&mut db.try_lock().unwrap(), "admin", "test").unwrap();
-        Self {
-            disabled: false,
-            basic: true,
-            http_login: false,
-            idle: IDLE,
-            directory: None,
-        }
+        Self::testing(None, false, true, false)
     }
+
+    fn current(&self) -> (u64, Option<Arc<Directory>>) {
+        let current = self.directory.read().unwrap_or_else(|e| e.into_inner());
+        (current.generation, current.directory.clone())
+    }
+
+    pub(crate) fn directory(&self) -> Option<Arc<Directory>> {
+        self.current().1
+    }
+
+    fn generation(&self) -> u64 {
+        self.current().0
+    }
+
+    fn idle(&self) -> i64 {
+        self.idle.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_idle(&self, seconds: i64) {
+        self.idle.store(seconds, Ordering::Relaxed);
+    }
+
+    /// Replace the directory and end every AD session in the same transaction.
+    /// Call it while holding the writer, so no sign-in can finish in between.
+    pub(crate) fn replace_directory(&self, tx: &Transaction, directory: Option<Directory>) -> Result<()> {
+        tx.execute("DELETE FROM dashboard_sessions WHERE hard_expires IS NOT NULL", [])?;
+        let mut current = self.directory.write().unwrap_or_else(|e| e.into_inner());
+        current.generation += 1;
+        current.directory = directory.map(Arc::new);
+        Ok(())
+    }
+}
+
+/// Every 15 minutes with a service account: end the sessions of AD accounts
+/// that lost their group or were disabled, and apply role changes.
+pub const RECHECK: Duration = Duration::from_secs(15 * 60);
+
+pub async fn recheck(st: &Shared) -> std::result::Result<usize, StatusCode> {
+    let (generation, Some(directory)) = st.auth.current() else { return Ok(0) };
+    if !directory.has_service() {
+        return Ok(0);
+    }
+    let names = write(st, |tx| {
+        let mut q = tx.prepare(
+            "SELECT DISTINCT username FROM dashboard_sessions JOIN accounts USING(username)
+             WHERE kind='ad' AND blocked=0 AND expires>?1 AND hard_expires>?1 ORDER BY username",
+        )?;
+        let names = q.query_map([now()], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>>>()?;
+        Ok(names)
+    })
+    .await?;
+    let mut changed = 0;
+    for name in names {
+        let outcome = directory.recheck(&name).await;
+        let st2 = st.clone();
+        changed += write(st, move |tx| {
+            // The directory changed meanwhile: its own replacement ended AD sessions.
+            if st2.auth.generation() != generation {
+                return Ok(0);
+            }
+            let known = format!("{name} (AD)");
+            Ok(match outcome {
+                ldap::Outcome::NoGroup => {
+                    tx.execute("UPDATE accounts SET blocked=1 WHERE username=?1 AND kind='ad'", [&name])?;
+                    accounts::revoke(tx, &name)?;
+                    audit(tx, &known, "", "account.ad.denied", &name)?;
+                    1
+                }
+                ldap::Outcome::Member { admin } => {
+                    let role = if admin { "admin" } else { "reader" };
+                    if tx.execute(
+                        "UPDATE accounts SET role=?2 WHERE username=?1 AND kind='ad' AND role<>?2",
+                        params![name, role],
+                    )? > 0
+                    {
+                        accounts::revoke(tx, &name)?;
+                        audit(tx, &known, "", &format!("account.ad.{role}"), &name)?;
+                        1
+                    } else {
+                        0
+                    }
+                }
+                ldap::Outcome::Invalid | ldap::Outcome::Unavailable => 0,
+            })
+        })
+        .await?;
+    }
+    Ok(changed)
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -176,6 +290,8 @@ pub struct Actor {
     forced: bool,
     revision: i64,
     session: Option<Vec<u8>>,
+    /// A stored setting is invalid and its feature is off (navigation badge).
+    settings_warning: bool,
 }
 
 // Only for rendering navigation and controls. Access checks use the request extension.
@@ -195,6 +311,7 @@ impl Actor {
             forced: false,
             revision: 0,
             session: None,
+            settings_warning: false,
         }
     }
 
@@ -207,6 +324,7 @@ impl Actor {
             forced: row.get("must_change")?,
             revision: row.get("revision")?,
             session: None,
+            settings_warning: false,
         })
     }
 
@@ -217,7 +335,7 @@ impl Actor {
             params![self.name,self.revision,self.session,now()],|r| r.get(0))
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         if self.ad {
             format!("{} (AD)", self.name)
         } else {
@@ -323,7 +441,7 @@ fn redirect(path: &str, id: &str, plain: bool) -> Response {
 }
 
 async fn resume(st: &Shared, ip: String, hash: Vec<u8>) -> std::result::Result<Option<Actor>, StatusCode> {
-    let idle = st.auth.idle;
+    let idle = st.auth.idle();
     write(st, move |tx| {
         let at = now();
         let mut actor = tx
@@ -402,7 +520,8 @@ async fn authenticate(
     mode: Mode,
 ) -> std::result::Result<(Actor, String), StatusCode> {
     let slot = HASH_SLOTS.acquire().await.map_err(|_| ERROR)?;
-    let directory_name = st.auth.directory.as_ref().and_then(|d| d.account(&login.username));
+    let (generation, directory) = st.auth.current();
+    let directory_name = directory.as_ref().and_then(|d| d.account(&login.username));
     let attempt = write(st, move |tx| {
         let failures: u32 = tx.query_row(
             "SELECT count(*) FROM audit_log WHERE action='login.failed' AND ip=?1 AND at>?2",
@@ -436,7 +555,7 @@ async fn authenticate(
     .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
     let (account, domain, ip, password, failures) = attempt;
     let script = matches!(mode, Mode::Basic);
-    let verification = if let (Some(name), Some(directory)) = (domain, st.auth.directory.as_ref()) {
+    let verification = if let (Some(name), Some(directory)) = (domain, directory.as_ref()) {
         drop(slot);
         let outcome = directory.check(&name, &password).await;
         Verification::Domain(name, outcome)
@@ -456,9 +575,21 @@ async fn authenticate(
         .map_err(|_| ERROR)?
         .map_err(|_| ERROR)?
     };
-    let idle = st.auth.idle;
-    let maximum = st.auth.directory.as_ref().map(|d| d.max_session);
-    let user = write(st, move |tx| finish_login(tx, verification, &ip, mode, idle, maximum)).await?;
+    let idle = st.auth.idle();
+    let maximum = directory.as_ref().map(|d| d.max_session);
+    let state = st.clone();
+    let user = write(st, move |tx| {
+        // AD settings changed while the controller answered: that answer may
+        // come from the old domain or groups. Local accounts are unaffected.
+        let verification = match verification {
+            Verification::Domain(name, _) if state.auth.generation() != generation => {
+                Verification::Domain(name, ldap::Outcome::Unavailable)
+            }
+            other => other,
+        };
+        finish_login(tx, verification, &ip, mode, idle, maximum)
+    })
+    .await?;
     if matches!(user, Err(StatusCode::UNAUTHORIZED)) {
         tokio::time::sleep(Duration::from_millis(250 << failures)).await;
     }
@@ -573,7 +704,7 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Response {
-    let directory = st.auth.directory.is_some();
+    let directory = st.auth.directory().is_some();
     let plain = plain(&st);
     match authenticate(&st, addr.ip().to_string(), form, Mode::Browser(cookie(&headers, plain))).await {
         Ok((actor, id)) => redirect(if actor.forced { "/password" } else { "/" }, &id, plain),
@@ -615,7 +746,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route(
             "/login",
-            get(|State(st): State<Shared>| async move { pages::login("", st.auth.directory.is_some(), plain(&st)) })
+            get(|State(st): State<Shared>| async move { pages::login("", st.auth.directory().is_some(), plain(&st)) })
                 .post(login),
         )
         .route("/logout", post(logout))
@@ -683,8 +814,9 @@ async fn authorize(
     }
     let ip = addr.ip().to_string();
     let personal = matches!(path, "/logout" | "/password");
-    let management = matches!(path, "/accounts" | "/audit");
-    let actor = if st.auth.disabled {
+    // Settings hold secrets: administrators with a real session only.
+    let management = matches!(path, "/accounts" | "/audit" | "/settings");
+    let mut actor = if st.auth.disabled {
         if !addr.ip().is_loopback()
             || personal
             || management
@@ -736,5 +868,6 @@ async fn authorize(
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    actor.settings_warning = actor.admin && st.settings.has_warnings();
     Ok(Access::Authenticated(actor))
 }

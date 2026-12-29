@@ -75,19 +75,30 @@ Při prvním spuštění nad databází bez účtů vytvoří server správce z 
 
 Na stránce **Účty** (`/accounts`) založte každému vlastní účet. Po vytvoření nebo resetu musí uživatel dočasné heslo nahradit vlastním a znovu se přihlásit. Nové heslo má alespoň 12 znaků a nejvýše 1 024 bajtů. Změna role, blokace, odblokování i změna hesla ukončí všechny relace daného účtu. Posledního aktivního správce nelze zablokovat ani převést na čtenáře. Pro případ ztráty hesla mějte druhého správce.
 
-Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`). Tlačítko **Odhlásit se** ji zruší okamžitě. Cookie má příznaky `HttpOnly`, `Secure` a `SameSite=Strict`. Server ukládá jen otisk ID relace a pro hesla používá PBKDF2-HMAC-SHA256 s náhodnou solí a 600 000 iteracemi. Po chybě se odezva prodlouží. Po pěti chybách ze stejné IP za poslední minutu server další pokusy dočasně odmítá (HTTP 429).
+Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`, lze změnit i v **Nastavení → Zabezpečení**). Tlačítko **Odhlásit se** ji zruší okamžitě. Cookie má příznaky `HttpOnly`, `Secure` a `SameSite=Strict`. Server ukládá jen otisk ID relace a pro hesla používá PBKDF2-HMAC-SHA256 s náhodnou solí a 600 000 iteracemi. Po chybě se odezva prodlouží. Po pěti chybách ze stejné IP za poslední minutu server další pokusy dočasně odmítá (HTTP 429).
 
 **Skripty** mohou po nastavení `AO_BASIC_AUTH=1` poslat hlavičku Basic rovnou s požadavkem přes HTTPS. Výchozí stav je vypnuto. Platí stejná hesla, role a omezení pokusů. Dočasné heslo nejprve změňte v prohlížeči. Přepínač `AO_NO_AUTH=1` slouží pouze k místním testům na `127.0.0.1`. Správa účtů, audit, test upozornění a rušení vazby jsou v tomto režimu nedostupné. Přihlašování agentů se nemění.
 
 **Přihlášení přes HTTP (jen vývoj a ladění).** Bez HTTPS se k nástěnce lze přihlásit jen přímo ze serveru (`127.0.0.1`). Na serveru bez grafického prostředí, nebo než zapnete HTTPS, lze přihlášení z jiných počítačů výslovně povolit v `server.env` volbou `AO_ALLOW_HTTP_LOGIN=1` a restartem služby. Heslo i přihlašovací cookie pak jdou po síti čitelně. Server to při startu vypíše do logu a přihlašovací stránka zobrazí upozornění. Ve výchozím stavu je volba vypnutá. Jakmile běží HTTPS, nemá účinek. Po zapnutí HTTPS ji odstraňte.
 
-V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní) se mažou při startu a poté každou hodinu.
+V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní, lze změnit i v **Nastavení → Data**) se mažou při startu a poté každou hodinu.
+
+#### Nastavení v nástěnce
+
+Správce nastaví přihlášení přes AD, upozornění, odhlášení po nečinnosti a retenci na stránce **Nastavení** (`/settings`), bez úprav `server.env` a bez restartu. Stránka je jen pro roli správce a v režimu `AO_NO_AUTH=1` je nedostupná. Týká se jen serveru: agenti z nástěnky nedostávají nic, jejich nastavení přichází dál jen z GPO a registru.
+
+- **Hodnota v `server.env` má vždy přednost.** Pole je pak na stránce zamčené s poznámkou „nastaveno v server.env“. Přihlášení AD a každý kanál upozornění se berou celé z jednoho zdroje: jakmile `server.env` obsahuje kteroukoli proměnnou `AO_LDAP_*` (u kanálu jeho proměnné), hodnoty z nástěnky se pro tuto skupinu nepoužijí. Ostatní volby se zamykají jednotlivě. Stávající instalace s nastavením v `server.env` se tedy nezmění. Když nastavení z nástěnky server rozbije, vrátíte ho zápisem do `server.env` a restartem.
+- **Uložení** projde stejnou kontrolou jako `server.env`. Neplatná skupina se neuloží vůbec a stránka ukáže chybu. Změna přihlášení AD ukončí relace všech účtů AD, místní účty zůstanou přihlášené. Změna kanálů frontu čekajících zpráv nemaže.
+- **Neplatná hodnota uložená v databázi** start serveru nezastaví (na rozdíl od `server.env`). Dotčená funkce se vypne, chyba je v logu, na stránce Nastavení a u odkazu v nabídce je vykřičník.
+- **Tajné hodnoty** (heslo servisního účtu, token bota, adresy webhooků) jdou jen zapsat. Na stránce se ukáže `••••` a pole **Změnit**, do HTML, auditu ani logu se hodnota nedostane.
+- **Pozor: v databázi jsou tajné hodnoty uložené čitelně.** Kdo má kopii nebo zálohu `ao.db`, má i je. Databáze má být čitelná jen pro službu: instalátor zakládá `/var/lib/ai-observatory` s vlastníkem `ai-observatory` a právy `750`, tato práva nerozšiřujte. Zálohy chraňte stejně jako `server.env`. Kdo chce tajemství mimo databázi, nechá je v `server.env`.
+- **Audit** zapíše `settings.change` se změněnými klíči, u běžných hodnot starou i novou hodnotu, u tajných jen „změněno“. Do auditu jdou i testy připojení, přihlášení, náhled členů a test kanálu, nikdy s heslem.
 
 #### Přihlášení účtem Active Directory přes LDAPS
 
-Volitelně lze vedle místních účtů použít jednu doménu AD. Bez `AO_LDAP_URL` zůstává přihlášení pouze místní. Server se připojí k řadiči přímo jako přihlašovaný uživatel. Nepotřebuje servisní účet ani členství Debianu v doméně. Uživatel musí mít právo vyhledat vlastní účet a ověřit členství ve skupinách. Ponechte si funkčního místního správce pro případ výpadku AD.
+Volitelně lze vedle místních účtů použít jednu doménu AD. Nastavte ji v nástěnce (**Nastavení → Přihlášení**), nebo v `server.env` (má přednost). Bez adresy serveru LDAPS zůstává přihlášení pouze místní. Server se připojí k řadiči přímo jako přihlašovaný uživatel. Nepotřebuje servisní účet ani členství Debianu v doméně. Uživatel musí mít právo vyhledat vlastní účet a ověřit členství ve skupinách. Ponechte si funkčního místního správce pro případ výpadku AD.
 
-V `/etc/ai-observatory/server.env` upravte příklad podle své domény. `AO_LDAP_DOMAIN` obsahuje název NetBIOS a příponu UPN oddělené čárkou. Pro obě skupiny použijte úplná DN. Základ vyhledávání musí zahrnovat uživatelské účty v této doméně.
+V nástěnce vyplňte formulář a před uložením použijte **Otestovat připojení** a **Otestovat přihlášení**. Test proběhne s hodnotami z formuláře, nic neuloží a nevytvoří relaci. Test přihlášení ukáže, ve které skupině účet je, a výslednou roli. Certifikát CA se v nástěnce vkládá jako text PEM. V `server.env` upravte příklad podle své domény. `AO_LDAP_DOMAIN` obsahuje název NetBIOS a příponu UPN oddělené čárkou. Pro obě skupiny použijte úplná DN. Základ vyhledávání musí zahrnovat uživatelské účty v této doméně.
 
 ```ini
 AO_LDAP_URL=ldaps://dc01.firma.example:636
@@ -97,7 +108,12 @@ AO_LDAP_ADMIN_GROUP=CN=AO-Admins,OU=Groups,DC=firma,DC=example
 AO_LDAP_READER_GROUP=CN=AO-Readers,OU=Groups,DC=firma,DC=example
 AO_LDAP_CA=/etc/ai-observatory/firma-ca.pem
 AO_LDAP_MAX_SESSION=28800
+# Volitelný servisní účet, jen pro čtení
+# AO_LDAP_BIND_DN=CN=svc-ao,OU=Service,DC=firma,DC=example
+# AO_LDAP_BIND_PASSWORD=...
 ```
+
+**Servisní účet je volitelný.** Přihlášení uživatelů zůstává přímým ověřením jejich vlastním heslem. Servisní účet (DN nebo UPN, stačí běžný účet s právem čtení) server použije jen ke třem věcem: test připojení navíc ověří přihlášení servisního účtu a existenci základu hledání i obou skupin, **Náhled členů skupin** vypíše až 200 účtů z každé skupiny (jen čtení, nic se neimportuje), a každých 15 minut server ověří, zda přihlášené účty AD mají ještě členství a nejsou zakázané. Účtu, který členství ztratil nebo byl v AD zakázán, server ukončí relace a zablokuje ho do dalšího úspěšného přihlášení. Změnu role (čtenář ↔ správce) uplatní a relace také ukončí. Chyba servisního účtu nebo výpadek řadiče nikoho neodhlásí. Bez servisního účtu ověří test jen spojení, TLS a certifikát a ztráta členství se projeví až při dalším přihlášení (nejpozději po `AO_LDAP_MAX_SESSION`). Pokud servisní účet nesmí číst uživatelské účty v základu hledání, kontrola by je vyhodnotila jako bez členství: ověřte proto výsledek náhledu členů.
 
 **Ověření TLS na Debianu.** Soubor s firemní CA ve formátu PEM musí být čitelný pro službu. Zkontrolujte důvěryhodnost řetězce i shodu názvu serveru. Pouhé zobrazení certifikátu úspěšné ověření nepotvrzuje. Přepínač [`-verify_return_error` v OpenSSL](https://docs.openssl.org/3.0/man1/openssl-s_client/) ukončí spojení při chybě ověření.
 
@@ -109,12 +125,12 @@ openssl s_client -connect "$dc:636" -servername "$dc" -verify_hostname "$dc" \
 
 Při úspěchu čekejte `Verification: OK`. Alternativně nahraďte `AO_LDAP_CA` proměnnou `AO_LDAP_PIN` s otiskem SHA-256 koncového certifikátu řadiče (64 hexadecimálních číslic, případně s dvojtečkami). Otisk získejte důvěryhodnou cestou od správce AD. U jeho kopie certifikátu v PEM jej vypíšete příkazem `openssl x509 -in dc01.pem -noout -fingerprint -sha256`. Při ověřování otiskem rozhoduje přesná shoda certifikátu a prokázání držení klíče, jméno a doba platnosti se samostatně nekontrolují. Při obnově certifikátu vyměňte i otisk.
 
-Povoleno je jen `ldaps://` (výchozí port 636). Při neplatné konfiguraci, včetně nastavení obou způsobů ověření najednou, server odmítne start. Po změně restartujte službu příkazem `sudo systemctl restart ai-observatory`. Přihlášení otestujte přes HTTPS na `/login` a zkontrolujte roli v nabídce a účet v auditu.
+Povoleno je jen `ldaps://` (výchozí port 636). Při neplatné konfiguraci v `server.env`, včetně nastavení obou způsobů ověření najednou, server odmítne start. Po změně `server.env` restartujte službu příkazem `sudo systemctl restart ai-observatory`. Změna v nástěnce platí ihned. Přihlášení otestujte přes HTTPS na `/login` a zkontrolujte roli v nabídce a účet v auditu.
 
 - Přihlaste se jako `novak`, `FIRMA\novak` nebo `novak@firma.example`. Jméno před zavináčem musí odpovídat `sAMAccountName`. Přesná shoda s místním účtem má přednost. Při shodě krátkých jmen použijte pro AD tvar s doménou. Server po neúspěchu místního přihlášení heslo do AD nepošle.
 - Server odmítne prázdné heslo a přes TLS provede simple bind s UPN. Ověří [identitu přihlášeného uživatele](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/faf0b8c6-8c59-439f-ac62-dc4c078ed715) a vyhledá účet podle `sAMAccountName` s [kontrolou vnořeného členství](https://learn.microsoft.com/en-us/windows/win32/adsi/search-filter-syntax) přes `memberOf` a pravidlo `1.2.840.113556.1.4.1941`. Správce má přednost před čtenářem. Bez potvrzeného členství přístup nevznikne. Na celé ověření má server 5 sekund.
 - Heslo AD se neukládá. V auditu se zobrazí například `FIRMA\novak (AD)`. Místní správce nemůže změnit heslo ani roli doménového účtu. Tyto účty se spravují v AD. V nástěnce uvidíte výsledek posledního ověření.
-- Role se zjišťuje při každém přihlášení. Zjištěná změna role nebo ztráta členství ukončí dosavadní relace účtu. Nezávisle na aktivitě vyprší relace AD nejpozději po `AO_LDAP_MAX_SESSION` sekundách (výchozí hodnota 8 hodin). Platí i kratší limit nečinnosti. Restart serveru ukončí relace AD, místní relace zachová.
+- Role se zjišťuje při každém přihlášení. Zjištěná změna role nebo ztráta členství ukončí dosavadní relace účtu. Nezávisle na aktivitě vyprší relace AD nejpozději po `AO_LDAP_MAX_SESSION` sekundách (výchozí hodnota 8 hodin). Platí i kratší limit nečinnosti. Restart serveru i uložení nastavení AD v nástěnce ukončí relace AD, místní relace zachová. Se servisním účtem se členství kontroluje i průběžně (viz výše).
 - Neúspěšná přihlášení sdílejí limit místních účtů podle IP. Odmítnutí kvůli limitu se do auditu zapíše nejvýše jednou za minutu z každé IP. Při nedostupnosti řadiče nebo chybě ověření jeho certifikátu zůstávají místní účty dostupné.
 
 #### HTTPS a přechod ze starších verzí
@@ -136,7 +152,7 @@ Server přijímá řetězec certifikátů PEM s certifikátem serveru na prvním
 
 #### Volitelná upozornění ze serveru
 
-Bez nastaveného kanálu server nic neposílá. V `/etc/ai-observatory/server.env` zapněte libovolnou kombinaci kanálů. **Zprávy pro Telegram, Slack, Discord a Teams procházejí cloudem zvolené služby.** Adresy webhooků a token bota chraňte jako hesla.
+Bez nastaveného kanálu server nic neposílá. Kanály a volby nastavte v nástěnce (**Nastavení → Upozornění**), nebo v `/etc/ai-observatory/server.env` (má přednost). Zapnout lze libovolnou kombinaci kanálů. **Zprávy pro Telegram, Slack, Discord a Teams procházejí cloudem zvolené služby.** Adresy webhooků a token bota chraňte jako hesla. V nástěnce má každý kanál tlačítko **Odeslat zkušební zprávu**, které odešle zprávu hned s hodnotami z formuláře, ještě před uložením. Uložený kanál začne doručovat do několika sekund, bez restartu.
 
 ```ini
 # AO_TELEGRAM_BOT_TOKEN=123456:EXAMPLE
@@ -164,7 +180,7 @@ Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
 | Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez dalšího přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
 | Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest`, `station_key` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
 
-Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a celkový počet zahozených zpráv. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
+Po změně `server.env` spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a celkový počet zahozených zpráv. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
 
 - **Agent zastaven** se na nástěnce a v historii objeví ihned. S upozorněním `station.stop` (vysoká závažnost) server počká standardně 10 minut. Prodlevu nastavíte v sekundách přes `AO_NOTIFY_STOP_DELAY`. Pokud před jejím uplynutím přijde start, obnovení, běžné hlášení nebo vypnutí počítače, server upozornění zruší. Krátký restart služby při aktualizaci tak zprávu nevyvolá. Opakované hlášení o zastavení ani restart serveru neposouvají původní termín. Po uplynutí prodlevy se upozornění zařadí do běžného slučování podle `AO_NOTIFY_BATCH`. Hodnota `AO_NOTIFY_STOP_DELAY=0` ho do slučování zařadí hned.
 - **Nedostupná stanice** může vyvolat jedno upozornění za výpadek. Například pro upozornění po více než osmi hodinách ve stavu **Nedostupná** nastavte `AO_NOTIFY_OFFLINE_HOURS=8` a `AO_WEBHOOK_MIN=medium` nebo nižší. Tato událost má střední závažnost (`station.missing`). Počet hodin je celé číslo, výchozí `0` upozornění na nedostupnost vypíná.
@@ -383,7 +399,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 239 testů prošlo (107 agent, 8 protokol, 118 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Automatické testy agenta, protokolu, serveru a sestavení | 249 testů prošlo (107 agent, 8 protokol, 128 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Nastavení v nástěnce | Na 127.0.0.1 se syntetickým LDAPS a příjemcem webhooku ověřeno uložení a projevení bez restartu (AD, kanál, nečinnost, retence), přednost a zamčení `server.env`, odmítnutí neplatné skupiny beze změny, start s neplatnou hodnotou v databázi, tajné hodnoty mimo HTML a audit, odmítnutí čtenáře a cizího původu, testy AD s i bez servisního účtu (vložené PEM i otisk), ukončení relací při ztrátě členství, zákazu účtu a změně role, migrace ze schématu 18. Proti skutečnému AD a skutečným chatovacím službám zatím neověřeno. |
 | Dostupnost stanic | Na syntetických hlášeních ověřeny přechody, starý agent, migrace ze schémat 16 a 17, filtry, historie a sloučená upozornění na 127.0.0.1. Testy prodlevy zahrnují návrat po minutě, hromadný restart služeb na 300 stanicích a opětovné otevření databáze při čekání na upozornění. Skutečné vypnutí a obnovení stanice ve VM zatím neověřeno. |
 | Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |

@@ -15,9 +15,13 @@
 //!   AO_SESSION_IDLE_SECONDS  idle session lifetime, default 28800
 //!   AO_LDAP_URL        optional LDAPS controller (see README for domain, groups and trust)
 //!   AO_RETENTION_DAYS  history kept for commands, usage and DNS, default 180
+//!
+//! AD, notifications, session idle time and retention can also be set on
+//! /settings (stored in the database). A value in the environment wins.
 
 pub mod charts;
 mod auth;
+mod settings;
 use auth::Actor;
 use axum::Extension;
 mod coverage;
@@ -54,12 +58,13 @@ type Database = Arc<Mutex<Connection>>;
 struct AppState {
     require_station_key: bool,
     tls_install: Option<(String, String)>,
-    notifications: Option<notify::Config>,
+    notifications: notify::Live,
     db: Database,
     reader: Database,
     token: String,
     auth: auth::Config,
-    retention_days: i64,
+    /// Dashboard settings (WP-26), including the retention period.
+    settings: settings::Live,
     /// Agent build offered for download (filled by build.sh / install.sh).
     agent_dir: std::path::PathBuf,
 }
@@ -123,7 +128,8 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let context = db::Reception { ip: &ip, now: now(), https, config: st.notifications.as_ref(),
+        let config = st.notifications.get();
+        let context = db::Reception { ip: &ip, now: now(), https, config: config.as_deref(),
             key, required: st.require_station_key };
         db::receive(&mut conn, &report, context).map(|result| (report, result))
     })
@@ -418,7 +424,6 @@ async fn main() {
     let listen = env("AO_LISTEN", "0.0.0.0:8080");
     let db_path = env("AO_DB", "/var/lib/ai-observatory/ao.db");
     let token = env("AO_TOKEN", "");
-    let retention_days: i64 = env("AO_RETENTION_DAYS", "180").parse().unwrap_or(180).clamp(7, 3650);
     let agent_dir = std::path::PathBuf::from(env("AO_AGENT_DIR", "/usr/local/share/ai-observatory"));
 
     if token.len() < 16 {
@@ -438,23 +443,29 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let auth = auth::Config::from_env(&mut *db.lock().await)
+    // server.env first, then values saved on /settings. A bad value from the
+    // environment stops the server as before, a bad stored value only turns
+    // its feature off so the administrator can still sign in and fix it.
+    let settings = settings::Live::new(&listen, identity.is_some());
+    let stored = settings::load(&*db.lock().await).unwrap_or_else(|e| {
+        eprintln!("Nastavení z databáze nelze načíst, platí server.env a výchozí hodnoty: {e}");
+        Default::default()
+    });
+    let boot = settings.boot(&stored).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    let auth = auth::Config::from_env(&mut *db.lock().await, boot.directory, boot.idle)
         .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     if auth.http_login && identity.is_none() {
         eprintln!("POZOR: AO_ALLOW_HTTP_LOGIN=1, přihlášení do nástěnky jde po síti nešifrovaně. Jen pro vývoj a ladění.");
     } else if auth.http_login {
         eprintln!("AO_ALLOW_HTTP_LOGIN nemá účinek, nástěnka běží na HTTPS.");
     }
-    maintain(&mut *db.lock().await, now(), retention_days);
-    let notifications = notify::Config::from_env(&listen, identity.is_some()).unwrap_or_else(|e| {
-        eprintln!("Upozornění vypnuta. {e}");
-        None
-    });
+    maintain(&mut *db.lock().await, now(), settings.retention());
+    let notifications = notify::Live::new(boot.notifications);
     let require_station_key = match env("AO_REQUIRE_STATION_KEY", "0").as_str() {
         "0" => false, "1" => true,
         _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
     };
-    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, auth, retention_days, agent_dir, notifications });
+    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, auth, settings, agent_dir, notifications });
 
     // Record timeouts even without dashboard traffic or notification channels.
     {
@@ -464,8 +475,8 @@ async fn main() {
             loop {
                 every.tick().await;
                 let mut c = st.db.clone().lock_owned().await;
-                let config = st.notifications.clone();
-                match tokio::task::spawn_blocking(move || availability::check(&mut c, now(), config.as_ref())).await {
+                let config = st.notifications.get();
+                match tokio::task::spawn_blocking(move || availability::check(&mut c, now(), config.as_deref())).await {
                     Ok(Ok(())) => (),
                     Ok(Err(e)) => eprintln!("Kontrola dostupnosti stanic selhala: {e}"),
                     Err(e) => eprintln!("availability: {e}"),
@@ -483,7 +494,7 @@ async fn main() {
             loop {
                 every.tick().await;
                 let mut c = st.db.clone().lock_owned().await;
-                let days = st.retention_days;
+                let days = st.settings.retention();
                 if let Err(e) = tokio::task::spawn_blocking(move || maintain(&mut c, now(), days)).await {
                     eprintln!("maintenance: {e}");
                 }
@@ -491,9 +502,25 @@ async fn main() {
         });
     }
 
-    if let Some(config) = &state.notifications {
-        notify::start(state.db.clone(), config.clone());
+    // With an AD service account, end sessions of accounts that lost their
+    // group or were disabled, without waiting for the next sign-in.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(auth::RECHECK);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                match auth::recheck(&st).await {
+                    Ok(0) => (),
+                    Ok(n) => println!("Kontrola členství v AD: změněn přístup {n} účtů."),
+                    Err(_) => eprintln!("Kontrola členství v AD selhala."),
+                }
+            }
+        });
     }
+
+    notify::start(state.clone());
     let scheme = if identity.is_some() { "https" } else { "http" };
     println!("AI Observatory server {} naslouchá na {scheme}://{listen} (databáze {db_path})", proto::version());
     if legacy.is_some() {
@@ -579,6 +606,7 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/web", get(p_web))
         .route("/export/{file}", get(p_export))
         .route("/download/{file}", get(p_download))
+        .route("/settings", get(settings::show).post(settings::submit).layer(DefaultBodyLimit::max(96 * 1024)))
         .merge(auth::routes())
         .route_layer(middleware::from_fn_with_state(state, auth::access))
 }
@@ -1429,11 +1457,11 @@ mod downloads {
         Arc::new(AppState {
             require_station_key: false,
             tls_install: None,
-            notifications: None,
+            notifications: Default::default(),
             db, reader,
             token: "t".repeat(16),
             auth: auth::Config::local(),
-            retention_days: 180,
+            settings: settings::Live::testing(&[]),
             agent_dir: dir.to_path_buf(),
         })
     }

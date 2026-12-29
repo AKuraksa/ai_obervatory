@@ -34,8 +34,8 @@ fn retry_after(value: &str, now: i64) -> Option<i64> {
     Some((date.timestamp()-now).max(0))
 }
 
-struct Failure {
-    reason: String,
+pub(super) struct Failure {
+    pub(super) reason: String,
     wait: i64,
     permanent: bool,
 }
@@ -45,7 +45,7 @@ impl Failure {
 }
 
 // Never retain callback URLs, response bodies or transport error strings.
-fn post(client: &ureq::Agent, dest: &Destination, body: &serde_json::Value, at: i64)
+pub(super) fn post(client: &ureq::Agent, dest: &Destination, body: &serde_json::Value, at: i64)
     -> std::result::Result<(), Failure> {
     let response = match client.post(&dest.url).set("Content-Type","application/json")
         .send_string(&body.to_string()) {
@@ -175,32 +175,35 @@ pub(super) fn client(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(timeout).redirects(0).build()
 }
 
-pub fn start(db: Database, config: Config) {
-    let config = std::sync::Arc::new(config);
-    for index in 0..config.destinations.len() {
-        let db = db.clone();
-        let config = config.clone();
+/// One worker per channel type. Each round takes the current settings, so a
+/// channel saved on /settings starts or stops within a second, no restart.
+pub fn start(st: crate::Shared) {
+    for channel in [Channel::Telegram, Channel::Slack, Channel::Discord, Channel::Teams, Channel::Json] {
+        let st = st.clone();
         std::thread::spawn(move || {
-            let dest = &config.destinations[index];
             let client = client(Duration::from_secs(5));
             loop {
-                match deliver(&db,&config,dest,&client,|| chrono::Utc::now().timestamp_millis(),|line| eprintln!("{line}")) {
-                    Ok(true) => continue,
-                    Ok(false) => (),
-                    Err(_) => eprintln!("{} · chyba databáze fronty.", dest.channel.name()),
+                let config = st.notifications.get();
+                let dest = config.as_ref().and_then(|c| c.destinations.iter().find(|d| d.channel == channel));
+                if let (Some(config), Some(dest)) = (config.as_deref(), dest) {
+                    match deliver(&st.db,config,dest,&client,|| chrono::Utc::now().timestamp_millis(),|line| eprintln!("{line}")) {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(_) => eprintln!("{} · chyba databáze fronty.", channel.name()),
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
     }
-    if config.digest.is_some() {
-        std::thread::spawn(move || loop {
-            if digest(&mut db.blocking_lock(), &config, crate::now()).is_err() {
+    std::thread::spawn(move || loop {
+        if let Some(config) = st.notifications.get().filter(|c| c.digest.is_some()) {
+            if digest(&mut st.db.blocking_lock(), &config, crate::now()).is_err() {
                 eprintln!("Denní souhrn se nepodařilo zařadit do fronty.");
             }
-            std::thread::sleep(Duration::from_secs(10));
-        });
-    }
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    });
 }
 
 #[cfg(test)]

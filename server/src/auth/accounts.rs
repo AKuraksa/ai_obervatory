@@ -53,7 +53,7 @@ pub(super) async fn edit(
     if !valid_name(&username) {
         return reject("Zadejte jméno do 128 bajtů bez dvojtečky, řídicích znaků a krajních mezer.");
     }
-    if action == "add" && st.auth.directory.is_some() && username.contains(['\\', '@']) {
+    if action == "add" && st.auth.directory().is_some() && username.contains(['\\', '@']) {
         return reject("Pro místní účet zvolte jméno bez domény.");
     }
     if matches!(action.as_str(), "add" | "role") && !matches!(role.as_str(), "admin" | "reader") {
