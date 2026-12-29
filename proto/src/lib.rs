@@ -105,6 +105,42 @@ pub struct Report {
     /// OU of every user account with Group Policy state on this station.
     /// Empty outside a domain and from older agents.
     pub user_ous: Vec<UserOu>,
+    /// Why this report was sent, see `state`: empty for a regular report,
+    /// `"start"`, `"stop"`, `"shutdown"` or `"resume"`. Empty from older agents.
+    pub state: String,
+    /// Configured report interval in seconds, so the server can tell a late
+    /// station from a slow one. 0 from older agents.
+    pub interval_s: u32,
+    /// When Windows started, Unix seconds UTC (agent clock, about ±1 s).
+    /// 0 when unknown and from older agents.
+    pub boot_time: i64,
+}
+
+/// Values of `Report.state` (WP-25).
+///
+/// `stop` and `shutdown` reports are sent while the service stops, within a
+/// short time limit and without a new scan: their installs, findings and MCP
+/// servers repeat the last scan of this run unchanged, so a server that does
+/// not know the field keeps the station's state as it was. They may carry the
+/// events gathered since the last delivery.
+pub mod state {
+    /// Regular report every interval, or an extra one after a settings change.
+    pub const REGULAR: &str = "";
+    /// First report after the agent started (service start, usually boot).
+    pub const START: &str = "start";
+    /// The service was stopped while Windows keeps running.
+    pub const STOP: &str = "stop";
+    /// Windows is shutting down or restarting.
+    pub const SHUTDOWN: &str = "shutdown";
+    /// After sleep or hibernation, or after the system clock jumped (e.g. a
+    /// virtual machine restored from a snapshot).
+    pub const RESUME: &str = "resume";
+    pub const ALL: [&str; 5] = [REGULAR, START, STOP, SHUTDOWN, RESUME];
+
+    /// The agent is no longer running after this report.
+    pub fn is_final(s: &str) -> bool {
+        s == STOP || s == SHUTDOWN
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -421,5 +457,46 @@ mod tests {
         assert_eq!(back.user_ous, r.user_ous);
         let partial: Report = serde_json::from_str(r#"{"user_ous":[{"user":"FIRMA\\jan"}]}"#).unwrap();
         assert_eq!(partial.user_ous[0].ou, "");
+        // A report from before WP-25 is a regular report with unknown interval and boot time.
+        let r: Report = serde_json::from_str(old).unwrap();
+        assert_eq!((r.state.as_str(), r.interval_s, r.boot_time), (state::REGULAR, 0, 0));
+    }
+
+    #[test]
+    fn station_state_round_trips_and_an_older_server_ignores_it() {
+        let r = Report {
+            hostname: "LAB01".into(),
+            state: state::STOP.into(),
+            interval_s: 900,
+            boot_time: 1_800_000_000,
+            installs: vec![Install { tool: "demo".into(), name: "Demo".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        let back: Report = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.state.as_str(), back.interval_s, back.boot_time), ("stop", 900, 1_800_000_000));
+
+        // The report as the server before WP-25 knew it (fields as of 1819a61, all
+        // defaulted, unknown fields ignored): the new fields change nothing for it.
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        #[allow(dead_code)]
+        struct OlderReport {
+            protocol: u32,
+            hostname: String,
+            generated_at: i64,
+            installs: Vec<Install>,
+            findings: Vec<Finding>,
+            report_id: String,
+            computer_ou: String,
+        }
+        let old: OlderReport = serde_json::from_str(&json).unwrap();
+        assert_eq!((old.hostname.as_str(), old.installs.len()), ("LAB01", 1));
+
+        assert!(state::is_final(state::STOP) && state::is_final(state::SHUTDOWN));
+        for s in [state::REGULAR, state::START, state::RESUME, "unknown"] {
+            assert!(!state::is_final(s), "{s:?}");
+        }
+        assert_eq!(state::ALL.len(), 5);
     }
 }
