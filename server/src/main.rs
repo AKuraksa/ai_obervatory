@@ -439,6 +439,8 @@ fn dashboard(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/", get(p_overview))
         .route("/report", get(p_report))
+        .route("/notifications", get(notify::dashboard))
+        .route("/notifications/test", post(notify::test_message))
         .route("/hosts", get(p_hosts))
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))

@@ -65,22 +65,38 @@ Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-obse
 
 #### Volitelná upozornění ze serveru
 
-Bez `AO_WEBHOOK_URL` server nic neposílá. V souboru `/etc/ai-observatory/server.env` lze nastavit například
+Bez nastaveného kanálu server nic neposílá. V `/etc/ai-observatory/server.env` zapněte libovolnou kombinaci kanálů. **Zprávy pro Telegram, Slack, Discord a Teams procházejí cloudem zvolené služby.** Adresy webhooků a token bota chraňte jako hesla.
 
 ```ini
-AO_WEBHOOK_URL=https://example.invalid/webhook
-AO_WEBHOOK_FORMAT=teams
+# AO_TELEGRAM_BOT_TOKEN=123456:EXAMPLE
+# AO_TELEGRAM_CHAT_ID=-1001234567890
+# AO_SLACK_WEBHOOK_URL=https://hooks.slack.com/services/EXAMPLE
+# AO_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/EXAMPLE
+# AO_TEAMS_WEBHOOK_URL=https://example.invalid/teams
+# AO_WEBHOOK_URL=https://example.invalid/webhook
+AO_NOTIFY_DETAIL=hosts
 AO_WEBHOOK_MIN=high
-AO_DAILY_DIGEST=08:00
-AO_DASHBOARD_URL=http://SERVER:8080
+# AO_DAILY_DIGEST=08:00
+# AO_DASHBOARD_URL=http://SERVER:8080
 ```
 
-Nahraďte ukázkovou URL adresou příjemce a `SERVER` názvem dostupným správcům. Adresu webhooku chraňte jako heslo. Po úpravě použijte `sudo systemctl restart ai-observatory`. Bez `AO_DASHBOARD_URL` server vychází z `AO_LISTEN`. Při naslouchání na všech rozhraních použije jméno počítače ze služby systemd, mimo službu název `localhost`.
+Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
 
-- Výchozí `teams` odesílá Adaptive Card pro [webhook Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received). Použijte tok přijímající POST na URL bez dalšího přihlašování. Volba `json` posílá přímo objekt typu `findings` nebo `digest`.
-- Okamžité upozornění seskupí nové a znovu otevřené nálezy z jednoho hlášení. Práh `AO_WEBHOOK_MIN` má možnosti `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Zpráva obsahuje stanici, uživatele, počty podle závažnosti a odkaz na detail stanice. Obsah nastavení, příkazy a poznámky se neposílají.
-- Bez `AO_DAILY_DIGEST` denní souhrn nechodí. Čas `HH:MM` platí v místním čase serveru. Souhrn počítá od minulého souhrnu (poprvé za 24 h) nová a opětovná otevření, zmizení a z nich výskyty kratší než 24 hodin od nízké závažnosti bez ohledu na práh okamžitých upozornění. Zvlášť uvádí počet známých stanic bez hlášení déle než 24 h a počet počítačů z AD, které se dosud neohlásily.
-- Zpráva čeká ve frontě SQLite i po zmizení nálezu nebo restartu. Doručení běží na pozadí s časovým limitem 5 sekund. Po chybě následují nejvýše dvě opakování za 5 a 30 sekund. Chyby zaznamenává služba do logu. Při změně cílové adresy se čekající zprávy doručí na novou adresu.
+| Kanál | Nastavení |
+|---|---|
+| Telegram | U [@BotFather](https://core.telegram.org/bots/tutorial) vytvořte bota příkazem `/newbot` a token uložte do `AO_TELEGRAM_BOT_TOKEN`. Pošlete botovi `/start` nebo jej přidejte do skupiny a pošlete v ní příkaz adresovaný botovi. Pro nového bota bez vstupního webhooku zavolejte [getUpdates](https://core.telegram.org/bots/api#getupdates) na `https://api.telegram.org/bot<TOKEN>/getUpdates`. Z příslušné zprávy zkopírujte `result[].message.chat.id` včetně případného mínusu do `AO_TELEGRAM_CHAT_ID`. URL s tokenem neukládejte do historie. |
+| Slack | V aplikaci Slack aktivujte [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/), zvolte **Add New Webhook to Workspace**, vyberte kanál a adresu vložte do `AO_SLACK_WEBHOOK_URL`. |
+| Discord | V nastavení serveru otevřete [Integrace a webhooky](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks), vytvořte webhook pro vybraný kanál a zkopírujte jeho URL do `AO_DISCORD_WEBHOOK_URL`. |
+| Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez dalšího přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
+| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
+
+Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení a poslední chybu. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
+
+- **Podrobnosti** určuje `AO_NOTIFY_DETAIL` pro všechny kanály. Volba `counts` posílá pouze počty a odkaz na Rizika. Výchozí `hosts` přidá jméno stanice a odkaz na její detail. `users` přidá i jména uživatelů. Obsah nastavení, detaily nálezů, příkazy a poznámky se neposílají. Adresu nástěnky lze změnit přes `AO_DASHBOARD_URL`, jinak vychází z `AO_LISTEN` a při naslouchání na všech rozhraních ze jména serveru v systemd.
+- **Okamžitá zpráva** seskupí nové a znovu otevřené nálezy z jednoho hlášení. Práh `AO_WEBHOOK_MIN` má možnosti `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Dlouhé zprávy se rozdělí podle limitu kanálu.
+- **Denní souhrn** zapíná `AO_DAILY_DIGEST` ve tvaru `HH:MM` podle místního času serveru. Obsahuje pouze součty od minulého souhrnu (poprvé za 24 h). Zahrnuje nové, znovu otevřené, vyřešené a krátkodobé nálezy od nízké závažnosti a počty stanic bez hlášení déle než 24 hodin i počítačů z AD, které se dosud neohlásily.
+- **Doručování** běží pro každý kanál zvlášť. Zprávy přežijí zmizení nálezu i restart serveru. Časový limit je 5 sekund, po chybě následují nejvýše dvě opakování za 5 a 30 sekund. Při změně adresy kanálu se jeho čekající zprávy doručí na novou adresu. Zpřísnění úrovně podrobností platí i pro zprávy ve frontě.
+- **Přechod z verze databáze 8** vyžaduje u Teams přesun adresy do `AO_TEAMS_WEBHOOK_URL`. Proměnná `AO_WEBHOOK_URL` nyní vždy znamená obecný JSON. Starší zprávy bez určeného kanálu mohou obsahovat uživatele, proto se při migraci 9 ponechají do konce retence bez odeslání.
 
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
@@ -133,7 +149,7 @@ Databáze se při spuštění nového serveru sama převede na nové schéma (č
 
 ## Nástěnka
 
-**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+**Přehled** (počty, graf nejrozšířenějších nástrojů podle počtu stanic, webové AI, vysoká rizika, rizikové příkazy) · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Upozornění** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
 
 - **Filtry na všech stránkách:** období, OU stanice včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, dlouhé tabulky se stránkují a odkaz s filtry jde poslat dál. Příkazy agentů ve výchozím stavu ukazují střední a vyšší závažnost, opakované příkazy se slučují s počtem.
 - Do počtů stanic a uživatelů s AI vstupují instalace AI nástrojů včetně rozšíření. Samotný VS Code je jen hostitel. V inventáři stanice zůstává, do adopce se nezapočítává. Totéž platí pro samostatné záznamy modelů.
@@ -180,8 +196,8 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 123 testů prošlo (56 agent, 4 protokol, 63 server) |
-| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, skutečný Teams Workflows a nové nastavení služby na Debianu zatím neověřeny |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 129 testů prošlo (56 agent, 4 protokol, 69 server) |
+| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů i souběh kanálů. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |

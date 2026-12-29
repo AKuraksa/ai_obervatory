@@ -109,6 +109,7 @@ pub fn layout(title: &str, active: &str, body: &str) -> String {
         ("/activity", "Příkazy agentů", "M2 4h20v16H2zM6 9l3 3-3 3M12 15h5"),
         ("/mcp", "MCP servery", "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1"),
         ("/report", "Report pro vedení", "M5 2h10l4 4v16H5zM9 10h6M9 14h6M9 18h4"),
+        ("/notifications", "Upozornění", "M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20a2 2 0 0 0 4 0M12 1v2"),
         ("/web", "Webové AI", "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20"),
     ];
     let mut n = String::new();

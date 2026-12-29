@@ -177,6 +177,13 @@ pub const MIGRATIONS: &[&str] = &[
      ALTER TABLE finding_periods ADD COLUMN initial_level INTEGER NOT NULL DEFAULT 0;
      UPDATE finding_periods SET initial_level=level;
      CREATE INDEX opened_periods ON finding_periods(opened_at);",
+    // Legacy payloads may contain identities and have no unambiguous destination.
+    "ALTER TABLE webhook_queue ADD COLUMN channel TEXT NOT NULL DEFAULT 'legacy';
+     ALTER TABLE webhook_queue ADD COLUMN part INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX channel_due ON webhook_queue(channel,due,id);
+     CREATE TABLE notification_status (
+        channel TEXT PRIMARY KEY, delivered_at INTEGER, failed_at INTEGER, error TEXT NOT NULL DEFAULT ''
+     );",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
