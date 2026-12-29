@@ -157,7 +157,7 @@ fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
     let mut missing = Vec::new();
     let mut st = c.prepare(
         "SELECT a.hostname, a.distinguished_name, a.last_logon_date, h.computer_ou FROM ad_computers a
-         LEFT JOIN hosts h ON a.hostname=h.hostname COLLATE NOCASE WHERE a.active=1 ORDER BY a.hostname"
+         LEFT JOIN hosts h ON a.hostname=h.hostname COLLATE NOCASE WHERE a.active=1 ORDER BY a.hostname COLLATE station"
     )?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
@@ -172,7 +172,7 @@ fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
     }
     let mut st = c.prepare(
         "SELECT hostname, last_seen, agent_version FROM hosts WHERE last_seen < ?1
-         AND (?2='' OR computer_ou=?2 OR instr(computer_ou, ?2 || '/')=1) ORDER BY last_seen, hostname"
+         AND (?2='' OR computer_ou=?2 OR instr(computer_ou, ?2 || '/')=1) ORDER BY last_seen, hostname COLLATE station"
     )?;
     let stale = st.query_map(rusqlite::params![now - DAY, ou], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Coverage { total, missing, stale })

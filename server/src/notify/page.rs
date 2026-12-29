@@ -1,6 +1,6 @@
 //! Authenticated notification settings and delivery history.
 use std::fmt::Write as _;
-use axum::{extract::{Query, State}, http::{HeaderMap, StatusCode}, response::{Html, IntoResponse, Redirect, Response}};
+use axum::{extract::{Query, State}, http::StatusCode, response::{Html, IntoResponse, Redirect, Response}};
 use rusqlite::{Connection, Result};
 
 use super::{Config, Detail, Message};
@@ -32,7 +32,7 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
     if sent {
         html.push_str(r#"<p class="banner" role="status">Zkušební zpráva byla zařazena do fronty všech zapnutých kanálů. Pro kontrolu doručení obnovte stránku.</p>"#);
     }
-    html.push_str(r#"<div class="results"><table><tr><th>Kanál</th><th>Cíl</th><th>Ve frontě</th><th>Zahozeno po 24 h</th><th>Poslední doručení</th><th>Poslední chyba</th></tr>"#);
+    html.push_str(r#"<div class="results"><table><tr><th>Kanál</th><th>Cíl</th><th>Ve frontě</th><th>Zahozeno</th><th>Poslední doručení</th><th>Poslední chyba</th></tr>"#);
     let mut st = c.prepare("SELECT (SELECT COUNT(*) FROM webhook_queue WHERE channel=?1),
         COALESCE(delivered_at,0),COALESCE(failed_at,0),COALESCE(error,''),COALESCE(dropped,0)
         FROM (SELECT ?1 AS channel) LEFT JOIN notification_status USING(channel)")?;
@@ -66,16 +66,9 @@ pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>
     }).await
 }
 
-pub async fn test_message(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    if st.admin_password.is_empty() || headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
+pub async fn test_message(State(st): State<Shared>) -> Response {
+    if st.admin_password.is_empty() {
         return StatusCode::FORBIDDEN.into_response();
-    }
-    if let Some(origin) = headers.get("origin") {
-        let authority = origin.to_str().ok().and_then(|s| s.parse::<axum::http::Uri>().ok())
-            .and_then(|uri| uri.authority().cloned());
-        if authority.is_none() || authority.as_ref().map(|a| a.as_str()) != headers.get("host").and_then(|v| v.to_str().ok()) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
     }
     let Some(config) = st.notifications.clone() else { return StatusCode::CONFLICT.into_response() };
     let mut db = st.db.clone().lock_owned().await;

@@ -44,7 +44,8 @@ fn mitigations(c: &Connection, b: &mut String) -> Result<()> {
         let code: String = row.get(0)?;
         let n: i64 = row.get(1)?;
         total += n;
-        entries.push(format!("<code>{}</code> <b>× {n}</b>", esc(&code)));
+        let title = proto::advice::finding(&code).map(|a| a.title).unwrap_or(&code);
+        entries.push(format!("{} <b>× {n}</b>", esc(title)));
     }
     let _ = write!(b, "<h2>Rizika zmírněná firemní politikou</h2><p>Celkem <b>{total}</b></p>");
     if !entries.is_empty() {

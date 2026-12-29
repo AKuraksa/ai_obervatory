@@ -97,6 +97,8 @@ impl Message {
         let station_count = stations.len();
         let mut hosts = Vec::new();
         let mut names = BTreeSet::new();
+        let mut visible: Vec<_> = visible.into_iter().collect();
+        visible.sort_by(|a,b| crate::db::host_order(&a.0,&b.0));
         for (host,users) in visible.into_iter().take(10) {
             hosts.push(host);
             names.extend(users);

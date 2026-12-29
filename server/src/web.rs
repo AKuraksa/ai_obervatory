@@ -136,7 +136,7 @@ fn findings_table(c: &Connection, v: &View) -> String {
     let columns = &[
         ("severity", "Riziko", "4"),
         ("state", "Stav", "11"),
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("tool", "Nástroj", "3"),
         ("title", "Nález", "5"),
@@ -146,9 +146,9 @@ fn findings_table(c: &Connection, v: &View) -> String {
     let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 WHEN closed_at IS NOT NULL THEN level WHEN mitigated_by!='' THEN 0 ELSE severity END,
         title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at,code FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    let compact = [("severity", "Riziko", "4"), ("title", "Nález", "5"), ("host", "Stanice", "1")];
+    let compact = [("severity", "Riziko", "4"), ("title", "Nález", "5"), ("host", "Stanice", "1 COLLATE station")];
     let headers = if v.overview { &compact[..] } else { &columns[..] };
-    v.table(c, "findings", sql, headers, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
+    v.table(c, "findings", sql, headers, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1 COLLATE station,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
         let decision: String = r.get(10)?;
         let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
@@ -198,7 +198,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
     let columns = &[
         ("time", "Poslední výskyt", "1"),
         ("severity", "Riziko", "8"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("user", "Uživatel", "3"),
         ("tool", "AI agent", "4"),
         ("command", "Proces a příkaz", "6"),
@@ -218,7 +218,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
             ), ?1))", v.page_size());
     }
     let _ = write!(sql, " {group}");
-    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2")];
+    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2 COLLATE station")];
     let headers = if v.overview { &compact[..] } else { &columns[..] };
     v.table(c, "activity", &sql, headers, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
         let (t, h, u, agent, chain, cmd, tg, s, n) = (
@@ -250,7 +250,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
 
 fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("name", "Nástroj", "4"),
         ("category", "Typ", "5"),
@@ -261,7 +261,7 @@ fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
     ];
     let sql = "SELECT hostname,user,tool,name,category,version,source,sessions_7d,last_used,first_seen FROM installs
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    v.table(c, "installs", sql, if show_host { columns } else { &columns[1..] }, "category='model',4,1,2,3", "Žádné AI nástroje.", |r, body| {
+    v.table(c, "installs", sql, if show_host { columns } else { &columns[1..] }, "category='model',4,1 COLLATE station,2,3", "Žádné AI nástroje.", |r, body| {
         let (h, u, tool, name, cat, ver, src, s7, last, first) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
@@ -285,7 +285,7 @@ fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
 
 fn mcp_table(c: &Connection, v: &View, show_host: bool) -> String {
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("tool", "Klient", "3"),
         ("name", "Server", "4"),
@@ -295,7 +295,7 @@ fn mcp_table(c: &Connection, v: &View, show_host: bool) -> String {
     ];
     let sql = "SELECT hostname,user,client,name,transport,command,args,url,env_keys,tags,auto_approve,source
         FROM mcp WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7)";
-    v.table(c, "mcp", sql, if show_host { columns } else { &columns[1..] }, "1,3,4,seq", "Žádné MCP servery.", |r, body| {
+    v.table(c, "mcp", sql, if show_host { columns } else { &columns[1..] }, "1 COLLATE station,3,4,seq", "Žádné MCP servery.", |r, body| {
         let v = (0..12).map(|i| r.get::<_,String>(i)).collect::<rusqlite::Result<Vec<_>>>()?;
         let host_col = if show_host { format!("<td>{}</td>", host_link(&v[0])) } else { String::new() };
         let target = if v[7].is_empty() { format!("{} {}", v[5], v[6]) } else { v[7].clone() };
@@ -494,7 +494,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     }
     let now = v.now;
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("ou", "Oddělení/OU", "11"),
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
@@ -509,7 +509,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn
                FROM hosts h";
-    let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
+    let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?,
@@ -547,7 +547,7 @@ pub fn users(c: &Connection, v: &View) -> String {
     let columns = &[
         ("user", "Uživatel", "1"),
         ("ou", "Oddělení/OU", "8"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("count", "AI nástrojů", "3"),
         ("tools", "Nástroje", "4"),
         ("risk", "Rizika", "5"),
@@ -560,7 +560,7 @@ pub fn users(c: &Connection, v: &View) -> String {
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
            COALESCE(o.ou,''),COALESCE(o.dn,'')
-         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname) AS hosts FROM matches WHERE user!='' GROUP BY user) u
+         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname ORDER BY hostname COLLATE station) AS hosts FROM matches WHERE user!='' GROUP BY user) u
          LEFT JOIN user_ous o ON o.rowid=(SELECT rowid FROM user_ous WHERE user=u.user ORDER BY last_seen DESC, hostname LIMIT 1)";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
@@ -609,12 +609,12 @@ pub fn web(c: &Connection, v: &View) -> String {
     let panel = v.panel(c);
     let columns = &[
         ("service", "Služba", "1"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("days", "Dní s výskytem", "3"),
         ("last", "Naposledy", "4"),
     ];
     let sql = "SELECT service, hostname, COUNT(DISTINCT day), MAX(day) FROM web GROUP BY service, hostname";
-    let table = v.table(c, "web", sql, columns, "1,3 DESC,2", "Žádné odpovídající záznamy.", |r, body| {
+    let table = v.table(c, "web", sql, columns, "1,3 DESC,2 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (svc, h, days, last) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?
@@ -771,18 +771,18 @@ fn csv_cell(s: &str) -> String {
 
 pub fn export(c: &Connection, kind: &str) -> Option<String> {
     let sql = match kind {
-        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
+        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname COLLATE station",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
-        "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
+        "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname COLLATE station, user, name",
         "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
             datetime(p.closed_at,'unixepoch','localtime') AS zmizelo,p.closed_at-p.opened_at AS 'trvání v sekundách'
             FROM findings f JOIN finding_states s USING(hostname,user,code,detail)
             JOIN finding_periods p ON p.id=(SELECT MAX(id) FROM finding_periods WHERE decision=s.id)
-            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname",
+            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname COLLATE station",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
-        "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname",
-        "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname",
-        "web" => "SELECT day, hostname, service, domain, samples FROM web ORDER BY day DESC, hostname",
+        "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname COLLATE station",
+        "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
+        "web" => "SELECT day, hostname, service, domain, samples FROM web ORDER BY day DESC, hostname COLLATE station",
         _ => return None,
     };
     let mut st = c.prepare(sql).ok()?;

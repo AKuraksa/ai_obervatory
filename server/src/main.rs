@@ -131,7 +131,25 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     }
 }
 
+fn same_origin(headers: &HeaderMap) -> bool {
+    if headers.get_all("sec-fetch-site").iter().any(|v| v != "same-origin" && v != "none") {
+        return false;
+    }
+    // Older clients may omit both headers. Reject opaque or malformed origins.
+    headers.get_all(header::ORIGIN).iter().all(|value| {
+        let Some(origin) = value.to_str().ok().and_then(|v| v.parse::<axum::http::Uri>().ok()) else {
+            return false;
+        };
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && origin.path() == "/" && origin.query().is_none()
+            && origin.authority().is_some_and(|a| headers.get(header::HOST).is_some_and(|h| h == a.as_str()))
+    })
+}
+
 async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    if req.method() == axum::http::Method::POST && !same_origin(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if st.admin_password.is_empty() {
         return next.run(req).await;
     }
@@ -189,9 +207,6 @@ async fn p_coverage(State(st): State<Shared>, Query(q): Query<filters::Query>) -
 }
 
 async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    if headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let computers = match coverage::file(kind, &body).and_then(coverage::parse) {
         Ok(list) => list,
@@ -338,6 +353,7 @@ fn connections(path: &str) -> rusqlite::Result<(Database, Database)> {
     let reader = match writer.path() {
         Some(file) if !file.is_empty() => {
             let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db::register_order(&c)?;
             Some(Arc::new(Mutex::new(c)))
         }
         _ => None,
@@ -488,6 +504,24 @@ mod tests {
             web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3 }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stations_sort_before_paging_and_inside_user_lists() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        for n in (1..=30).rev() {
+            r.hostname = format!("LAB{n}");
+            db::ingest(&mut c,&r,"127.0.0.1",now()).unwrap();
+        }
+        for page in [web::hosts(&c,&filtered(&c,"/hosts")), web::users(&c,&filtered(&c,"/users")),
+            web::findings(&c,&filtered(&c,"/findings?sort=host")), web::export(&c,"hosts").unwrap()] {
+            assert!(page.find("LAB2").unwrap() < page.find("LAB10").unwrap());
+        }
+        let desc = web::hosts(&c,&filtered(&c,"/hosts?sort=host&dir=desc"));
+        assert!(desc.find("LAB30").unwrap() < desc.find("LAB9").unwrap());
+        assert!(!desc.contains(">LAB2<"));
+        assert!(db::host_order("X02A9","X2A10").is_lt());
     }
 
     #[test]
@@ -685,7 +719,8 @@ mod tests {
         let overview = web::overview(&c,&filtered(&c,"/"));
         assert!(overview.contains("Vysoká rizika na 0 stanicích") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
         let report = report::page(&c,t+1,"").unwrap();
-        assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
+        assert!(report.contains("Codex: plný přístup k systému a nikdy se neptá <b>× 1"));
+        assert!(!report.contains("codex.yolo") && !report.contains("=Policy"));
         assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert!(web::export(&c,"findings").unwrap().contains("\"'=Policy"));

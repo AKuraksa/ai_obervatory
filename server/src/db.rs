@@ -199,6 +199,7 @@ pub const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX notification_job ON notification_events(job);
      CREATE INDEX notification_host ON notification_events(hostname);",
+    "ALTER TABLE webhook_queue ADD COLUMN permanent_failures INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -211,6 +212,33 @@ CREATE INDEX IF NOT EXISTS usage_user_day ON usage(user, day);
 CREATE INDEX IF NOT EXISTS web_service_host ON web(service, hostname, day);
 ";
 
+// Compare digit runs without parsing integers, even for 63-digit station names.
+pub fn host_order(left: &str, right: &str) -> std::cmp::Ordering {
+    fn number(s: &[u8]) -> (&[u8], &[u8]) {
+        let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+        let zeros = s[..n].iter().take_while(|&&b| b == b'0').count();
+        (&s[zeros..n], &s[n..])
+    }
+    let (mut a, mut b) = (left.as_bytes(), right.as_bytes());
+    while let (Some(x), Some(y)) = (a.first(), b.first()) {
+        let order = if x.is_ascii_digit() && y.is_ascii_digit() {
+            let (m, rest_a) = number(a);
+            let (n, rest_b) = number(b);
+            (a, b) = (rest_a, rest_b);
+            m.len().cmp(&n.len()).then_with(|| m.cmp(n))
+        } else {
+            (a, b) = (&a[1..], &b[1..]);
+            x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
+        };
+        if !order.is_eq() { return order; }
+    }
+    a.len().cmp(&b.len()).then_with(|| left.cmp(right))
+}
+
+pub fn register_order(c: &Connection) -> rusqlite::Result<()> {
+    c.create_collation("station", host_order)
+}
+
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.execute_batch(PRAGMAS)?;
@@ -221,6 +249,7 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 
 /// Apply pending migrations, each in its own transaction. Returns the schema version.
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<i64> {
+    register_order(conn)?;
     let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > MIGRATIONS.len() as i64 {
         // A newer server wrote this database; refuse instead of guessing.

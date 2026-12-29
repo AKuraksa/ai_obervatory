@@ -339,11 +339,17 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
         let url = &format!("{target}/test");
         assert!(matches!(client.post(url).call(), Err(ureq::Error::Status(401,_))));
         let auth = "Basic YWRtaW46dGVzdA==";
-        assert!(matches!(client.post(url).set("Authorization",auth).set("sec-fetch-site","cross-site").call(),
-            Err(ureq::Error::Status(403,_))));
+        let origin = target.strip_suffix("/notifications").unwrap();
+        for path in ["/host/LAB/delete", "/finding/1", "/coverage/import", "/notifications/test"] {
+            for (key,value) in [("sec-fetch-site","cross-site"), ("sec-fetch-site","same-site"),
+                ("Origin","http://127.0.0.1:1"), ("Origin","null")] {
+                let forged = client.post(&format!("{origin}{path}")).set("Authorization",auth).set(key,value);
+                assert!(matches!(forged.call(), Err(ureq::Error::Status(403,_))), "{path} {value}");
+            }
+        }
         let page = client.get(&target).set("Authorization",auth).call().unwrap().into_string().unwrap();
         assert!(page.contains("Odeslat zkušební zprávu") && page.contains("Počty a stanice"));
-        let response = client.post(url).set("Authorization",auth).call().unwrap();
+        let response = client.post(url).set("Authorization",auth).set("Origin",origin).call().unwrap();
         assert_eq!(response.status(),303);
     }).await.unwrap();
     assert_eq!(queued(&st).await,5);
@@ -418,7 +424,7 @@ async fn thirty_stations_share_one_fixed_window_with_distinct_risk_counts() {
     let (url,mut messages) = receiver(false).await;
     let st = state(Some(configured(&[("AO_SLACK_WEBHOOK_URL",&url),("AO_WEBHOOK_MIN","medium")])));
     for n in 0..30 {
-        let mut r = report(&format!("LAB{n:02}"));
+        let mut r = report(&format!("LAB{n}"));
         if n>=7 { r.findings.remove(1); }
         if n==0 {
             let mut other = r.findings[0].clone();
@@ -438,7 +444,7 @@ async fn thirty_stations_share_one_fixed_window_with_distinct_risk_counts() {
     let first = text.find("Vysoká · Claude Code bez potvrzování · stanic 30").unwrap();
     let second = text.find("Střední · Codex: sandbox má přístup do sítě · stanic 7").unwrap();
     assert!(first < second);
-    assert!(text.contains("LAB09 a dalších 20") && !text.contains("LAB10"));
+    assert!(text.contains("LAB9 a dalších 20") && !text.contains("LAB10"));
     assert!(!text.contains("Amy") && !text.contains("private") && !text.contains("secret"));
     assert!(!attempt(&st,T0+180).await && messages.try_recv().is_err());
 }
@@ -476,6 +482,33 @@ async fn counts_preserve_catalog_names_severity_and_unknown_codes_across_restart
         assert!(attempt(&st,T0+120).await);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn only_permanent_errors_count_towards_three_and_release_the_channel() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook",listener.local_addr().unwrap());
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
+    let codes = Arc::new(std::sync::Mutex::new([400,408,429,400,403,204].into_iter()));
+    let app = Router::new().route("/hook",post(move |_: Json<Value>| {
+        let code = codes.lock().unwrap().next().unwrap();
+        async move { StatusCode::from_u16(code).unwrap() }
+    }));
+    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    insert(&st,&report("FIRST"),T0).await;
+    insert(&st,&report("SECOND"),T0+1).await;
+    for offset in [0,5,35,155] {
+        assert!(attempt(&st,T0+offset).await);
+        assert_eq!(queued(&st).await,2);
+    }
+    assert!(attempt(&st,T0+755).await);
+    assert_eq!(queued(&st).await,1);
+    assert!(attempt(&st,T0+756).await);
+    assert_eq!(queued(&st).await,0);
+    let c = st.db.lock().await;
+    assert_eq!(c.query_row("SELECT dropped FROM notification_status",[],|r| r.get::<_,i64>(0)).unwrap(),1);
+    let html = super::page::render(&c,st.notifications.as_ref(),false,true).unwrap();
+    assert!(html.contains("HTTP 403"));
 }
 
 #[tokio::test]
@@ -556,7 +589,7 @@ async fn expired_messages_are_counted_once_even_when_backoff_has_not_finished() 
     expire(&c,T0+90000).unwrap();
     assert_eq!(c.query_row("SELECT dropped FROM notification_status WHERE channel='JSON'",[],|r| r.get::<_,i64>(0)).unwrap(),1);
     let html = super::page::render(&c,st.notifications.as_ref(),false,true).unwrap();
-    assert!(html.contains("Zahozeno po 24 h") && html.contains("class=\"num\">1</td>"));
+    assert!(html.contains("Zahozeno") && html.contains("class=\"num\">1</td>"));
     assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r| r.get::<_,i64>(0)).unwrap(),0);
 }
 
