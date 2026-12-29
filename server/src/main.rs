@@ -635,7 +635,7 @@ mod tests {
             mcp_servers: vec![McpServer { client: "claude-desktop".into(), user: Some("LAB\\alice".into()), name: "nmap<script>".into(), transport: "stdio".into(), command: "npx".into(), tags: vec!["network-scan".into()], ..Default::default() }],
             usage: vec![Usage { tool: "claude-code".into(), user: Some("LAB\\alice".into()), seconds: 600 }],
             activity: vec![Activity { ts: now(), user: Some("LAB\\alice".into()), agent: "claude-code".into(), process: "nmap.exe".into(), cmdline: "nmap -sn 10.0.0.0/24".into(), chain: "claude.exe > nmap.exe".into(), tags: vec!["network-scan".into()], severity: Severity::High, count: 1 }],
-            web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3 }],
+            web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3, ..Default::default() }],
             ..Default::default()
         }
     }
@@ -960,25 +960,84 @@ mod tests {
     }
 
     #[test]
+    fn browser_dns_keeps_each_pair_without_multiplying_cache_samples() {
+        let mut c = db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        let mut r = sample(false);
+        r.computer_ou = "Org/IT/QA".into();
+        r.report_id = "1234567890abcdef1234567890abcdef".into();
+        r.web[0].browsers = ["Firefox".into(), "Edge".into(), "unrecognized.exe".into()].into();
+        r.web.push(WebHit { service: "Claude".into(), domain: "claude.ai".into(),
+            browsers: ["Brave".into()].into(), samples: 0 });
+        for _ in 0..2 {
+            db::ingest(&mut c, &r, "127.0.0.1", now).unwrap();
+        }
+        let top = web::overview(&c, &filtered(&c, "/?ou=Org%2FIT&days=7"));
+        for row in ["ChatGPT</td><td>Edge", "ChatGPT</td><td>Firefox", "Claude</td><td>Brave"] {
+            assert!(top.contains(row), "missing {row}");
+        }
+        assert!(top.contains(r#"ChatGPT</td><td class="num">1</td><td class="num">3</td>"#));
+        assert!(!top.contains("unrecognized.exe"));
+        let mut host = filtered(&c, "/host");
+        host.host = r.hostname.clone();
+        for page in [web::host(&c,&host).unwrap(), web::web(&c,&filtered(&c,"/web?sort=browser"))] {
+            assert!(page.contains(">Firefox</td>") && page.contains(">Edge</td>") && page.contains(">Brave</td>"));
+        }
+        for query in ["/?ou=Org%2FIT2", "/?tool=Claude", "/?q=elsewhere"] {
+            assert!(!web::overview(&c,&filtered(&c,query)).contains(">Firefox</td>"));
+        }
+        let csv = web::export(&c,"web").unwrap();
+        assert!(csv.contains("Edge, Firefox") && csv.lines().count() == 3);
+        db::cleanup(&c, now + 10 * 86400, 7).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM web_browsers",[],|row| row.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn old_web_rows_survive_upgrade_and_have_no_invented_browser() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        for sql in &db::MIGRATIONS[..19] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch("PRAGMA user_version=19;
+            INSERT INTO web(hostname,day,service,domain,samples) VALUES ('LAB-PC01','2026-01-01','ChatGPT','chatgpt.com',2)").unwrap();
+        db::migrate(&mut c).unwrap();
+        assert!(web::overview(&c,&filtered(&c,"/")).contains("ChatGPT</td><td>neurčeno"));
+        let mut r = sample(false);
+        r.web[0].browsers.insert("Chrome".into());
+        db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
+        let top = web::overview(&c,&filtered(&c,"/?days=1"));
+        assert!(top.contains("ChatGPT</td><td>Chrome") && !top.contains("ChatGPT</td><td>neurčeno"));
+        db::delete_host(&mut c, &r.hostname).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM web_browsers",[],|row| row.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
     fn browser_machine_counts_exclude_users_and_missing_reports() {
         let mut c = db::open(":memory:").unwrap();
         let now = 1_800_000_000;
         let old = sample(false);
         db::ingest(&mut c,&old,"127.0.0.1",now).unwrap();
-        assert_eq!(web::browser_summary(&c,"").unwrap().matches("bez údajů").count(),2);
+        assert_eq!(web::browser_summary(&c,"").unwrap().matches("bez údajů").count(),proto::BROWSER_POLICIES.len());
         let mut machine: Report = serde_json::from_str(r#"{"hostname":"IT01","computer_ou":"Org/IT/QA",
             "findings":[{"code":"edge.copilot-enabled","tool":"edge-copilot","severity":"info"},
-                        {"code":"chrome.gemini-disabled","tool":"chrome-gemini","severity":"info"}]}"#).unwrap();
+                        {"code":"chrome.gemini-disabled","tool":"chrome-gemini","severity":"info"},
+                        {"code":"brave.leo-disabled","tool":"brave-leo","severity":"info"},
+                        {"code":"firefox.chatbot-enabled","tool":"firefox-chatbot","severity":"info"}]}"#).unwrap();
         db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
         let summary = web::browser_summary(&c,"").unwrap();
-        assert!(summary.contains("Copilot v Edge</b> · povoleno na 1 stanici, vypnuto politikou na 0"));
-        assert!(summary.contains("Gemini v Chrome</b> · povoleno na 0 stanicích, vypnuto politikou na 1"));
+        for name in ["Ikona Copilotu v Edge", "Chatbot ve Firefoxu"] {
+            assert!(summary.contains(&format!(r#"{name}</td><td class="num">1</td><td class="num">0</td>"#)));
+        }
+        for name in ["Gemini v Chrome", "Leo v Brave"] {
+            assert!(summary.contains(&format!(r#"{name}</td><td class="num">0</td><td class="num">1</td>"#)));
+        }
         machine.hostname = "OUTSIDE".into();
         machine.computer_ou = "Org/IT2".into();
         db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
-        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 2 stanicích"));
+        assert!(web::browser_summary(&c,"").unwrap().contains(r#"Ikona Copilotu v Edge</td><td class="num">2</td>"#));
         for html in [web::overview(&c,&filtered(&c,"/?ou=Org%2FIT")), report::page(&c,now,"Org/IT").unwrap()] {
-            assert!(html.contains(&summary.replace("<h2>AI v prohlížečích</h2>","")));
+            assert!(html.contains(&web::browser_summary(&c,"Org/IT").unwrap()));
         }
         let report = report::page(&c,now,"").unwrap();
         assert!(report.contains("Informativní<strong>0 ") && report.contains("Žádné nové aktivní"));
@@ -994,7 +1053,7 @@ mod tests {
             {"code":"chrome.gemini-disabled","tool":"chrome-gemini","user":"Amy","severity":"info",
              "detail":"GeminiSettings=1 (HKCU)"}]}"#).unwrap();
         db::ingest(&mut c,&r,"127.0.0.1",1_800_000_000).unwrap();
-        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 1 stanici, vypnuto politikou na 0"));
+        assert!(web::browser_summary(&c,"").unwrap().contains(r#"Gemini v Chrome</td><td class="num">1</td><td class="num">0</td>"#));
         let mut host = filtered(&c,"/host");
         host.host = "PC".into();
         for html in [web::host(&c,&host).unwrap(), web::user(&c,&filtered(&c,"/user?name=Amy"))] {

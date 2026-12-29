@@ -34,7 +34,7 @@ pub fn policy(source: &str, original: Option<i64>) -> String {
 }
 
 fn explain(a: &Advice) -> String {
-    let (why, fix) = if crate::db::browser_enabled(a.key) { ("Co nastavení znamená", "Možnosti politiky") }
+    let (why, fix) = if crate::db::browser_policy(a.key).is_some() { ("Co nastavení znamená", "Možnosti politiky") }
         else if a.control { ("Proč je to žádoucí", "Jak stav zachovat") }
         else { ("Proč je to riziko", "Jak to napravit") };
     let mut html = format!("<h2>{why}</h2><p>{}</p><h2>{fix}</h2><p>{}</p>", esc(a.why), esc(a.fix));

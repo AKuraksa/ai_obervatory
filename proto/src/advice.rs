@@ -424,7 +424,7 @@ permissions allow view ls grep"#,
     // ------------------------------------------------------------ Prohlížeče (WP-11)
     control(
         "edge.copilot-disabled",
-        "Copilot v Edge vypnut politikou",
+        "Ikona Copilotu v Edge skrytá politikou",
         "Politika `Microsoft365CopilotChatIconEnabled = 0` skryje Copilot z lišty Edge, od Edge 141 je to jediná politika, která to řídí. \
          Detail ukazuje, zda je nastavená pro počítač (HKLM) nebo pro uživatele (HKCU), a další politiky AI v Edge, např. přístup Copilota k obsahu stránky.",
         "Není co napravit. Copilot zůstává dostupný přes web `copilot.microsoft.com`. Pokud ho firma nechce vůbec, blokujte web a nastavte i \
@@ -433,8 +433,8 @@ permissions allow view ls grep"#,
     ),
     risk(
         "edge.copilot-enabled",
-        "Copilot v Edge povolen",
-        "Copilot je v Edge dostupný a politika ho nevypíná (nebo ho výslovně povoluje). S účtem Entra ID smí Copilot ve výchozím stavu \
+        "Ikona Copilotu v Edge bez zákazu",
+        "Sledovaná politika neskrývá ikonu Copilotu na liště Edge. S účtem Entra ID smí Copilot ve výchozím stavu \
          mimo EU číst obsah otevřené stránky, historii a přepisy videí, takže se do něj může dostat obsah firemních aplikací. Je to informace pro rozhodnutí, ne chyba.",
         "Pokud Copilot v prohlížeči nechcete, nastavte GPO pro počítač (Šablony pro správu → Microsoft Edge): `Microsoft365CopilotChatIconEnabled = 0`, \
          `CopilotPageContext = 0` a `EdgeEntraCopilotPageContext = 0`. Pokud ho chcete, nastavte aspoň přístup k obsahu stránek vědomě, ať nezáleží na výchozím stavu.",
@@ -454,12 +454,40 @@ reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v EdgeEntraCopilotPageContext /
     risk(
         "chrome.gemini-enabled",
         "Gemini v Chrome povolen",
-        "Gemini v Chrome je dostupný a politika ho nevypíná (nebo ho výslovně povoluje). Pokud není nastaveno `GeminiActOnWebSettings = 1`, \
+        "Politika Gemini v Chrome nevypíná. Pokud není nastaveno `GeminiActOnWebSettings = 1`, \
          smí Gemini na stránkách i jednat za uživatele (klikat, vyplňovat formuláře) v jeho přihlášených relacích, včetně firemních aplikací. Je to informace pro rozhodnutí, ne chyba.",
         "Pokud Gemini v prohlížeči nechcete, nastavte GPO pro počítač (šablony Google Chrome): `GeminiSettings = 1`. Pokud ho chcete, \
          zvažte aspoň `GeminiActOnWebSettings = 1` nebo seznam povolených webů `GeminiActOnWebAllowedForURLs`. `GenAiDefaultSettings` je podle Googlu politika jen pro cloudovou správu, přes registr na ni nespoléhejte.",
         r#"reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiSettings /t REG_DWORD /d 1 /f
 reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiActOnWebSettings /t REG_DWORD /d 1 /f"#,
+    ),
+    risk(
+        "brave.leo-enabled",
+        "Leo v Brave bez zákazu",
+        "Politika BraveAIChatEnabled asistenta Leo nevypíná. Dostupnost v konkrétním profilu se nezjišťuje.",
+        "Pro zákaz vestavěného asistenta nastavte BraveAIChatEnabled na 0.",
+        "",
+    ),
+    control(
+        "brave.leo-disabled",
+        "Leo v Brave vypnut politikou",
+        "BraveAIChatEnabled má hodnotu 0. Tato politika se týká vestavěného asistenta Leo.",
+        "Stav politiky ověřte v brave://policy. Webové služby mají samostatná pravidla.",
+        "",
+    ),
+    risk(
+        "firefox.chatbot-enabled",
+        "Chatbot ve Firefoxu bez zákazu",
+        "Politika nevypíná chatbot v postranním panelu Firefoxu. Výběr poskytovatele se nezjišťuje.",
+        "Pro zákaz nastavte v AIControls položku SidebarChatbot na blocked a zapněte Locked.",
+        "",
+    ),
+    control(
+        "firefox.chatbot-disabled",
+        "Chatbot ve Firefoxu vypnut politikou",
+        "Politika nastavuje vypnutý chat v postranním panelu Firefoxu. Bez zapnutého Locked může uživatel nastavení změnit.",
+        "Ověřte uzamčení a použitou politiku na stránce about:policies.",
+        "",
     ),
     // ------------------------------------------------------------ Gemini CLI
     risk(

@@ -349,7 +349,20 @@ pub struct WebHit {
     pub service: String,
     /// Number of DNS cache samples that contained the domain.
     pub samples: u32,
+    /// Browsers observed querying this domain in this batch, independently
+    /// of cache samples. Empty for old agents and unattributed cache entries.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub browsers: std::collections::BTreeSet<String>,
 }
+
+/// Only these display names may leave the agent as browser metadata.
+pub const BROWSERS: &[(&str, &str)] = &[
+    ("msedge.exe", "Edge"), ("chrome.exe", "Chrome"), ("firefox.exe", "Firefox"),
+    ("brave.exe", "Brave"), ("opera.exe", "Opera"), ("vivaldi.exe", "Vivaldi"),
+    ("arc.exe", "Arc"), ("chromium.exe", "Chromium"), ("waterfox.exe", "Waterfox"),
+    ("librewolf.exe", "LibreWolf"), ("zen.exe", "Zen"), ("comet.exe", "Comet"),
+    ("duckduckgo.exe", "DuckDuckGo"), ("iexplore.exe", "Internet Explorer"),
+];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
@@ -357,6 +370,14 @@ pub struct Ack {
     pub ok: bool,
     pub message: String,
 }
+
+/// Machine policy summaries: feature, no blocking policy, disabled by policy.
+pub const BROWSER_POLICIES: &[(&str, &str, &str)] = &[
+    ("Ikona Copilotu v Edge", "edge.copilot-enabled", "edge.copilot-disabled"),
+    ("Gemini v Chrome", "chrome.gemini-enabled", "chrome.gemini-disabled"),
+    ("Leo v Brave", "brave.leo-enabled", "brave.leo-disabled"),
+    ("Chatbot ve Firefoxu", "firefox.chatbot-enabled", "firefox.chatbot-disabled"),
+];
 
 /// Display names for tool ids used in activity and findings.
 pub static TOOL_NAMES: &[(&str, &str)] = &[
@@ -381,6 +402,8 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
     ("docker-model-runner", "Docker Model Runner"),
     ("edge-copilot", "Copilot v Edge"),
     ("chrome-gemini", "Gemini v Chrome"),
+    ("brave-leo", "Leo v Brave"),
+    ("firefox-chatbot", "Chatbot ve Firefoxu"),
     ("cursor", "Cursor"),
     ("windsurf", "Windsurf / Devin Desktop"),
     ("kiro", "Kiro"),
@@ -426,6 +449,16 @@ mod tests {
         for empty in ["CN=PC01,DC=firma,DC=local", "", "   ", "garbage without equals"] {
             assert_eq!(ou_path(empty), "", "{empty:?}");
         }
+    }
+
+    #[test]
+    fn browser_metadata_is_optional_and_unique() {
+        let old: WebHit = serde_json::from_str(r#"{"domain":"example.test","samples":2}"#).unwrap();
+        assert!(old.browsers.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("browsers"));
+        let new: WebHit = serde_json::from_str(r#"{"browsers":["Firefox","Edge","Edge"]}"#).unwrap();
+        assert_eq!(new.browsers.len(), 2);
+        assert_eq!(new.samples, 0);
     }
 
     #[test]

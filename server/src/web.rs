@@ -165,9 +165,9 @@ fn findings_table(c: &Connection, v: &View) -> String {
             r#" class="resolved""#
         } else { "" };
         let code: String = r.get(16)?;
-        if crate::db::browser_enabled(&code) || matches!(code.as_str(), "edge.copilot-disabled" | "chrome.gemini-disabled") {
+        if let Some(enabled) = crate::db::browser_policy(&code) {
             let scope = if r.get::<_, String>(1)?.is_empty() { "Počítač" } else { "Uživatel (HKCU)" };
-            let setting = if crate::db::browser_enabled(&code) { "povoleno" } else { "vypnuto politikou" };
+            let setting = if enabled { "bez zákazu" } else { "vypnuto politikou" };
             let _ = write!(state, "<div>{scope} · {setting}</div>");
         }
         let policy: String = r.get(13)?;
@@ -331,8 +331,32 @@ fn usage_table(c: &Connection, v: &View) -> String {
     })
 }
 
+const DNS_NOTE: &str = r#"<p class="muted">DNS dotaz může vzniknout i na pozadí. „Neurčeno“ znamená, že pro danou stanici, doménu a den neznáme prohlížeč. Dotaz nedokládá použití AI.</p>"#;
+
+fn browser_overview(c: &Connection, v: &View, filters: &str) -> String {
+    let columns = &[
+        ("service", "Služba", "1"), ("browser", "Prohlížeč", "2"),
+        ("hosts", "Stanic", "3"), ("last", "Naposledy", "4"),
+    ];
+    let sql = "SELECT service, browser, COUNT(DISTINCT hostname), MAX(day)
+        FROM browser_dns GROUP BY service, browser";
+    let table = v.table(c, "browser_dns", sql, columns, "3 DESC,1,2", "Žádné dotazy na známé AI služby.", |r, body| {
+        let service: String = r.get(0)?;
+        let browser: String = r.get(1)?;
+        let hosts: i64 = r.get(2)?;
+        let last: String = r.get(3)?;
+        let _ = write!(body, r#"<tr><td>{}</td><td>{}</td><td class="num">{hosts}</td><td>{}</td></tr>"#,
+            esc(&service), esc(&browser), esc(&last));
+        Ok(())
+    });
+    let policies = browser_summary(c, &v.ou).unwrap_or_else(|_| empty("Politiky prohlížečů se nepodařilo načíst."));
+    format!(r#"<section class="browsers"><h2>AI v prohlížečích</h2><div class="grid2"><div>
+        <div class="heading"><h3>Webové služby podle DNS</h3><a href="/web{filters}">Podle stanic →</a></div>
+        {table}{DNS_NOTE}</div><div>{policies}</div></div></section>"#)
+}
+
 pub fn browser_summary(c: &Connection, ou: &str) -> rusqlite::Result<String> {
-    let mut html = String::from("<h2>AI v prohlížečích</h2>");
+    let mut html = String::from("<h3>Politiky vestavěných funkcí AI</h3>");
     if !ou.is_empty() {
         let _ = write!(html, "<p>Politiky stanic v OU <b>{}</b> a podřízených odděleních</p>", esc(ou));
     }
@@ -341,20 +365,16 @@ pub fn browser_summary(c: &Connection, ou: &str) -> rusqlite::Result<String> {
         FROM findings JOIN hosts USING(hostname)
         WHERE active=1 AND user='' AND code IN (?1,?2)
             AND (?3='' OR computer_ou=?3 OR instr(computer_ou, ?3 || '/')=1)")?;
-    for (name, enabled, disabled) in [
-        ("Copilot v Edge", "edge.copilot-enabled", "edge.copilot-disabled"),
-        ("Gemini v Chrome", "chrome.gemini-enabled", "chrome.gemini-disabled"),
-    ] {
+    html.push_str(r#"<div class="results"><table><thead><tr><th>Funkce</th><th class="num">Bez zákazu</th><th class="num">Vypnuto</th></tr></thead><tbody>"#);
+    for &(name, enabled, disabled) in proto::BROWSER_POLICIES {
         let (on, off): (i64, i64) = st.query_row([enabled,disabled,ou], |r| Ok((r.get(0)?,r.get(1)?)))?;
-        let stations = |n| if n == 1 { "stanici" } else { "stanicích" };
         if on + off == 0 {
-            let _ = write!(html, "<p><b>{name}</b> · bez údajů</p>");
+            let _ = write!(html, r#"<tr><td>{name}</td><td colspan="2" class="muted">bez údajů</td></tr>"#);
         } else {
-            let _ = write!(html, "<p><b>{name}</b> · povoleno na {on} {}, vypnuto politikou na {off} {}</p>",
-                stations(on), stations(off));
+            let _ = write!(html, r#"<tr><td>{name}</td><td class="num">{on}</td><td class="num">{off}</td></tr>"#);
         }
     }
-    html.push_str(r#"<p class="muted">Počítáme poslední stav počítače. Povolení samo o sobě nedokládá používání.</p>"#);
+    html.push_str(r#"</tbody></table></div><p class="muted">Počty stanic podle poslední politiky počítače. „Bez zákazu“ zahrnuje i nenastavenou politiku. Vypnutí funkce neblokuje web služby.</p>"#);
     Ok(html)
 }
 
@@ -400,7 +420,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
     b.push_str("</div></div>");
     let (short, link) = v.short_risks(c);
     let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong></p>"#);
-    b.push_str(&browser_summary(c, &v.ou).unwrap_or_else(|_| empty("Politiky prohlížečů se nepodařilo načíst.")));
+    b.push_str(&browser_overview(c, v, &filters));
 
     // Tools by reach and time.
     b.push_str("<div class=\"grid2\"><div><h2>AI nástroje</h2>");
@@ -425,7 +445,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
         Ok(())
     });
     b.push_str(&tools);
-    b.push_str("</div><div><h2>Webové AI služby (DNS)</h2>");
+    b.push_str("</div><div><h2>Webové AI služby celkem (DNS)</h2>");
     let columns = &[
         ("service", "Služba", "1"),
         ("hosts", "Stanic", "2"),
@@ -442,6 +462,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
         Ok(())
     });
     b.push_str(&dns);
+    b.push_str(r#"<p class="muted">Každou stanici počítáme u služby jednou i při více prohlížečích. Vzorky počítají jen výskyty v mezipaměti DNS.</p>"#);
     b.push_str(r#"</div></div><section class="graphs" aria-label="Grafy a vývoj za 90 dní">"#);
     if !reach.is_empty() || !services.is_empty() {
         b.push_str(r#"<p class="muted">Sloupce porovnávají položky na aktuální stránce tabulek.</p>"#);
@@ -648,17 +669,18 @@ pub fn web(c: &Connection, v: &View) -> String {
         ("host", "Stanice", "2 COLLATE station"),
         ("days", "Dní s výskytem", "3"),
         ("last", "Naposledy", "4"),
+        ("browser", "Prohlížeč", "5"),
     ];
-    let sql = "SELECT service, hostname, COUNT(DISTINCT day), MAX(day) FROM web GROUP BY service, hostname";
-    let table = v.table(c, "web", sql, columns, "1,3 DESC,2 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
+    let sql = "SELECT service, hostname, COUNT(DISTINCT day), MAX(day), browser FROM browser_dns GROUP BY service, hostname, browser";
+    let table = v.table(c, "web", sql, columns, "1,3 DESC,2 COLLATE station,5", "Žádné odpovídající záznamy.", |r, body| {
         let (svc, h, days, last) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?
         );
-        let _ = write!(body, "<tr><td>{}</td><td>{}</td><td class=\"num\">{days}</td><td class=\"num\">{}</td></tr>", esc(&svc), host_link(&h), esc(&last));
+        let _ = write!(body, "<tr><td>{}</td><td>{}</td><td class=\"num\">{days}</td><td class=\"num\">{}</td><td>{}</td></tr>", esc(&svc), host_link(&h), esc(&last), esc(&r.get::<_, String>(4)?));
         Ok(())
     });
-    let b = format!("<h1>Webové AI služby</h1>{panel}<p class=\"muted\">Podle DNS cache stanice (vzorek každých 5 minut). Ukazuje, že se stanice k službě připojila, ne kdo a k čemu ji použil.</p>{table}");
+    let b = format!("<h1>Webové AI služby</h1>{panel}{DNS_NOTE}{table}");
     layout("Webové AI", "/web", &b)
 }
 
@@ -772,20 +794,21 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
     b.push_str(&mcp_table(c, v, false));
     b.push_str("<div class=\"grid2\"><div><h2>Doba běhu AI aplikací</h2>");
     b.push_str(&usage_table(c, v));
-    b.push_str("</div><div><h2>Webové AI (DNS, 30 dní)</h2>");
+    b.push_str("</div><div><h2>Webové AI (DNS)</h2>");
     let columns = &[
         ("service", "Služba", "1"),
         ("domain", "Doména", "2"),
         ("days", "Dní", "3"),
         ("last", "Naposledy", "4"),
+        ("browser", "Prohlížeč", "5"),
     ];
-    let sql = "SELECT service, domain, COUNT(DISTINCT day), MAX(day) FROM web WHERE hostname=?6 GROUP BY service, domain";
-    let dns = v.table(c, "host", sql, columns, "3 DESC,1,2", "Žádné záznamy.", |r, body| {
+    let sql = "SELECT service, domain, COUNT(DISTINCT day), MAX(day), browser FROM browser_dns WHERE hostname=?6 GROUP BY service, domain, browser";
+    let dns = v.table(c, "host", sql, columns, "3 DESC,1,2,5", "Žádné záznamy.", |r, body| {
         let (svc, d, days, lastday) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?
         );
-        let _ = write!(body, "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{days}</td><td class=\"num\">{}</td></tr>", esc(&svc), esc(&d), esc(&lastday));
+        let _ = write!(body, "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{days}</td><td class=\"num\">{}</td><td>{}</td></tr>", esc(&svc), esc(&d), esc(&lastday), esc(&r.get::<_, String>(4)?));
         Ok(())
     });
     b.push_str(&dns);
@@ -893,7 +916,10 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname COLLATE station",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
-        "web" => "SELECT day, hostname, service, domain, samples FROM web ORDER BY day DESC, hostname COLLATE station",
+        "web" => "SELECT day, hostname, service, domain, samples,
+            (SELECT group_concat(browser, ', ' ORDER BY browser) FROM web_browsers b
+             WHERE b.hostname=w.hostname AND b.day=w.day AND b.domain=w.domain) AS browsers
+            FROM web w ORDER BY day DESC, hostname COLLATE station",
         _ => return None,
     };
     let mut st = c.prepare(sql).ok()?;

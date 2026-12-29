@@ -278,6 +278,15 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL,
         updated_by TEXT NOT NULL
      );",
+    // Keep the original daily cache counters independent of browser cardinality.
+    "CREATE TABLE web_browsers (
+        hostname TEXT NOT NULL,
+        day TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        browser TEXT NOT NULL,
+        PRIMARY KEY(hostname, day, domain, browser),
+        FOREIGN KEY(hostname, day, domain) REFERENCES web(hostname, day, domain) ON DELETE CASCADE
+     ) WITHOUT ROWID;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -580,8 +589,16 @@ fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> r
             "INSERT INTO web (hostname, day, domain, service, samples) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(hostname, day, domain) DO UPDATE SET samples = samples + ?5",
         )?;
+        let mut browser = tx.prepare(
+            "INSERT OR IGNORE INTO web_browsers(hostname,day,domain,browser) VALUES (?1,?2,?3,?4)"
+        )?;
         for w in &r.web {
             st.execute(params![host, today, w.domain, w.service, w.samples])?;
+            for name in &w.browsers {
+                if proto::BROWSERS.iter().any(|(_, known)| name == known) {
+                    browser.execute(params![host, today, w.domain, name])?;
+                }
+            }
         }
     }
     Ok(())
@@ -650,12 +667,14 @@ pub fn change_finding(c: &Connection, id: i64, state: &str, note: &str, now: i64
         params![id,state,note,now])? == 1)
 }
 
-pub fn browser_enabled(code: &str) -> bool {
-    matches!(code, "edge.copilot-enabled" | "chrome.gemini-enabled")
+pub fn browser_policy(code: &str) -> Option<bool> {
+    proto::BROWSER_POLICIES.iter().find_map(|&(_, on, off)| {
+        (code == on || code == off).then_some(code == on)
+    })
 }
 
 pub fn informational(code: &str) -> bool {
-    browser_enabled(code) || proto::advice::finding(code).is_some_and(|a| a.control)
+    browser_policy(code).is_some() || proto::advice::finding(code).is_some_and(|a| a.control)
 }
 
 // Exclude both positive controls and browser availability from risk statistics.

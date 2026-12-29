@@ -465,6 +465,7 @@ struct State {
 impl State {
     /// Take the current events; the next window starts now.
     fn take(&mut self) -> Pending {
+        dns::take_browsers(&mut self.web);
         let (usage, activity, dropped) = lock(&self.collected).map(|mut c| c.drain()).unwrap_or_default();
         let until = now();
         let since = std::mem::replace(&mut self.since, until);
@@ -476,8 +477,11 @@ impl State {
         if p.since > 0 {
             self.since = self.since.min(p.since);
         }
-        for w in p.web {
-            self.web.entry(w.domain.clone()).and_modify(|e| e.samples += w.samples).or_insert(w);
+        for mut w in p.web {
+            self.web.entry(w.domain.clone()).and_modify(|e| {
+                e.samples += w.samples;
+                e.browsers.append(&mut w.browsers);
+            }).or_insert(w);
         }
         if let Some(mut c) = lock(&self.collected) {
             c.restore(p.usage, p.activity, Dropped { total: p.dropped, risky: p.dropped_risky });

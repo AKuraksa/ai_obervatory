@@ -63,6 +63,10 @@ usage AS (
 web AS (
     SELECT * FROM main.web WHERE (?12='' OR hostname IN ou_hosts) AND day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
 ),
+browser_dns AS (
+    SELECT hostname, day, domain, service, COALESCE(browser,'neurčeno') AS browser
+    FROM web LEFT JOIN main.web_browsers USING(hostname,day,domain)
+),
 matches AS (
     SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
     UNION ALL SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1

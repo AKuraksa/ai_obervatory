@@ -166,6 +166,9 @@ textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius
 .station-history {max-height:18rem; overflow:auto}
 .overview .grid2 {gap:16px}
 .overview .grid2>div {min-width:0}
+.browsers h3,.browsers .heading {margin:0 0 9px; font-size:16px; line-height:26px}
+.browsers .heading h3 {margin:0}
+.browsers .heading a {font-size:14px}
 .overview .grid2 h2,.attention .heading {margin:20px 0 9px; font-size:17px}
 .overview .attention h2 {margin:0}
 .attention .heading a {font-size:14px; font-weight:600; line-height:26px}

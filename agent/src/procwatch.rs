@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use proto::{Activity, Severity, Usage};
 
 use crate::catalog::{self, classify_process, needs_details, Watch};
+use crate::dns::Source;
 use crate::rules::{dangerous_flags, redact_cmdline, tag_command};
 use crate::{etw, win};
 
@@ -36,9 +37,6 @@ const NOISE: &[&str] = &[
     "conhost.exe", "crashpad_handler.exe", "werfault.exe", "openconsole.exe", "msedgewebview2.exe",
     "rg.exe", "esbuild.exe", "fsnotifier.exe", "tsserver.exe", "winpty-agent.exe", "cygpath.exe",
 ];
-
-/// Web browsers: their DNS queries are web use.
-const BROWSERS: &[&str] = &["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
 
 /// Commands left out of a report because of the limits; `risky` is the part
 /// rated above info and is included in `total`.
@@ -266,7 +264,7 @@ impl Watcher {
         if let Some(rx) = &self.dns_events {
             let queries: Vec<etw::DnsQuery> = rx.try_iter().collect();
             for q in queries {
-                crate::dns::note_query(q.domain, self.asked_by_ai(q.pid));
+                crate::dns::note_query(q.domain, self.dns_source(q.pid, tick_start));
             }
         }
 
@@ -284,22 +282,27 @@ impl Watcher {
     /// the process or an ancestor is an AI tool or its host (Code.exe runs the
     /// Codex extension's views). A browser counts as web even when an AI tool
     /// started it.
-    fn asked_by_ai(&self, pid: u32) -> bool {
+    fn dns_source(&self, pid: u32, tick_start: Instant) -> Source {
         let mut cursor = pid;
         for _ in 0..16 {
-            let Some(n) = self.tree.get(&cursor) else { return false };
-            if BROWSERS.contains(&n.name.as_str()) {
-                return false;
+            let Some(n) = self.tree.get(&cursor) else { break };
+            if let Some(&(_, browser)) = proto::BROWSERS.iter().find(|(exe, _)| *exe == n.name) {
+                // Exclude browser ancestors and stale PIDs retained for process chains.
+                return if cursor == pid && n.last_alive >= tick_start {
+                    Source::Browser(browser)
+                } else {
+                    Source::Unknown
+                };
             }
             if n.tool.is_some() {
-                return true;
+                return Source::Ai;
             }
             if n.ppid == 0 || n.ppid == 4 || n.ppid == cursor {
-                return false;
+                break;
             }
             cursor = n.ppid;
         }
-        false
+        Source::Unknown
     }
 
     fn inspect(&mut self, out: &mut Collected, f: Fresh) {
@@ -501,6 +504,7 @@ mod tests {
 
     #[test]
     fn dns_queries_of_ai_tools_and_their_hosts_are_not_web() {
+        let tick = Instant::now();
         let w = watcher(&[
             (1, 0, "code.exe", Some("vscode")),
             (2, 1, "codex.exe", Some("ext-codex")),
@@ -510,13 +514,19 @@ mod tests {
             (6, 1, "pwsh.exe", None),
             (7, 6, "chrome.exe", None),
             (8, 0, "explorer.exe", None),
+            (9, 7, "helper.exe", None),
         ]);
         for pid in [1, 2, 3, 4] {
-            assert!(w.asked_by_ai(pid), "{pid}");
+            assert_eq!(w.dns_source(pid, tick), Source::Ai, "{pid}");
         }
-        // Browsers are web, also one started from an editor terminal; unknown processes too.
-        for pid in [5, 7, 8, 99] {
-            assert!(!w.asked_by_ai(pid), "{pid}");
+        assert_eq!(w.dns_source(5, tick), Source::Browser("Edge"));
+        assert_eq!(w.dns_source(7, tick), Source::Browser("Chrome"));
+        assert_eq!(w.dns_source(7, w.tree[&7].last_alive + std::time::Duration::from_secs(1)), Source::Unknown);
+        for pid in [8, 9, 99] {
+            assert_eq!(w.dns_source(pid, tick), Source::Unknown, "{pid}");
+        }
+        for &(exe, name) in proto::BROWSERS {
+            assert_eq!(watcher(&[(10, 0, exe, None)]).dns_source(10, tick), Source::Browser(name));
         }
     }
 }

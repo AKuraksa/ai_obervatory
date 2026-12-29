@@ -1,5 +1,5 @@
-//! State of browser policies that control built-in AI: Copilot in Microsoft
-//! Edge and Gemini in Google Chrome. Only policy values are read; no history,
+//! Browser policies for Edge, Chrome, Brave and Firefox.
+//! Only policy values are read; no history,
 //! pages, extensions or other content.
 //!
 //! Sources, read 2026-12-29:
@@ -116,9 +116,9 @@ fn edge(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
     let detail = describe(EDGE_POLICIES, machine, uv);
     match effective(machine, uv, "Microsoft365CopilotChatIconEnabled") {
         Some((0, scope)) => s.finding("edge-copilot", Severity::Info, "edge.copilot-disabled",
-            if scope == "HKLM" { "Copilot v Edge vypnut politikou počítače" } else { "Copilot v Edge vypnut politikou uživatele" }, detail),
-        Some((_, _)) => s.finding("edge-copilot", Severity::Info, "edge.copilot-enabled", "Copilot v Edge povolen politikou", detail),
-        None => s.finding("edge-copilot", Severity::Info, "edge.copilot-enabled", "Copilot v Edge povolen, politika nenastavena", detail),
+            if scope == "HKLM" { "Ikona Copilotu v Edge skrytá politikou počítače" } else { "Ikona Copilotu v Edge skrytá politikou uživatele" }, detail),
+        Some((_, _)) => s.finding("edge-copilot", Severity::Info, "edge.copilot-enabled", "Ikona Copilotu v Edge povolená politikou", detail),
+        None => s.finding("edge-copilot", Severity::Info, "edge.copilot-enabled", "Ikona Copilotu v Edge bez nastavené politiky", detail),
     }
     s.out
 }
@@ -137,10 +137,68 @@ fn chrome(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
     s.out
 }
 
+// https://github.com/brave/brave-core/blob/master/components/policy/resources/templates/policy_definitions/BraveSoftware/BraveAIChatEnabled.yaml
+// https://mozilla.github.io/policy-templates/#aicontrols and #generativeai
+const BRAVE_KEY: &str = r"SOFTWARE\Policies\BraveSoftware\Brave";
+const FIREFOX_KEY: &str = r"SOFTWARE\Policies\Mozilla\Firefox";
+const BRAVE_EXE: &[&str] = &[
+    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+];
+const FIREFOX_EXE: &[&str] = &[
+    r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+];
+
+fn brave(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
+    let uv = user.map(|(_, v)| v);
+    let mut s = Sink { out: vec![], user: user.map(|(u, _)| u.to_string()), source: source(BRAVE_KEY, user.is_some()) };
+    let detail = describe(&["BraveAIChatEnabled"], machine, uv);
+    match effective(machine, uv, "BraveAIChatEnabled") {
+        Some((0, _)) => s.finding("brave-leo", Severity::Info, "brave.leo-disabled", "Leo v Brave vypnut politikou", detail),
+        Some(_) => s.finding("brave-leo", Severity::Info, "brave.leo-enabled", "Leo v Brave povolen politikou", detail),
+        None => s.finding("brave-leo", Severity::Info, "brave.leo-enabled", "Leo v Brave bez nastavené politiky", detail),
+    }
+    s.out
+}
+
+fn firefox(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
+    let uv = user.map(|(_, v)| v);
+    let mut s = Sink { out: vec![], user: user.map(|(u, _)| u.to_string()), source: source(FIREFOX_KEY, user.is_some()) };
+    // Report registry settings only. Never read the selected provider from a profile.
+    let setting = ["AIControls\\SidebarChatbot", "AIControls\\Default", "Chatbot", "Enabled"]
+        .into_iter().find_map(|name| effective(machine, uv, name).map(|(value, scope)| (name, value, scope)));
+    let mut detail = String::from("žádná politika chatu nenastavena");
+    if let Some((name, value, scope)) = setting {
+        let (key, locked) = match name {
+            "AIControls\\SidebarChatbot" => ("AIControls\\SidebarChatbot", "SidebarChatbotLocked"),
+            "AIControls\\Default" => ("AIControls\\Default", "DefaultLocked"),
+            _ => ("GenerativeAI", "Locked"),
+        };
+        s.source.push_str(&format!("\\{key}"));
+        detail = if key == "GenerativeAI" {
+            format!("{key}\\{name}={value} ({scope})")
+        } else {
+            let state = if value == 0 { "blocked" } else { "available" };
+            format!("{key}\\Value={state} ({scope})")
+        };
+        if let Some((v, scope)) = effective(machine, uv, locked) {
+            detail.push_str(&format!(", Locked={v} ({scope})"));
+        }
+    }
+    match setting {
+        Some((_, 0, _)) => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-disabled", "Chatbot ve Firefoxu vypnut politikou", detail),
+        Some(_) => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-enabled", "Chatbot ve Firefoxu povolen politikou", detail),
+        None => s.finding("firefox-chatbot", Severity::Info, "firefox.chatbot-enabled", "Chatbot ve Firefoxu bez nastavené politiky", detail),
+    }
+    s.out
+}
+
+type Evaluate = fn(&Values, Option<(&str, &Values)>) -> Vec<Finding>;
+
 /// Findings for one browser: the machine state when the browser is installed
 /// or has machine policy, plus one finding per user who has own policy values.
-pub fn evaluate(chrome_browser: bool, installed: bool, machine: &Values, users: &[(String, Values)]) -> Vec<Finding> {
-    let eval = if chrome_browser { chrome } else { edge };
+fn evaluate(eval: Evaluate, installed: bool, machine: &Values, users: &[(String, Values)]) -> Vec<Finding> {
     let mut out = Vec::new();
     if installed || !machine.is_empty() || users.iter().any(|(_, v)| !v.is_empty()) {
         out.extend(eval(machine, None));
@@ -163,22 +221,48 @@ fn read_values(root: &winreg::RegKey, label: &str, path: &str, names: &[&'static
     out
 }
 
+fn firefox_value(value: &str) -> Option<u32> {
+    match value {
+        "available" => Some(1),
+        "blocked" => Some(0),
+        _ => None,
+    }
+}
+
+fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Values {
+    let mut values = read_values(root, label, &format!("{path}\\GenerativeAI"), &["Enabled", "Chatbot", "Locked"]);
+    for (name, locked) in [("AIControls\\SidebarChatbot", "SidebarChatbotLocked"), ("AIControls\\Default", "DefaultLocked")] {
+        if let Ok(key) = watch::reg_open(root, label, &format!("{path}\\{name}"), winreg::enums::KEY_READ) {
+            if let Some(v) = key.get_value::<String, _>("Value").ok().and_then(|v| firefox_value(&v)) {
+                values.insert(name, v);
+            }
+            if let Ok(v) = key.get_value::<u32, _>("Locked") {
+                values.insert(locked, v);
+            }
+        }
+    }
+    values
+}
+
 pub fn scan(profiles: &[Profile]) -> Vec<Finding> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS};
     let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
     let hku = winreg::RegKey::predef(HKEY_USERS);
     let mut out = Vec::new();
-    for (is_chrome, key, names, exes) in [(false, EDGE_KEY, EDGE_POLICIES, EDGE_EXE), (true, CHROME_KEY, CHROME_POLICIES, CHROME_EXE)] {
-        let machine = read_values(&hklm, "HKLM", key, names);
-        // User policy is readable while the user's hive is loaded (signed in).
-        let users: Vec<(String, Values)> = profiles
-            .iter()
-            .filter(|p| !p.sid.is_empty())
-            .map(|p| (p.user.clone(), read_values(&hku, "HKU", &format!("{}\\{key}", p.sid), names)))
-            .collect();
-        // Whether the browser is installed is inventory, not a setting: left to the regular scan.
-        let installed = exes.iter().any(|p| Path::new(p).is_file()) || (is_chrome && profiles.iter().any(|p| p.dir.join(CHROME_USER_EXE).is_file())); // watch: not a setting
-        out.extend(evaluate(is_chrome, installed, &machine, &users));
+    for (eval, key, names, exes, user_exe) in [
+        (edge as Evaluate, EDGE_KEY, EDGE_POLICIES, EDGE_EXE, r"AppData\Local\Microsoft\Edge\Application\msedge.exe"),
+        (chrome, CHROME_KEY, CHROME_POLICIES, CHROME_EXE, CHROME_USER_EXE),
+        (brave, BRAVE_KEY, &["BraveAIChatEnabled"], BRAVE_EXE, r"AppData\Local\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        (firefox, FIREFOX_KEY, &[], FIREFOX_EXE, r"AppData\Local\Mozilla Firefox\firefox.exe"),
+    ] {
+        let read = |root: &winreg::RegKey, label: &str, path: &str| {
+            if key == FIREFOX_KEY { read_firefox(root, label, path) } else { read_values(root, label, path, names) }
+        };
+        let machine = read(&hklm, "HKLM", key);
+        let users: Vec<_> = profiles.iter().filter(|p| !p.sid.is_empty())
+            .map(|p| (p.user.clone(), read(&hku, "HKU", &format!("{}\\{key}", p.sid)))).collect();
+        let installed = exes.iter().any(|p| Path::new(p).is_file()) || profiles.iter().any(|p| p.dir.join(user_exe).is_file()); // watch: not a setting
+        out.extend(evaluate(eval, installed, &machine, &users));
     }
     out
 }
@@ -196,34 +280,61 @@ mod tests {
     }
 
     #[test]
+    fn new_browsers_require_installation_or_policy() {
+        for eval in [brave as Evaluate, firefox] {
+            assert!(evaluate(eval, false, &Values::new(), &[]).is_empty());
+            let f = evaluate(eval, true, &Values::new(), &[]);
+            assert_eq!(f.len(), 1);
+            assert!(f[0].code.ends_with("-enabled") && f[0].title.contains("bez nastavené politiky"));
+        }
+        let users = [("Amy".into(), vals(&[("BraveAIChatEnabled", 1)]))];
+        let f = evaluate(brave, false, &vals(&[("BraveAIChatEnabled", 0)]), &users);
+        assert_eq!(codes(&f), vec![("brave.leo-disabled", None), ("brave.leo-disabled", Some("Amy"))]);
+        assert!(f[1].detail.contains("BraveAIChatEnabled=0 (HKLM)"));
+    }
+
+    #[test]
+    fn firefox_specific_policy_overrides_default_and_legacy_settings() {
+        assert_eq!(firefox_value("unexpected"), None);
+        let m = vals(&[("AIControls\\Default", firefox_value("blocked").unwrap()), ("Enabled", 1)]);
+        assert_eq!(firefox(&m, None)[0].code, "firefox.chatbot-disabled");
+        let u = vals(&[("AIControls\\SidebarChatbot", firefox_value("available").unwrap()), ("SidebarChatbotLocked", 1)]);
+        let f = firefox(&m, Some(("Amy", &u)));
+        assert_eq!(f[0].code, "firefox.chatbot-enabled");
+        assert!(f[0].detail.contains("Value=available (HKCU), Locked=1 (HKCU)"));
+        let legacy = vals(&[("Enabled", 1), ("Chatbot", 0)]);
+        assert_eq!(firefox(&legacy, None)[0].code, "firefox.chatbot-disabled");
+    }
+
+    #[test]
     fn without_policy_nothing_or_information_only() {
         // A clean station without browsers reports nothing.
-        assert!(evaluate(false, false, &Values::new(), &[]).is_empty());
-        assert!(evaluate(true, false, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]).is_empty());
-        let edge = evaluate(false, true, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]);
+        assert!(evaluate(edge, false, &Values::new(), &[]).is_empty());
+        assert!(evaluate(chrome, false, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]).is_empty());
+        let edge = evaluate(edge, true, &Values::new(), &[("FIRMA\\jan".into(), Values::new())]);
         assert_eq!(codes(&edge), vec![("edge.copilot-enabled", None)]);
-        assert_eq!(edge[0].title, "Copilot v Edge povolen, politika nenastavena");
+        assert_eq!(edge[0].title, "Ikona Copilotu v Edge bez nastavené politiky");
         assert_eq!(edge[0].detail, "žádná politika AI nenastavena");
         assert_eq!(edge[0].severity, Severity::Info);
-        let chrome = evaluate(true, true, &Values::new(), &[]);
+        let chrome = evaluate(chrome, true, &Values::new(), &[]);
         assert_eq!(codes(&chrome), vec![("chrome.gemini-enabled", None)]);
     }
 
     #[test]
     fn machine_policy_disables_copilot_and_gemini() {
         let m = vals(&[("Microsoft365CopilotChatIconEnabled", 0), ("CopilotPageContext", 0)]);
-        let f = evaluate(false, true, &m, &[]);
+        let f = evaluate(edge, true, &m, &[]);
         assert_eq!(codes(&f), vec![("edge.copilot-disabled", None)]);
-        assert_eq!(f[0].title, "Copilot v Edge vypnut politikou počítače");
+        assert_eq!(f[0].title, "Ikona Copilotu v Edge skrytá politikou počítače");
         assert_eq!(f[0].detail, "Microsoft365CopilotChatIconEnabled=0 (HKLM), CopilotPageContext=0 (HKLM)");
         assert_eq!(f[0].source, "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge");
-        let f = evaluate(true, true, &vals(&[("GeminiSettings", 1), ("GeminiActOnWebSettings", 1)]), &[]);
+        let f = evaluate(chrome, true, &vals(&[("GeminiSettings", 1), ("GeminiActOnWebSettings", 1)]), &[]);
         assert_eq!(codes(&f), vec![("chrome.gemini-disabled", None)]);
         // Explicitly allowed is not "not configured".
-        let f = evaluate(true, true, &vals(&[("GeminiSettings", 0)]), &[]);
+        let f = evaluate(chrome, true, &vals(&[("GeminiSettings", 0)]), &[]);
         assert_eq!(f[0].title, "Gemini v Chrome povolen politikou");
         // A policy is shown even without the browser installed.
-        let f = evaluate(false, false, &vals(&[("HubsSidebarEnabled", 0)]), &[]);
+        let f = evaluate(edge, false, &vals(&[("HubsSidebarEnabled", 0)]), &[]);
         assert_eq!(codes(&f), vec![("edge.copilot-enabled", None)]);
         assert!(f[0].detail.contains("HubsSidebarEnabled=0"));
     }
@@ -234,13 +345,13 @@ mod tests {
             ("FIRMA\\jan".to_string(), vals(&[("GeminiSettings", 1)])),
             ("FIRMA\\eva".to_string(), Values::new()),
         ];
-        let f = evaluate(true, true, &Values::new(), &users);
+        let f = evaluate(chrome, true, &Values::new(), &users);
         assert_eq!(codes(&f), vec![("chrome.gemini-enabled", None), ("chrome.gemini-disabled", Some("FIRMA\\jan"))]);
         assert_eq!(f[1].title, "Gemini v Chrome vypnut politikou uživatele");
         assert_eq!(f[1].source, "HKCU\\SOFTWARE\\Policies\\Google\\Chrome");
         assert_eq!(f[1].detail, "GeminiSettings=1 (HKCU)");
         // The computer allows Gemini explicitly: the user's value does not apply.
-        let f = evaluate(true, true, &vals(&[("GeminiSettings", 0)]), &users);
+        let f = evaluate(chrome, true, &vals(&[("GeminiSettings", 0)]), &users);
         assert_eq!(codes(&f), vec![("chrome.gemini-enabled", None), ("chrome.gemini-enabled", Some("FIRMA\\jan"))]);
         assert!(f[1].detail.contains("GeminiSettings=0 (HKLM)"), "{}", f[1].detail);
     }

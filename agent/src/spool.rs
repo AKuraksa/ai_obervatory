@@ -240,7 +240,7 @@ mod tests {
             dropped_risky: 0,
             usage: vec![Usage { tool: "claude-code".into(), user: Some("TEST\\alice".into()), seconds: 120 }],
             activity: vec![act(1_700_000_010, Severity::Medium, cmd)],
-            web: vec![WebHit { domain: "claude.ai".into(), service: "Claude".into(), samples: 3 }],
+            web: vec![WebHit { domain: "claude.ai".into(), service: "Claude".into(), samples: 3, browsers: ["Firefox".into()].into() }],
         }
     }
 
@@ -264,6 +264,7 @@ mod tests {
         assert_eq!(back.current.activity[0].cmdline, "whoami");
         assert_eq!(back.current.usage[0].seconds, 120);
         assert_eq!(back.current.web[0].samples, 3);
+        assert!(back.current.web[0].browsers.contains("Firefox"));
         assert!(!path.with_extension("json.tmp").exists());
         // An unsent batch without an id gets one.
         let mut s = sample();

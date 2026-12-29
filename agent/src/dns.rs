@@ -1,4 +1,4 @@
-//! AI web services seen in the local DNS resolver cache.
+//! AI web services seen in the local DNS resolver cache or browser DNS queries.
 //!
 //! The cache is machine-wide, so hits are attributed to the station, not a user.
 //! It also holds names that AI apps resolve for themselves: the Codex app and
@@ -32,10 +32,22 @@ pub fn set_attributed(on: bool) {
     ATTRIBUTED.store(on, Ordering::Relaxed);
 }
 
-/// A process asked for a catalog domain; `from_ai` when it belongs to an AI tool.
-pub fn note_query(domain: &'static str, from_ai: bool) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Ai,
+    Browser(&'static str),
+    Unknown,
+}
+
+pub fn note_query(domain: &'static str, source: Source) {
     if let Ok(mut q) = QUERIES.lock() {
-        q.note(domain, from_ai, Instant::now());
+        q.record(domain, source, Instant::now());
+    }
+}
+
+pub fn take_browsers(web: &mut HashMap<String, WebHit>) {
+    if let Ok(mut q) = QUERIES.lock() {
+        q.take_browsers(web);
     }
 }
 
@@ -45,7 +57,7 @@ pub fn sample(web: &mut HashMap<String, WebHit>) {
     let queries = QUERIES.lock().ok();
     let queries = queries.as_deref().filter(|_| ATTRIBUTED.load(Ordering::Relaxed));
     for (domain, service) in web_hits(&text, queries, Instant::now()) {
-        let hit = web.entry(domain.to_string()).or_insert_with(|| WebHit { domain: domain.to_string(), service: service.to_string(), samples: 0 });
+        let hit = web.entry(domain.to_string()).or_insert_with(|| WebHit { domain: domain.into(), service: service.into(), ..Default::default() });
         hit.samples += 1;
     }
 }
@@ -87,9 +99,29 @@ pub fn matches(text: &str) -> Vec<(&'static str, &'static str)> {
 #[derive(Default)]
 struct Queries {
     seen: HashMap<&'static str, (Option<Instant>, Option<Instant>)>,
+    browsers: HashSet<(&'static str, &'static str)>,
 }
 
 impl Queries {
+    fn record(&mut self, domain: &'static str, source: Source, at: Instant) {
+        self.note(domain, source == Source::Ai, at);
+        if let Source::Browser(name) = source {
+            self.browsers.insert((domain, name));
+        }
+    }
+
+    // Keep direct observations even if the cache entry has already expired.
+    // The 30-minute suppression window must never repeat an old attribution.
+    fn take_browsers(&mut self, web: &mut HashMap<String, WebHit>) {
+        for (domain, name) in self.browsers.drain() {
+            let Some(&(_, service)) = DOMAINS.iter().find(|(d, _)| *d == domain) else { continue };
+            let hit = web.entry(domain.into()).or_insert_with(|| WebHit {
+                domain: domain.into(), service: service.into(), ..Default::default()
+            });
+            hit.browsers.insert(name.into());
+        }
+    }
+
     fn note(&mut self, domain: &'static str, from_ai: bool, at: Instant) {
         let e = self.seen.entry(domain).or_default();
         if from_ai {
@@ -110,6 +142,47 @@ impl Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_catalog_domain_can_be_reported_by_every_known_browser() {
+        let mut q = Queries::default();
+        let t = Instant::now();
+        for &(host, _) in DOMAINS {
+            let domain = domain_of(host).unwrap();
+            for &(_, name) in proto::BROWSERS {
+                q.record(domain, Source::Browser(name), t);
+            }
+        }
+        let mut web = HashMap::new();
+        q.take_browsers(&mut web);
+        for &(host, service) in DOMAINS {
+            assert_eq!(web[host].service, service);
+            assert_eq!(web[host].browsers.len(), proto::BROWSERS.len());
+        }
+    }
+
+    #[test]
+    fn browser_queries_are_independent_of_cache_samples_and_do_not_repeat() {
+        let mut q = Queries::default();
+        let mut web = HashMap::new();
+        let t = Instant::now();
+        q.record("chatgpt.com", Source::Ai, t);
+        q.record("claude.ai", Source::Unknown, t);
+        q.take_browsers(&mut web);
+        assert!(web.is_empty());
+        for name in ["Firefox", "Edge", "Firefox"] {
+            q.record("chatgpt.com", Source::Browser(name), t);
+        }
+        q.record("claude.ai", Source::Browser("Brave"), t);
+        q.take_browsers(&mut web);
+        assert_eq!(web["chatgpt.com"].browsers, ["Edge".into(), "Firefox".into()].into());
+        assert_eq!(web["chatgpt.com"].samples, 0);
+        assert_eq!(web["claude.ai"].service, "Claude");
+        assert!(!q.only_ai("chatgpt.com", t));
+        web.clear();
+        q.take_browsers(&mut web);
+        assert!(web.is_empty());
+    }
 
     #[test]
     fn finds_domains() {
