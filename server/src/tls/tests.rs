@@ -11,7 +11,7 @@ fn openssl() -> Command {
     Command::new("openssl")
 }
 
-fn generate(dir: &Path) {
+pub(crate) fn generate(dir: &Path) {
     let output = openssl().current_dir(dir).args(["req","-x509","-newkey","ec",
         "-pkeyopt","ec_paramgen_curve:prime256v1","-nodes","-days","1","-subj","/CN=localhost",
         "-addext","subjectAltName=IP:127.0.0.1,DNS:localhost",

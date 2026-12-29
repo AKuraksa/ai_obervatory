@@ -24,14 +24,21 @@ fn panel(title: &str, message: &str, form: &str) -> String {
     )
 }
 
-pub(super) fn login(message: &str) -> Html<String> {
+pub(super) fn login(message: &str, directory: bool) -> Html<String> {
+    let hint = if directory {
+        r#"<p class="muted">Použijte místní účet nebo účet AD. V AD můžete zadat jméno, DOMÉNA\jméno nebo jméno@doména. Při shodě jmen použijte pro AD doménu.</p>"#
+    } else {
+        ""
+    };
     Html(panel(
         "Přihlášení",
         message,
-        r#"<form action="/login" method="post">
+        &format!(
+            r#"{hint}<form action="/login" method="post">
         <label>Uživatelské jméno<input name="username" autocomplete="username" required autofocus></label>
         <label>Heslo<input name="password" type="password" autocomplete="current-password" required></label>
-        <button>Přihlásit se</button></form>"#,
+        <button>Přihlásit se</button></form>"#
+        ),
     ))
 }
 
@@ -68,9 +75,10 @@ pub fn navigation(active: &str) -> String {
             }
         }
         let role = if a.admin { "správce" } else { "čtenář" };
-        let _ = write!(html,r#"<div class="identity"><strong>{}</strong> · {role}</div>"#,esc(&a.name));
+        let _ = write!(html,r#"<div class="identity"><strong>{}</strong> · {role}</div>"#,esc(&a.label()));
         if a.session.is_some() {
-            html.push_str(r#"<a href="/password">Změnit heslo</a><form action="/logout" method="post"><button>Odhlásit se</button></form>"#);
+            if !a.ad { html.push_str(r#"<a href="/password">Změnit heslo</a>"#); }
+            html.push_str(r#"<form action="/logout" method="post"><button>Odhlásit se</button></form>"#);
         }
         html
     }).unwrap_or_default()
@@ -81,6 +89,7 @@ fn account_table(c: &Connection) -> Result<String> {
         r#"<h1>Účty nástěnky</h1>
         <p>Správce může měnit data a spravovat účty. Čtenář může prohlížet data a exportovat CSV.</p>
         <h2>Přidat účet</h2>
+        <p>Formulář vytvoří místní účet. Doménové účty se objeví po prvním přihlášení přes AD.</p>
         <form class="filters" action="/accounts" method="post">
         <label>Uživatelské jméno<input name="username" autocomplete="off" required></label>
         <label>Role<select name="role"><option value="reader">Čtenář</option><option value="admin">Správce</option></select></label>
@@ -90,7 +99,7 @@ fn account_table(c: &Connection) -> Result<String> {
         <h2>Správa účtů</h2><div class="results"><table><tr><th>Účet</th><th>Role</th><th>Stav</th><th>Akce</th></tr>"#
     );
     let mut st = c.prepare(
-        "SELECT username,role='admin',blocked,must_change FROM accounts ORDER BY username COLLATE NOCASE",
+        "SELECT username,role='admin',blocked,must_change,kind FROM accounts ORDER BY username COLLATE NOCASE",
     )?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
@@ -106,6 +115,15 @@ fn account_table(c: &Connection) -> Result<String> {
             ("Aktivní", "block", "Zablokovat")
         };
         let reset = if row.get(3)? { " · čeká na změnu hesla" } else { "" };
+        if row.get::<_, String>(4)? == "ad" {
+            let access = if row.get(2)? { "Bez skupiny" } else { role };
+            let _ = write!(
+                html,
+                r#"<tr><td><strong>{name} (AD)</strong></td><td>{access}</td>
+                <td>Podle posledního ověření</td><td>Spravuje Active Directory</td></tr>"#
+            );
+            continue;
+        }
         let _ = write!(
             html,
             r#"<tr><td><strong>{name}</strong></td><td>{role}</td><td>{status}{reset}</td><td>
@@ -133,6 +151,10 @@ fn label(action: &str) -> &str {
         "login.basic" => "Přihlášení skriptu",
         "login.failed" => "Neúspěšné přihlášení",
         "login.limited" => "Omezení pokusů",
+        "login.unavailable" => "Ověření AD nedostupné",
+        "account.ad.admin" => "Role správce z AD",
+        "account.ad.reader" => "Role čtenáře z AD",
+        "account.ad.denied" => "Odebrání přístupu podle AD",
         "logout" => "Odhlášení",
         "host.view" => "Detail stanice",
         "user.view" => "Detail uživatele",

@@ -1,5 +1,6 @@
 //! Authentication and authorization for the dashboard only.
 mod accounts;
+mod ldap;
 mod pages;
 pub use pages::navigation;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub struct Config {
     pub disabled: bool,
     basic: bool,
     idle: i64,
+    directory: Option<ldap::Directory>,
 }
 
 impl Config {
@@ -45,6 +47,7 @@ impl Config {
             disabled: true,
             basic: false,
             idle: IDLE,
+            directory: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl Config {
             .ok()
             .filter(|n| (1..=31_536_000).contains(n))
             .ok_or("AO_SESSION_IDLE_SECONDS musí být 1 až 31536000.")?;
+        let directory = ldap::Directory::parse(crate::env)?;
         if !disabled {
             bootstrap(
                 c,
@@ -63,7 +67,12 @@ impl Config {
             )
             .map_err(|_| "Nelze založit první účet. Zkontrolujte AO_ADMIN_USER, AO_ADMIN_PASSWORD a databázi.")?;
         }
+        // A changed directory or group configuration must never inherit AD
+        // permissions from a previous server instance. Keep local sessions.
+        c.execute("DELETE FROM dashboard_sessions WHERE hard_expires IS NOT NULL", [])
+            .map_err(|_| "Nelze ukončit staré relace AD.")?;
         Ok(Self {
+            directory,
             disabled,
             basic: crate::env("AO_BASIC_AUTH", "0") == "1",
             idle,
@@ -77,6 +86,7 @@ impl Config {
             disabled: false,
             basic: true,
             idle: IDLE,
+            directory: None,
         }
     }
 }
@@ -128,7 +138,9 @@ fn valid_name(s: &str) -> bool {
 
 fn bootstrap(c: &mut Connection, username: &str, password: &str) -> Result<()> {
     let tx = c.transaction()?;
-    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM accounts)", [], |r| r.get::<_, bool>(0))? {
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE kind='local')", [], |r| {
+        r.get::<_, bool>(0)
+    })? {
         if !valid_name(username) || password.is_empty() || password.len() > 1024 {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -145,6 +157,7 @@ fn bootstrap(c: &mut Connection, username: &str, password: &str) -> Result<()> {
 #[derive(Clone)]
 pub struct Actor {
     name: String,
+    ad: bool,
     ip: String,
     pub admin: bool,
     forced: bool,
@@ -163,6 +176,7 @@ impl Actor {
     pub fn local(ip: String) -> Self {
         Self {
             name: "".into(),
+            ad: false,
             ip,
             admin: true,
             forced: false,
@@ -174,6 +188,7 @@ impl Actor {
     fn from_row(row: &rusqlite::Row, ip: String) -> Result<Self> {
         Ok(Self {
             name: row.get("username")?,
+            ad: row.get::<_, String>("kind")? == "ad",
             ip,
             admin: row.get::<_, String>("role")? == "admin",
             forced: row.get("must_change")?,
@@ -184,12 +199,21 @@ impl Actor {
 
     fn current(&self, c: &Connection) -> Result<bool> {
         c.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE username=?1 AND revision=?2 AND blocked=0
-            AND (?3 IS NULL OR EXISTS(SELECT 1 FROM dashboard_sessions WHERE id_hash=?3 AND username=?1 AND expires>?4)))",
+            AND (?3 IS NULL OR EXISTS(SELECT 1 FROM dashboard_sessions WHERE id_hash=?3 AND username=?1 AND expires>?4
+                 AND (hard_expires IS NULL OR hard_expires>?4))))",
             params![self.name,self.revision,self.session,now()],|r| r.get(0))
     }
 
+    fn label(&self) -> String {
+        if self.ad {
+            format!("{} (AD)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
     pub fn log(&self, c: &Connection, action: &str, target: &str) -> Result<()> {
-        audit(c, &self.name, &self.ip, action, target)
+        audit(c, &self.label(), &self.ip, action, target)
     }
 }
 
@@ -275,15 +299,16 @@ async fn resume(st: &Shared, ip: String, hash: Vec<u8>) -> std::result::Result<O
         let at = now();
         let mut actor = tx
             .query_row(
-                "SELECT username,role,must_change,revision FROM dashboard_sessions
-            JOIN accounts USING(username) WHERE id_hash=?1 AND expires>?2 AND blocked=0",
+                "SELECT username,role,must_change,revision,kind FROM dashboard_sessions
+            JOIN accounts USING(username) WHERE id_hash=?1 AND expires>?2 AND blocked=0
+                AND (kind='local' OR hard_expires>?2)",
                 params![hash, at],
                 |row| Actor::from_row(row, ip),
             )
             .optional()?;
         if let Some(user) = &mut actor {
             tx.execute(
-                "UPDATE dashboard_sessions SET expires=?2 WHERE id_hash=?1",
+                "UPDATE dashboard_sessions SET expires=min(?2,coalesce(hard_expires,?2)) WHERE id_hash=?1",
                 params![hash, at + idle],
             )?;
             user.session = Some(hash);
@@ -313,14 +338,18 @@ fn basic(value: &str) -> Option<Login> {
 }
 
 fn credentials(c: &Connection, name: &str, ip: String) -> Result<Option<(Actor, Password, bool)>> {
-    c.query_row("SELECT * FROM accounts WHERE username=?1", [name], |r| {
-        let p = Password {
-            salt: r.get("salt")?,
-            hash: r.get("password_hash")?,
-            iterations: NonZeroU32::new(r.get("iterations")?).ok_or(rusqlite::Error::InvalidQuery)?,
-        };
-        Ok((Actor::from_row(r, ip)?, p, r.get("blocked")?))
-    })
+    c.query_row(
+        "SELECT * FROM accounts WHERE username=?1 AND kind='local'",
+        [name],
+        |r| {
+            let p = Password {
+                salt: r.get("salt")?,
+                hash: r.get("password_hash")?,
+                iterations: NonZeroU32::new(r.get("iterations")?).ok_or(rusqlite::Error::InvalidQuery)?,
+            };
+            Ok((Actor::from_row(r, ip)?, p, r.get("blocked")?))
+        },
+    )
     .optional()
 }
 
@@ -330,8 +359,13 @@ enum Mode {
     Confirm,
 }
 
-// Limit CPU use independently of the SQLite writer. A failed attempt remains
-// rate-limited across restarts. Never log an unrecognized input as an account.
+// An exact local account has priority, including when blocked. Never retry
+// its password against the directory. Explicit domain forms select AD.
+enum Verification {
+    Local(Option<Actor>, String),
+    Domain(String, ldap::Outcome),
+}
+
 async fn authenticate(
     st: &Shared,
     ip: String,
@@ -339,70 +373,169 @@ async fn authenticate(
     mode: Mode,
 ) -> std::result::Result<(Actor, String), StatusCode> {
     let slot = HASH_SLOTS.acquire().await.map_err(|_| ERROR)?;
-    let result = write(st, move |tx| {
+    let directory_name = st.auth.directory.as_ref().and_then(|d| d.account(&login.username));
+    let attempt = write(st, move |tx| {
         let failures: u32 = tx.query_row(
             "SELECT count(*) FROM audit_log WHERE action='login.failed' AND ip=?1 AND at>?2",
             params![ip, now() - 60],
             |r| r.get(0),
         )?;
         if failures >= 5 {
-            audit(tx, "", &ip, "login.limited", "")?;
+            tx.execute(
+                "INSERT INTO audit_log(at,actor,ip,action,target)
+                SELECT ?1,'',?2,'login.limited','' WHERE NOT EXISTS(
+                    SELECT 1 FROM audit_log WHERE at>?1-60 AND ip=?2 AND action='login.limited')",
+                params![now(), ip],
+            )?;
             return Ok(None);
         }
         let account = credentials(tx, &login.username, ip.clone())?;
-        Ok(Some((account, ip, login.password, failures)))
+        let domain = if let (None, Some(name)) = (&account, directory_name) {
+            let conflict = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE kind='local'
+                AND (username=?1 COLLATE NOCASE OR username=?2 COLLATE NOCASE))",
+                params![login.username, name],
+                |r| r.get::<_, bool>(0),
+            )?;
+            (!conflict).then_some(name)
+        } else {
+            None
+        };
+        Ok(Some((account, domain, ip, login.password, failures)))
     })
     .await?
     .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
-    let (account, ip, password, failures) = result;
+    let (account, domain, ip, password, failures) = attempt;
     let script = matches!(mode, Mode::Basic);
-    let (candidate, known, slot) = tokio::task::spawn_blocking(move || match account {
-        Some((actor, stored, blocked)) => {
-            let allowed = stored.matches(&password) && !blocked && !(script && actor.forced);
-            let name = actor.name.clone();
-            Ok((allowed.then_some(actor), name, slot))
-        }
-        None => {
-            Password::new(&password)?;
-            Ok((None, String::new(), slot))
-        }
-    })
-    .await
-    .map_err(|_| ERROR)?
-    .map_err(|_: rusqlite::Error| ERROR)?;
-    let idle = st.auth.idle;
-    let user = write(st, move |tx| {
-        if let Some(actor) = candidate {
-            if actor.current(tx)? {
-                if matches!(mode, Mode::Confirm) {
-                    return Ok(Some((actor, String::new())));
-                }
-                let id = if let Mode::Browser(old) = mode {
-                    if let Some(old) = old {
-                        tx.execute("DELETE FROM dashboard_sessions WHERE id_hash=?1", [old])?;
-                    }
-                    let id = URL_SAFE_NO_PAD.encode(random::<32>()?);
-                    tx.execute(
-                        "INSERT INTO dashboard_sessions(id_hash,username,expires) VALUES(?1,?2,?3)",
-                        params![hash_id(&id), actor.name, now() + idle],
-                    )?;
-                    id
-                } else {
-                    String::new()
-                };
-                actor.log(tx, if script { "login.basic" } else { "login" }, "")?;
-                return Ok(Some((actor, id)));
+    let verification = if let (Some(name), Some(directory)) = (domain, st.auth.directory.as_ref()) {
+        drop(slot);
+        let outcome = directory.check(&name, &password).await;
+        Verification::Domain(name, outcome)
+    } else {
+        tokio::task::spawn_blocking(move || -> Result<Verification> {
+            let _slot = slot;
+            if let Some((actor, stored, blocked)) = account {
+                let allowed = stored.matches(&password) && !blocked && !(script && actor.forced);
+                let name = actor.name.clone();
+                Ok(Verification::Local(allowed.then_some(actor), name))
+            } else {
+                Password::new(&password)?;
+                Ok(Verification::Local(None, String::new()))
             }
-        }
-        audit(tx, &known, &ip, "login.failed", "")?;
-        Ok(None)
-    })
-    .await?;
-    drop(slot);
-    if user.is_none() {
+        })
+        .await
+        .map_err(|_| ERROR)?
+        .map_err(|_| ERROR)?
+    };
+    let idle = st.auth.idle;
+    let maximum = st.auth.directory.as_ref().map(|d| d.max_session);
+    let user = write(st, move |tx| finish_login(tx, verification, &ip, mode, idle, maximum)).await?;
+    if matches!(user, Err(StatusCode::UNAUTHORIZED)) {
         tokio::time::sleep(Duration::from_millis(250 << failures)).await;
     }
-    user.ok_or(StatusCode::UNAUTHORIZED)
+    user
+}
+
+// Keep role synchronization, session issuance and audit atomic. Rejections
+// also commit, since a confirmed loss of group membership revokes old sessions.
+fn finish_login(
+    tx: &Transaction,
+    verification: Verification,
+    ip: &str,
+    mode: Mode,
+    idle: i64,
+    maximum: Option<i64>,
+) -> Result<std::result::Result<(Actor, String), StatusCode>> {
+    let script = matches!(mode, Mode::Basic);
+    let (candidate, known) = match verification {
+        Verification::Local(candidate, name) => (candidate, name),
+        Verification::Domain(name, outcome) => {
+            let known = tx
+                .query_row(
+                    "SELECT username FROM accounts WHERE kind='ad' AND username=?1",
+                    [&name],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|n| format!("{n} (AD)"))
+                .unwrap_or_default();
+            match outcome {
+                ldap::Outcome::Unavailable => {
+                    audit(tx, &known, ip, "login.unavailable", "AD")?;
+                    return Ok(Err(StatusCode::SERVICE_UNAVAILABLE));
+                }
+                ldap::Outcome::Invalid => (None, known),
+                ldap::Outcome::NoGroup => {
+                    if !known.is_empty() {
+                        tx.execute("UPDATE accounts SET blocked=1 WHERE username=?1 AND kind='ad'", [&name])?;
+                        accounts::revoke(tx, &name)?;
+                        audit(tx, &known, ip, "account.ad.denied", &name)?;
+                    }
+                    (None, known)
+                }
+                ldap::Outcome::Member { admin } => (domain_account(tx, &name, admin, ip)?, known),
+            }
+        }
+    };
+    if let Some(actor) = candidate {
+        if actor.current(tx)? {
+            if matches!(mode, Mode::Confirm) {
+                return Ok(Ok((actor, String::new())));
+            }
+            let id = if let Mode::Browser(old) = mode {
+                if let Some(old) = old {
+                    tx.execute("DELETE FROM dashboard_sessions WHERE id_hash=?1", [old])?;
+                }
+                let id = URL_SAFE_NO_PAD.encode(random::<32>()?);
+                let at = now();
+                let cap = maximum.filter(|_| actor.ad).map(|seconds| at + seconds);
+                let expires = (at + idle).min(cap.unwrap_or(i64::MAX));
+                tx.execute(
+                    "INSERT INTO dashboard_sessions(id_hash,username,expires,hard_expires) VALUES(?1,?2,?3,?4)",
+                    params![hash_id(&id), actor.name, expires, cap],
+                )?;
+                id
+            } else {
+                String::new()
+            };
+            actor.log(tx, if script { "login.basic" } else { "login" }, "")?;
+            return Ok(Ok((actor, id)));
+        }
+    }
+    audit(tx, &known, ip, "login.failed", "")?;
+    Ok(Err(StatusCode::UNAUTHORIZED))
+}
+
+fn domain_account(tx: &Transaction, name: &str, admin: bool, ip: &str) -> Result<Option<Actor>> {
+    let role = if admin { "admin" } else { "reader" };
+    // Migration 15 requires non-null credential columns. Empty blobs and zero
+    // iterations are sentinels, never password verifiers.
+    let inserted = tx.execute(
+        "INSERT INTO accounts(username,role,kind,salt,iterations,password_hash)
+         VALUES(?1,?2,'ad',X'',0,X'') ON CONFLICT(username) DO NOTHING",
+        params![name, role],
+    )?;
+    let changed = tx.execute(
+        "UPDATE accounts SET role=?2,blocked=0 WHERE username=?1 AND kind='ad' AND (role<>?2 OR blocked=1)",
+        params![name, role],
+    )?;
+    if changed > 0 {
+        accounts::revoke(tx, name)?;
+    }
+    let actor = tx
+        .query_row(
+            "SELECT username,kind,role,must_change,revision FROM accounts
+        WHERE username=?1 AND kind='ad' AND blocked=0",
+            [name],
+            |r| Actor::from_row(r, ip.into()),
+        )
+        .optional()?;
+    if let Some(a) = &actor {
+        if inserted + changed > 0 {
+            a.log(tx, &format!("account.ad.{role}"), name)?;
+        }
+    }
+    Ok(actor)
 }
 
 async fn login(
@@ -411,14 +544,25 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Response {
+    let directory = st.auth.directory.is_some();
     match authenticate(&st, addr.ip().to_string(), form, Mode::Browser(cookie(&headers))).await {
         Ok((actor, id)) => redirect(if actor.forced { "/password" } else { "/" }, &id),
-        Err(StatusCode::UNAUTHORIZED) => {
-            (StatusCode::UNAUTHORIZED, pages::login("Neplatné přihlašovací údaje.")).into_response()
-        }
+        Err(StatusCode::UNAUTHORIZED) => (
+            StatusCode::UNAUTHORIZED,
+            pages::login("Neplatné přihlašovací údaje nebo chybějící oprávnění.", directory),
+        )
+            .into_response(),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            pages::login(
+                "Přihlášení k AD není dostupné. Zkuste to později nebo použijte místní účet.",
+                directory,
+            ),
+        )
+            .into_response(),
         Err(StatusCode::TOO_MANY_REQUESTS) => (
             StatusCode::TOO_MANY_REQUESTS,
-            pages::login("Příliš mnoho pokusů. Zkuste to za minutu."),
+            pages::login("Příliš mnoho pokusů. Zkuste to za minutu.", directory),
         )
             .into_response(),
         Err(status) => status.into_response(),
@@ -437,7 +581,11 @@ async fn logout(State(st): State<Shared>, Extension(actor): Extension<Actor>) ->
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/login", get(|| async { pages::login("") }).post(login))
+        .route(
+            "/login",
+            get(|State(st): State<Shared>| async move { pages::login("", st.auth.directory.is_some()) })
+                .post(login),
+        )
         .route("/logout", post(logout))
         .route(
             "/password",
@@ -448,16 +596,40 @@ pub fn routes() -> Router<Shared> {
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
 }
 
+enum Access {
+    Login,
+    Authenticated(Actor),
+    Denied(Response),
+}
+
 pub async fn access(
     State(st): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     path: MatchedPath,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let mut response = authorize(st, addr, path.as_str(), req, next)
+    let post = req.method() == Method::POST;
+    let access = authorize(st, addr, path.as_str(), req.headers(), post)
         .await
-        .unwrap_or_else(IntoResponse::into_response);
+        .unwrap_or_else(|status| Access::Denied(status.into_response()));
+    let mut response = match access {
+        Access::Login => next.run(req).await,
+        Access::Authenticated(actor) => {
+            req.extensions_mut().insert(actor.clone());
+            VIEWER.scope(actor, next.run(req)).await
+        }
+        Access::Denied(response) => {
+            // Dropping a POST with unread bytes can reset the connection on
+            // Windows before the 401/403 reaches the client. Drain small forms
+            // without parsing them or waiting for large or stalled uploads.
+            if post && !req.headers().contains_key(header::EXPECT) {
+                let drain = axum::body::to_bytes(req.into_body(), 16 * 1024);
+                let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
+            }
+            response
+        }
+    };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     headers.insert("x-frame-options", header::HeaderValue::from_static("DENY"));
@@ -470,12 +642,11 @@ async fn authorize(
     st: Shared,
     addr: SocketAddr,
     path: &str,
-    mut req: Request,
-    next: Next,
-) -> std::result::Result<Response, StatusCode> {
-    let post = req.method() == Method::POST;
+    headers: &HeaderMap,
+    post: bool,
+) -> std::result::Result<Access, StatusCode> {
     let https = st.tls_install.is_some();
-    if post && !same_origin(req.headers(), https) {
+    if post && !same_origin(headers, https) {
         return Err(StatusCode::FORBIDDEN);
     }
     let ip = addr.ip().to_string();
@@ -492,19 +663,21 @@ async fn authorize(
         Actor::local(ip)
     } else {
         if !https && !addr.ip().is_loopback() {
-            return Ok((StatusCode::FORBIDDEN, "Pro přihlášení k nástěnce zapněte HTTPS.").into_response());
+            return Ok(Access::Denied(
+                (StatusCode::FORBIDDEN, "Pro přihlášení k nástěnce zapněte HTTPS.").into_response(),
+            ));
         }
         if path == "/login" {
-            return Ok(next.run(req).await);
+            return Ok(Access::Login);
         }
-        if let Some(value) = req.headers().get(header::AUTHORIZATION) {
+        if let Some(value) = headers.get(header::AUTHORIZATION) {
             if !st.auth.basic {
                 return Err(StatusCode::UNAUTHORIZED);
             }
             let login = value.to_str().ok().and_then(basic).ok_or(StatusCode::UNAUTHORIZED)?;
             authenticate(&st, ip, login, Mode::Basic).await?.0
         } else {
-            let actor = match cookie(req.headers()) {
+            let actor = match cookie(headers) {
                 Some(hash) => resume(&st, ip, hash).await?,
                 None => None,
             };
@@ -512,25 +685,24 @@ async fn authorize(
                 if post {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
-                return Ok(Redirect::to("/login").into_response());
+                return Ok(Access::Denied(Redirect::to("/login").into_response()));
             };
             actor
         }
     };
-    if personal && actor.session.is_none() {
+    if (personal && actor.session.is_none()) || (actor.ad && path == "/password") {
         return Err(StatusCode::FORBIDDEN);
     }
     if actor.forced && !personal {
         if post {
             return Err(StatusCode::FORBIDDEN);
         }
-        return Ok(Redirect::to("/password").into_response());
+        return Ok(Access::Denied(Redirect::to("/password").into_response()));
     }
     if !actor.admin
         && ((post && !personal) || management || matches!(path, "/host/{h}/delete" | "/download/{file}"))
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    req.extensions_mut().insert(actor.clone());
-    Ok(VIEWER.scope(actor, next.run(req)).await)
+    Ok(Access::Authenticated(actor))
 }

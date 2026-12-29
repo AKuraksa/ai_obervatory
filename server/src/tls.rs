@@ -1,6 +1,6 @@
 //! TLS termination for the primary Axum listener.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -10,7 +10,7 @@ use tokio::{net::{TcpListener, TcpStream}, task::JoinSet, time::timeout};
 use tokio_rustls::{rustls::{pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}, ServerConfig},
     server::TlsStream, TlsAcceptor};
 
-fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+pub(crate) fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
     // Match ureq's existing ring backend on both cross-compilation targets.
     #[expect(deprecated, reason = "rustls 0.23.49 marks ring as lacking post-quantum algorithms")]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
