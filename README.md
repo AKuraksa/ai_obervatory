@@ -79,6 +79,8 @@ Relace vyprší po **8 hodinách nečinnosti** (`AO_SESSION_IDLE_SECONDS=28800`)
 
 **Skripty** mohou po nastavení `AO_BASIC_AUTH=1` poslat hlavičku Basic rovnou s požadavkem přes HTTPS. Výchozí stav je vypnuto. Platí stejná hesla, role a omezení pokusů. Dočasné heslo nejprve změňte v prohlížeči. Přepínač `AO_NO_AUTH=1` slouží pouze k místním testům na `127.0.0.1`. Správa účtů, audit, test upozornění a rušení vazby jsou v tomto režimu nedostupné. Přihlašování agentů se nemění.
 
+**Přihlášení přes HTTP (jen vývoj a ladění).** Bez HTTPS se k nástěnce lze přihlásit jen přímo ze serveru (`127.0.0.1`). Na serveru bez grafického prostředí, nebo než zapnete HTTPS, lze přihlášení z jiných počítačů výslovně povolit v `server.env` volbou `AO_ALLOW_HTTP_LOGIN=1` a restartem služby. Heslo i přihlašovací cookie pak jdou po síti čitelně. Server to při startu vypíše do logu a přihlašovací stránka zobrazí upozornění. Ve výchozím stavu je volba vypnutá. Jakmile běží HTTPS, nemá účinek. Po zapnutí HTTPS ji odstraňte.
+
 V **Auditu** (`/audit`) lze filtrovat podle účtu, IP, kódu akce nebo cíle. Uvidíte přihlášení včetně neúspěšných pokusů, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` (výchozí hodnota 180 dní) se mažou při startu a poté každou hodinu.
 
 #### HTTPS a přechod ze starších verzí
@@ -275,7 +277,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu a serveru | 199 testů prošlo (96 agent, 7 protokol, 96 server) |
+| Automatické testy agenta, protokolu a serveru | 202 testů prošlo (96 agent, 7 protokol, 99 server) |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
 | HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |

@@ -49,6 +49,7 @@ pub(super) async fn edit(
         role,
         password,
     } = form;
+    let plain = plain(&st);
     if !valid_name(&username) {
         return reject("Zadejte jméno do 128 bajtů bez dvojtečky, řídicích znaků a krajních mezer.");
     }
@@ -98,7 +99,7 @@ pub(super) async fn edit(
         };
         if action!="add" { revoke(tx,&username)?; }
         actor.log(tx,event,&username)?;
-        if actor.name==username { return Ok(redirect("/login","")); }
+        if actor.name==username { return Ok(redirect("/login","",plain)); }
         Ok(Redirect::to("/accounts").into_response())
     }).await
 }
@@ -140,6 +141,7 @@ pub(super) async fn password(
         Err(StatusCode::UNAUTHORIZED) => return fail("Současné heslo nesouhlasí."),
         Err(status) => return status.into_response(),
     }
+    let plain = plain(&st);
     let p = match derive(form.password).await {
         Ok(p) => p,
         Err(status) => return status.into_response(),
@@ -154,7 +156,7 @@ pub(super) async fn password(
         )?;
         revoke(tx, &actor.name)?;
         actor.log(tx, "account.password", &actor.name)?;
-        Ok(redirect("/login", ""))
+        Ok(redirect("/login", "", plain))
     })
     .await
     .into_response()

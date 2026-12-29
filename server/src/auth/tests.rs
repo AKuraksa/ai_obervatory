@@ -65,10 +65,15 @@ impl Client {
 }
 
 async fn with_server(basic: bool, test: impl FnOnce(Client) + Send + 'static) {
+    with_config(basic, false, test).await
+}
+
+async fn with_config(basic: bool, http_login: bool, test: impl FnOnce(Client) + Send + 'static) {
     let mut st = crate::downloads::state(std::path::Path::new("."), ":memory:");
     Arc::get_mut(&mut st).unwrap().auth = Config {
         disabled: false,
         basic,
+        http_login,
         idle: IDLE,
     };
     let db = st.db.clone();
@@ -370,4 +375,43 @@ fn upgrade_existing_database_bootstraps_once_and_cleanup_keeps_accounts() {
     let (_, stored, _) = credentials(&c, "original", "127.0.0.1".into()).unwrap().unwrap();
     assert!(stored.matches("first-password") && !stored.matches("different-password"));
     assert_ne!(stored.salt, Password::new("first-password").unwrap().salt);
+}
+
+#[test]
+fn http_sign_in_from_other_hosts_needs_the_explicit_switch() {
+    // (https, loopback, AO_ALLOW_HTTP_LOGIN)
+    assert!(reachable(true, false, false));
+    assert!(reachable(false, true, false));
+    assert!(!reachable(false, false, false));
+    assert!(reachable(false, false, true));
+}
+
+#[tokio::test]
+async fn plain_http_sign_in_uses_a_cookie_browsers_keep_without_tls() {
+    with_config(false, true, |client| {
+        let page = client.get("/login", "", 200).into_string().unwrap();
+        assert!(page.contains("Nešifrované přihlášení"));
+        let r = client.post("/login", "", "username=root&password=first-password", 303);
+        let cookie = r.header("Set-Cookie").unwrap().to_owned();
+        assert!(cookie.starts_with("ao=") && cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure") && !cookie.contains("__Host-"));
+        let pair = cookie.split(';').next().unwrap();
+        // The session works with the plain cookie and not under the TLS name.
+        client.get("/hosts", pair, 200);
+        let tls_name = format!("__Host-{pair}");
+        assert_eq!(client.get("/hosts", &tls_name, 303).header("Location"), Some("/login"));
+        let out = client.post("/logout", pair, "", 303);
+        assert!(out.header("Set-Cookie").unwrap().starts_with("ao=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
+        assert_eq!(client.get("/hosts", pair, 303).header("Location"), Some("/login"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_the_switch_the_login_page_has_no_plain_warning() {
+    with_server(false, |client| {
+        let page = client.get("/login", "", 200).into_string().unwrap();
+        assert!(!page.contains("Nešifrované přihlášení"));
+    })
+    .await;
 }

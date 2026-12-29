@@ -27,6 +27,9 @@ use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
 use tokio::sync::Semaphore;
 
 const COOKIE: &str = "__Host-ao";
+// Session cookie when AO_ALLOW_HTTP_LOGIN lets the dashboard run without TLS:
+// browsers drop Secure and __Host- cookies set over plain HTTP.
+const PLAIN_COOKIE: &str = "ao";
 const IDLE: i64 = 8 * 3600;
 const ITERATIONS: u32 = 600_000;
 const ERROR: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
@@ -35,6 +38,8 @@ static HASH_SLOTS: Semaphore = Semaphore::const_new(2);
 pub struct Config {
     pub disabled: bool,
     basic: bool,
+    /// AO_ALLOW_HTTP_LOGIN=1: sign-in without TLS from other hosts (debugging only).
+    pub http_login: bool,
     idle: i64,
 }
 
@@ -44,12 +49,18 @@ impl Config {
         Self {
             disabled: true,
             basic: false,
+            http_login: false,
             idle: IDLE,
         }
     }
 
     pub fn from_env(c: &mut Connection) -> std::result::Result<Self, &'static str> {
         let disabled = crate::env("AO_NO_AUTH", "0") == "1";
+        let http_login = match crate::env("AO_ALLOW_HTTP_LOGIN", "0").as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return Err("AO_ALLOW_HTTP_LOGIN musí být 0 nebo 1."),
+        };
         let idle = crate::env("AO_SESSION_IDLE_SECONDS", &IDLE.to_string())
             .parse::<i64>()
             .ok()
@@ -66,6 +77,7 @@ impl Config {
         Ok(Self {
             disabled,
             basic: crate::env("AO_BASIC_AUTH", "0") == "1",
+            http_login,
             idle,
         })
     }
@@ -76,6 +88,7 @@ impl Config {
         Self {
             disabled: false,
             basic: true,
+            http_login: false,
             idle: IDLE,
         }
     }
@@ -252,20 +265,36 @@ fn hash_id(id: &str) -> Vec<u8> {
     digest::digest(&digest::SHA256, id.as_bytes()).as_ref().to_vec()
 }
 
-fn cookie(headers: &HeaderMap) -> Option<Vec<u8>> {
+/// The dashboard runs without TLS because the administrator allowed HTTP sign-in.
+pub fn plain(st: &Shared) -> bool {
+    st.auth.http_login && st.tls_install.is_none()
+}
+
+/// Who may reach the signed-in dashboard: anyone over TLS, the server itself,
+/// and other hosts over plain HTTP only when AO_ALLOW_HTTP_LOGIN=1.
+fn reachable(https: bool, loopback: bool, http_login: bool) -> bool {
+    https || loopback || http_login
+}
+
+fn cookie(headers: &HeaderMap, plain: bool) -> Option<Vec<u8>> {
+    let name = if plain { PLAIN_COOKIE } else { COOKIE };
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|s| s.to_str().ok())
         .flat_map(|s| s.split(';'))
         .filter_map(|s| s.trim().split_once('='))
-        .find(|(k, v)| *k == COOKIE && v.len() == 43)
+        .find(|(k, v)| *k == name && v.len() == 43)
         .map(|(_, v)| hash_id(v))
 }
 
-fn redirect(path: &str, id: &str) -> Response {
+fn redirect(path: &str, id: &str, plain: bool) -> Response {
     let expire = if id.is_empty() { "; Max-Age=0" } else { "" };
-    let value = format!("{COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Strict{expire}");
+    let value = if plain {
+        format!("{PLAIN_COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict{expire}")
+    } else {
+        format!("{COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Strict{expire}")
+    };
     ([(header::SET_COOKIE, value)], Redirect::to(path)).into_response()
 }
 
@@ -411,14 +440,15 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Response {
-    match authenticate(&st, addr.ip().to_string(), form, Mode::Browser(cookie(&headers))).await {
-        Ok((actor, id)) => redirect(if actor.forced { "/password" } else { "/" }, &id),
+    let plain = plain(&st);
+    match authenticate(&st, addr.ip().to_string(), form, Mode::Browser(cookie(&headers, plain))).await {
+        Ok((actor, id)) => redirect(if actor.forced { "/password" } else { "/" }, &id, plain),
         Err(StatusCode::UNAUTHORIZED) => {
-            (StatusCode::UNAUTHORIZED, pages::login("Neplatné přihlašovací údaje.")).into_response()
+            (StatusCode::UNAUTHORIZED, pages::login("Neplatné přihlašovací údaje.", plain)).into_response()
         }
         Err(StatusCode::TOO_MANY_REQUESTS) => (
             StatusCode::TOO_MANY_REQUESTS,
-            pages::login("Příliš mnoho pokusů. Zkuste to za minutu."),
+            pages::login("Příliš mnoho pokusů. Zkuste to za minutu.", plain),
         )
             .into_response(),
         Err(status) => status.into_response(),
@@ -426,10 +456,11 @@ async fn login(
 }
 
 async fn logout(State(st): State<Shared>, Extension(actor): Extension<Actor>) -> Response {
+    let plain = plain(&st);
     write(&st, move |tx| {
         tx.execute("DELETE FROM dashboard_sessions WHERE id_hash=?1", [&actor.session])?;
         actor.log(tx, "logout", "")?;
-        Ok(redirect("/login", ""))
+        Ok(redirect("/login", "", plain))
     })
     .await
     .into_response()
@@ -437,7 +468,7 @@ async fn logout(State(st): State<Shared>, Extension(actor): Extension<Actor>) ->
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/login", get(|| async { pages::login("") }).post(login))
+        .route("/login", get(|State(st): State<Shared>| async move { pages::login("", plain(&st)) }).post(login))
         .route("/logout", post(logout))
         .route(
             "/password",
@@ -491,7 +522,7 @@ async fn authorize(
         }
         Actor::local(ip)
     } else {
-        if !https && !addr.ip().is_loopback() {
+        if !reachable(https, addr.ip().is_loopback(), st.auth.http_login) {
             return Ok((StatusCode::FORBIDDEN, "Pro přihlášení k nástěnce zapněte HTTPS.").into_response());
         }
         if path == "/login" {
@@ -504,7 +535,7 @@ async fn authorize(
             let login = value.to_str().ok().and_then(basic).ok_or(StatusCode::UNAUTHORIZED)?;
             authenticate(&st, ip, login, Mode::Basic).await?.0
         } else {
-            let actor = match cookie(req.headers()) {
+            let actor = match cookie(req.headers(), plain(&st)) {
                 Some(hash) => resume(&st, ip, hash).await?,
                 None => None,
             };
