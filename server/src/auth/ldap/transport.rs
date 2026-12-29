@@ -15,9 +15,15 @@ pub(super) fn client(ca: &str, pin: &str) -> Result<Arc<ClientConfig>, &'static 
         .map_err(|_| "Nelze připravit TLS pro AD.")?;
     let config = match (ca.is_empty(), pin.is_empty()) {
         (false, true) => {
-            let error = "AO_LDAP_CA musí být cesta k čitelnému souboru PEM s certifikátem CA.";
+            let error = "AO_LDAP_CA musí být certifikát CA ve formátu PEM, nebo cesta k čitelnému souboru PEM.";
             let mut roots = RootCertStore::empty();
-            for cert in CertificateDer::pem_file_iter(ca).map_err(|_| error)? {
+            // The dashboard stores the PEM text itself, server.env usually a path.
+            let certs: Vec<_> = if ca.trim_start().starts_with("-----BEGIN") {
+                CertificateDer::pem_slice_iter(ca.as_bytes()).collect()
+            } else {
+                CertificateDer::pem_file_iter(ca).map_err(|_| error)?.collect()
+            };
+            for cert in certs {
                 roots.add(cert.map_err(|_| error)?).map_err(|_| error)?;
             }
             if roots.is_empty() {

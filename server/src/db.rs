@@ -270,6 +270,14 @@ pub const MIGRATIONS: &[&str] = &[
         include_host INTEGER NOT NULL
      );
      CREATE INDEX pending_stops_due ON pending_stops(due);",
+    // Server settings saved from the dashboard (WP-26). server.env still wins.
+    // Secrets are stored readable: the database file belongs to the service.
+    "CREATE TABLE settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL
+     );",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.

@@ -107,7 +107,8 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
 async fn key_report(st: &crate::Shared, host: &str, at: i64, byte: Option<u8>) -> db::Outcome {
     let report = proto::Report { hostname: host.into(), ..Default::default() };
     let wire = byte.map(|b| station::encode_key(&[b;station::KEY_BYTES]));
-    let context = db::Reception { ip:"127.0.0.1", now:at, https:true, config:st.notifications.as_ref(),
+    let config = st.notifications.get();
+    let context = db::Reception { ip:"127.0.0.1", now:at, https:true, config:config.as_deref(),
         key:station::presented(wire.as_deref()), required:false };
     db::receive(&mut *st.db.lock().await,&report,context).unwrap()
 }

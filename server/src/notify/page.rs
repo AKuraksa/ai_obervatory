@@ -13,7 +13,7 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
         let _ = write!(html, r#"<p class="notice">Zprávy ze staré fronty bez určeného kanálu ({legacy}) zůstanou do konce retence neodeslané.</p>"#);
     }
     let Some(config) = config else {
-        html.push_str(r#"<div class="banner"><h2>Žádný aktivní kanál</h2><p>Nastavte Telegram, Slack, Discord, Teams nebo vlastní webhook v <code>server.env</code> a restartujte službu.</p></div>"#);
+        html.push_str(r#"<div class="banner"><h2>Žádný aktivní kanál</h2><p>Nastavte Telegram, Slack, Discord, Teams nebo vlastní webhook v <a href="/settings?tab=notify">Nastavení</a>, nebo v <code>server.env</code> (má přednost).</p></div>"#);
         return Ok(layout("Upozornění", "/notifications", &html));
     };
     let detail = match config.detail {
@@ -51,7 +51,7 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
         let _ = write!(html, r#"<tr><td><strong>{name}</strong></td><td><code>{}</code></td>
             <td class="num">{pending}</td><td class="num">{dropped}</td><td>{}</td><td>{error}</td></tr>"#, esc(dest.masked()),ts(ok));
     }
-    html.push_str(r#"</table></div><p class="muted">Zprávy pro chatovací služby procházejí jejich cloudem. Adresy i podrobnosti změníte v <code>server.env</code>.</p>"#);
+    html.push_str(r#"</table></div><p class="muted">Zprávy pro chatovací služby procházejí jejich cloudem. Adresy i podrobnosti změní správce v <a href="/settings?tab=notify">Nastavení</a>, hodnoty ze <code>server.env</code> mají přednost.</p>"#);
     if authenticated {
         html.push_str(r#"<form class="manage" method="post" action="/notifications/test">
             <span>Test odešle všem zapnutým kanálům zprávu bez údajů o stanicích a uživatelích.</span>
@@ -63,10 +63,10 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
 }
 
 pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    let config = st.notifications.clone();
+    let config = st.notifications.get();
     let authenticated = !st.auth.disabled && crate::auth::show_controls();
     crate::read_dashboard(&st, move |c| {
-        match render(c,config.as_ref(),q.get("test").is_some_and(|s| s=="queued"),authenticated) {
+        match render(c,config.as_deref(),q.get("test").is_some_and(|s| s=="queued"),authenticated) {
             Ok(html) => Html(html).into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -74,7 +74,7 @@ pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>
 }
 
 pub async fn test_message(State(st): State<Shared>, axum::Extension(actor): axum::Extension<crate::Actor>) -> Response {
-    let Some(config) = st.notifications.clone() else { return StatusCode::CONFLICT.into_response() };
+    let Some(config) = st.notifications.get() else { return StatusCode::CONFLICT.into_response() };
     crate::auth::admin_write(&st, actor, move |tx, actor| {
         let at = crate::now();
         config.queue(tx, "", at, Message::Test { at, text: "Zkušební zpráva z AI Observatory.".into() })?;

@@ -6,11 +6,12 @@ mod page;
 mod tests;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use chrono::{Local, NaiveTime};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
-use crate::{coverage, db, env};
+use crate::{coverage, db};
 use message::{Message, Risks};
 pub use delivery::{expire, start};
 pub use page::{dashboard, test_message};
@@ -87,12 +88,41 @@ pub fn dashboard_url(listen: &str, https: bool, get: impl Fn(&str, &str) -> Stri
     get("AO_DASHBOARD_URL", &format!("{scheme}://{address}"))
 }
 
-impl Config {
-    pub fn from_env(listen: &str, https: bool) -> std::result::Result<Option<Self>, &'static str> {
-        Self::parse(listen, https, env)
+/// The active notification settings. Replaced as a whole when an administrator
+/// saves them, the outbox stays untouched.
+#[derive(Default)]
+pub struct Live(std::sync::RwLock<Option<Arc<Config>>>);
+
+impl Live {
+    pub fn new(config: Option<Config>) -> Self {
+        Self(std::sync::RwLock::new(config.map(Arc::new)))
     }
 
+    pub fn get(&self) -> Option<Arc<Config>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, config: Option<Config>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = config.map(Arc::new);
+    }
+}
+
+/// A channel that was left out because its own settings are invalid.
+pub struct Issue {
+    pub channel: &'static str,
+    pub message: String,
+}
+
+impl Config {
+    #[cfg(test)]
     fn parse(listen: &str, https: bool, get: impl Fn(&str, &str) -> String)
+        -> std::result::Result<Option<Self>, &'static str> {
+        Self::build(listen, https, get, &mut Vec::new())
+    }
+
+    /// Invalid channels are skipped and listed in `issues`. Other invalid
+    /// values reject the whole configuration.
+    pub fn build(listen: &str, https: bool, get: impl Fn(&str, &str) -> String, issues: &mut Vec<Issue>)
         -> std::result::Result<Option<Self>, &'static str> {
         let mut destinations = Vec::new();
         let token = get("AO_TELEGRAM_BOT_TOKEN", "");
@@ -100,7 +130,8 @@ impl Config {
         if !token.is_empty() || !chat.is_empty() {
             if chat.trim().is_empty() || token.is_empty() ||
                 !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b)) {
-                eprintln!("Telegram vypnut. Zkontrolujte token bota a ID chatu.");
+                issues.push(Issue { channel: Channel::Telegram.name(),
+                    message: "Telegram vypnut. Zkontrolujte token bota a ID chatu.".into() });
             } else {
                 destinations.push(Destination {
                     channel: Channel::Telegram, chat,
@@ -117,12 +148,14 @@ impl Config {
             let url = get(key, "");
             if url.trim().is_empty() { continue; }
             if !valid_url(&url) {
-                eprintln!("{} vypnut. Neplatná adresa {key}.", channel.name());
+                issues.push(Issue { channel: channel.name(),
+                    message: format!("{} vypnut. Neplatná adresa {key}.", channel.name()) });
                 continue;
             }
             destinations.push(Destination { channel, url, chat: String::new() });
         }
-        if destinations.is_empty() { return Ok(None); }
+        // Check the shared options even without a channel, so that saving
+        // them from the dashboard cannot store a value that breaks later.
         let dashboard = dashboard_url(listen, https, &get);
         if !valid_url(&dashboard) || dashboard.contains(['?', '#', '|', '<', '>', '"']) ||
             (destinations.iter().any(|d| d.channel == Channel::Discord) && dashboard.len() > 1400) ||
@@ -150,6 +183,7 @@ impl Config {
                 .map_err(|_| "AO_DAILY_DIGEST vyžaduje čas HH:MM.")?),
             _ => return Err("AO_DAILY_DIGEST vyžaduje čas HH:MM."),
         };
+        if destinations.is_empty() { return Ok(None); }
         Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, stop_delay, offline_hours, detail, digest }))
     }
 
@@ -210,6 +244,20 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Send one test message to `channel` right away, outside the outbox, so the
+/// administrator can try values before saving them. Blocking, at most 5 s.
+pub fn send_test(config: &Config, channel: &str) -> std::result::Result<(), String> {
+    let dest = config.destinations.iter().find(|d| d.channel.name() == channel)
+        .ok_or_else(|| String::from("kanál není nastaven"))?;
+    let at = crate::now();
+    let message = Message::Test { at, text: "Zkušební zpráva z AI Observatory (nastavení).".into() };
+    let client = delivery::client(std::time::Duration::from_secs(5));
+    for body in message.render(config, dest) {
+        delivery::post(&client, dest, &body, at).map_err(|failure| failure.reason)?;
+    }
+    Ok(())
 }
 
 fn enqueue_message(c: &Connection, channel: &str, host: &str, at: i64, message: &Message) -> Result<i64> {

@@ -37,8 +37,8 @@ fn configured(vars: &[(&str,&str)]) -> Config {
 fn state(config: Option<Config>) -> crate::Shared {
     let (db,reader) = crate::connections(":memory:").unwrap();
     let auth = crate::auth::Config::scripts(&db);
-    Arc::new(crate::AppState { require_station_key:false,tls_install:None,db,reader,notifications:config, token:"test-token-1234567890".into(),
-        auth,retention_days:180,agent_dir:Default::default() })
+    Arc::new(crate::AppState { require_station_key:false,tls_install:None,db,reader,notifications:Live::new(config), token:"test-token-1234567890".into(),
+        auth,settings:crate::settings::Live::testing(&[]),agent_dir:Default::default() })
 }
 
 async fn receive(st: &crate::Shared, input: &'static str) {
@@ -79,7 +79,7 @@ fn dispatch_to(st: &crate::Shared, index: usize, seconds: u64) -> tokio::task::J
 
 fn dispatch_at(st: &crate::Shared, index: usize, seconds: u64, ms: i64) -> tokio::task::JoinHandle<bool> {
     let db = st.db.clone();
-    let config = st.notifications.clone().unwrap();
+    let config = st.notifications.get().unwrap();
     tokio::task::spawn_blocking(move ||
         deliver(&db,&config,&config.destinations[index],&client(Duration::from_secs(seconds)),|| ms,
             |line| assert!(!line.contains("secret") && !line.contains("http://"))).unwrap())
@@ -390,7 +390,7 @@ async fn retry_resumes_after_last_confirmed_part() {
     let st = state(Some(config));
     let users = (0..50).map(|i| format!("name{i:03}{}", "x".repeat(90))).collect();
     let alert = Alert { counts: [0,0,0,50], users, include_host:true, ..Default::default() };
-    alert.enqueue(&*st.db.lock().await,st.notifications.as_ref().unwrap(),"LAB",crate::now()).unwrap();
+    alert.enqueue(&*st.db.lock().await,st.notifications.get().as_deref().unwrap(),"LAB",crate::now()).unwrap();
     let start = (crate::now()+60)*1000;
     assert!(dispatch_at(&st,0,3,start).await.unwrap());
     let first = messages.try_recv().unwrap();
@@ -417,7 +417,7 @@ fn report(host: &str) -> proto::Report {
 
 async fn insert(st: &crate::Shared, r: &proto::Report, at: i64) {
     db::ingest_with_notifications(&mut *st.db.lock().await,r,"127.0.0.1",at,false,
-        st.notifications.as_ref()).unwrap();
+        st.notifications.get().as_deref()).unwrap();
 }
 
 async fn attempt(st: &crate::Shared, at: i64) -> bool {
@@ -682,7 +682,7 @@ async fn only_permanent_errors_count_towards_three_and_release_the_channel() {
     assert_eq!(queued(&st).await,0);
     let c = st.db.lock().await;
     assert_eq!(c.query_row("SELECT dropped FROM notification_status",[],|r| r.get::<_,i64>(0)).unwrap(),1);
-    let html = super::page::render(&c,st.notifications.as_ref(),false,true).unwrap();
+    let html = super::page::render(&c,st.notifications.get().as_deref(),false,true).unwrap();
     assert!(html.contains("HTTP 403"));
 }
 
@@ -739,7 +739,7 @@ async fn retry_after_header_and_telegram_parameter_delay_the_whole_channel() {
         assert!(dispatch_at(&st,index,3,due*1000).await.unwrap());
         let values = st.db.lock().await.query_row("SELECT due, next_send_ms, error FROM webhook_queue
             JOIN notification_status USING(channel) WHERE channel=?1",
-            [st.notifications.as_ref().unwrap().destinations[index].channel.name()],
+            [st.notifications.get().as_deref().unwrap().destinations[index].channel.name()],
             |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).unwrap();
         assert_eq!(values,(due+delay,(due+delay)*1000,"HTTP 429".into()),"index {index}");
         assert!(!dispatch_at(&st,index,3,(due+delay)*1000-1).await.unwrap());
@@ -763,7 +763,7 @@ async fn expired_messages_are_counted_once_even_when_backoff_has_not_finished() 
     let c = st.db.lock().await;
     expire(&c,T0+90000).unwrap();
     assert_eq!(c.query_row("SELECT dropped FROM notification_status WHERE channel='JSON'",[],|r| r.get::<_,i64>(0)).unwrap(),1);
-    let html = super::page::render(&c,st.notifications.as_ref(),false,true).unwrap();
+    let html = super::page::render(&c,st.notifications.get().as_deref(),false,true).unwrap();
     assert!(html.contains("Zahozeno") && html.contains("class=\"num\">1</td>"));
     assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r| r.get::<_,i64>(0)).unwrap(),0);
 }

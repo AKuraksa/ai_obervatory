@@ -74,9 +74,13 @@ pub fn navigation(active: &str) -> String {
         let mut html = String::new();
         if a.admin {
             for (path,title,icon) in [("/accounts","Účty","M4 20a7 7 0 0 1 14 0M7 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M19 6v6m-3-3h6"),
-                ("/audit","Audit","M4 4h16v16H4zM8 9h8M8 14h6")] {
+                ("/audit","Audit","M4 4h16v16H4zM8 9h8M8 14h6"),
+                ("/settings","Nastavení","M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2")] {
                 let on = if active==path { r#" aria-current="page""# } else { "" };
-                let _ = write!(html,r#"<a href="{path}"{on}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="{icon}"/></svg>{title}</a>"#);
+                let badge = if path=="/settings" && a.settings_warning {
+                    r#" <strong class="warn" title="Některé uložené nastavení je neplatné">!</strong>"#
+                } else { "" };
+                let _ = write!(html,r#"<a href="{path}"{on}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="{icon}"/></svg>{title}{badge}</a>"#);
             }
         }
         let role = if a.admin { "správce" } else { "čtenář" };
@@ -179,6 +183,11 @@ fn label(action: &str) -> &str {
         "finding.accepted" => "Přijetí rizika",
         "finding.new" => "Vrácení mezi nové",
         "notifications.test" => "Test upozornění",
+        "settings.change" => "Změna nastavení",
+        "settings.test.ad" => "Test připojení k AD",
+        "settings.test.login" => "Test přihlášení AD",
+        "settings.preview.ad" => "Náhled členů skupin AD",
+        "settings.test.channel" => "Test kanálu upozornění",
         other => other,
     }
 }
@@ -237,7 +246,7 @@ fn audit_table(c: &Connection, q: filters::Query, days: i64) -> Result<String> {
 }
 
 pub(super) async fn audit(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    let days = st.retention_days;
+    let days = st.settings.retention();
     read_dashboard(&st, move |c| {
         audit_table(c, q, days).map(Html).map_err(|_| ERROR).into_response()
     })

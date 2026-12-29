@@ -88,13 +88,7 @@ async fn with_options(
     test: impl FnOnce(Client) + Send + 'static,
 ) {
     let mut st = crate::downloads::state(std::path::Path::new("."), ":memory:");
-    Arc::get_mut(&mut st).unwrap().auth = Config {
-        directory,
-        disabled: false,
-        basic,
-        http_login,
-        idle: IDLE,
-    };
+    Arc::get_mut(&mut st).unwrap().auth = Config::testing(directory, false, basic, http_login);
     let db = st.db.clone();
     {
         let mut c = db.lock().await;
