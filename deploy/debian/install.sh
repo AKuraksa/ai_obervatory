@@ -37,6 +37,7 @@ AO_RETENTION_DAYS=180
 # AO_TEAMS_WEBHOOK_URL=https://example.invalid/teams
 # AO_WEBHOOK_URL=https://example.invalid/webhook
 # AO_NOTIFY_DETAIL=hosts
+# AO_NOTIFY_BATCH=60
 # AO_WEBHOOK_MIN=high
 # AO_DAILY_DIGEST=08:00
 # AO_DASHBOARD_URL=http://SERVER:$port

@@ -1,17 +1,18 @@
 //! Server-only notifications. The outbox contains data, never credentials or destinations.
+mod delivery;
 mod message;
 mod page;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use chrono::{Local, NaiveTime};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
-use crate::{coverage, db, env, Database};
-use message::{Counts, Message};
+use crate::{coverage, db, env};
+use message::{Message, Risks};
+pub use delivery::{expire, start};
 pub use page::{dashboard, test_message};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub struct Config {
     destinations: Vec<Destination>,
     dashboard: String,
     min: i64,
+    batch: i64,
     detail: Detail,
     digest: Option<NaiveTime>,
 }
@@ -124,19 +126,22 @@ impl Config {
             "counts" => Detail::Counts, "hosts" => Detail::Hosts, "users" => Detail::Users,
             _ => return Err("Neplatná úroveň AO_NOTIFY_DETAIL."),
         };
+        let batch = get("AO_NOTIFY_BATCH","60").parse::<i64>().ok()
+            .filter(|seconds| (0..86400).contains(seconds))
+            .ok_or("AO_NOTIFY_BATCH vyžaduje 0 až 86 399 sekund.")?;
         let digest = match get("AO_DAILY_DIGEST", "").as_str() {
             "" => None,
             s if s.len()==5 => Some(NaiveTime::parse_from_str(s, "%H:%M")
                 .map_err(|_| "AO_DAILY_DIGEST vyžaduje čas HH:MM.")?),
             _ => return Err("AO_DAILY_DIGEST vyžaduje čas HH:MM."),
         };
-        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, detail, digest }))
+        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, detail, digest }))
     }
 
     fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
         let payload = serde_json::to_string(&data)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let mut insert = c.prepare("INSERT INTO webhook_queue(hostname,payload,due,channel) VALUES (?1,?2,?3,?4)")?;
+        let mut insert = c.prepare("INSERT INTO webhook_queue(hostname,payload,due,channel,created_at) VALUES (?1,?2,?3,?4,?3)")?;
         for dest in &self.destinations {
             insert.execute(params![host,payload,at,dest.channel.name()])?;
         }
@@ -144,10 +149,12 @@ impl Config {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Alert {
     counts: [usize; 4],
     users: BTreeSet<String>,
+    risks: BTreeSet<(String,proto::Severity)>,
+    include_host: bool,
 }
 
 impl Alert {
@@ -155,6 +162,9 @@ impl Alert {
         let level = f.severity.rank();
         if level < config.min || f.is_mitigated() || db::informational(&f.code) { return; }
         self.counts[level as usize] += 1;
+        self.include_host = config.detail != Detail::Counts;
+        let code: String = f.code.chars().filter(|c| !c.is_control()).take(128).collect();
+        self.risks.insert((code, f.severity));
         if config.detail == Detail::Users {
             if let Some(user) = f.user.as_ref().filter(|s| !s.is_empty()) {
                 self.users.insert(user.chars().filter(|c| !c.is_control()).take(128).collect());
@@ -163,14 +173,27 @@ impl Alert {
     }
 
     pub fn enqueue(self, c: &Connection, config: &Config, host: &str, at: i64) -> Result<()> {
-        let total: usize = self.counts.iter().sum();
-        if total == 0 { return Ok(()); }
-        let [info,low,medium,high] = self.counts;
-        config.queue(c,host,at,Message::Findings {
-            at, total, counts: Counts { info,low,medium,high },
-            hostname: (config.detail != Detail::Counts).then(|| host.to_owned()),
-            users: (config.detail == Detail::Users).then(|| self.users.into_iter().collect()),
-        })
+        if self.counts == [0;4] { return Ok(()); }
+        let payload = serde_json::to_string(&self)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        for dest in &config.destinations {
+            let channel = dest.channel.name();
+            // The first event fixes the deadline. A retry never reopens a window.
+            let open: Option<i64> = c.query_row("SELECT id FROM webhook_queue
+                WHERE channel=?1 AND batch_until>?2 AND created_at<=?2 AND attempts=0 AND part=0
+                ORDER BY batch_until LIMIT 1", params![channel,at], |r| r.get(0)).optional()?;
+            let id = match open {
+                Some(id) => id,
+                None => {
+                    c.execute("INSERT INTO webhook_queue(hostname,payload,channel,created_at,batch_until,due)
+                        VALUES ('','',?1,?2,?3,?3)", params![channel,at,at+config.batch])?;
+                    c.last_insert_rowid()
+                }
+            };
+            c.execute("INSERT INTO notification_events(job,hostname,payload) VALUES (?1,?2,?3)",
+                params![id,host,payload])?;
+        }
+        Ok(())
     }
 }
 
@@ -194,114 +217,23 @@ fn digest(c: &mut Connection, config: &Config, at: i64) -> Result<()> {
          WHERE (opened_at>=?1 OR closed_at>=?1) AND code NOT IN (SELECT value FROM json_each(?3))",
         params![from,at,db::controls()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let cov = coverage::summary(&tx,at)?;
+    let mut risks = Risks::default();
+    {
+        let mut st = tx.prepare("SELECT code,hostname,MAX(
+                CASE WHEN opened_at>=?1 AND opened_at<?2 THEN initial_level ELSE 0 END,
+                CASE WHEN closed_at>=?1 AND closed_at<?2 THEN level ELSE 0 END)
+            FROM finding_periods p JOIN finding_states s ON p.decision=s.id
+            WHERE (opened_at>=?1 OR closed_at>=?1) AND code NOT IN (SELECT value FROM json_each(?3))")?;
+        let mut rows = st.query(params![from,at,db::controls()])?;
+        while let Some(row) = rows.next()? {
+            let rank = row.get(2)?;
+            if rank > 0 { risks.add(row.get(0)?,proto::Severity::from_rank(rank),row.get(1)?); }
+        }
+    }
     config.queue(&tx, "", at, Message::Digest {
+        risks: risks.sorted(),
         from, at, opened, resolved, short_lived: short, stale_hosts: cov.stale, missing_hosts: cov.missing,
     })?;
     tx.execute("INSERT OR REPLACE INTO digest_schedule(id,last_sent) VALUES (1,?1)", [at])?;
     tx.commit()
-}
-
-// Keep credentials, response bodies and transport errors out of logs and the dashboard.
-fn post(client: &ureq::Agent, dest: &Destination, body: &serde_json::Value)
-    -> std::result::Result<(), String> {
-    let response = match client.post(&dest.url).set("Content-Type","application/json")
-        .send_string(&body.to_string()) {
-        Ok(response) | Err(ureq::Error::Status(_,response)) => response,
-        Err(ureq::Error::Transport(_)) => return Err("chyba spojení".into()),
-    };
-    if !(200..300).contains(&response.status()) {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    if dest.channel == Channel::Telegram {
-        use std::io::Read;
-        #[derive(serde::Deserialize)]
-        struct Answer { ok: bool }
-        if !serde_json::from_reader::<_,Answer>(response.into_reader().take(256*1024))
-            .is_ok_and(|answer| answer.ok) {
-            return Err("Telegram nepotvrdil doručení".into());
-        }
-    }
-    Ok(())
-}
-
-fn deliver(db: &Database, config: &Config, dest: &Destination, client: &ureq::Agent,
-    at: i64, log: impl Fn(&str)) -> Result<bool> {
-    let channel = dest.channel.name();
-    let job: Option<(i64,String,i64,u32)> = db.blocking_lock().query_row(
-        "SELECT id,payload,attempts,part FROM webhook_queue WHERE channel=?1 AND due<=?2 ORDER BY due,id LIMIT 1",
-        params![channel,at], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let Some((id,payload,attempts,part)) = job else { return Ok(false) };
-
-    // No DB lock is held during rendering or network I/O.
-    let mut failure = None;
-    match serde_json::from_str::<Message>(&payload) {
-        Ok(message) => {
-            let parts = message.render(config,dest);
-            let len = parts.len();
-            for (index, body) in parts.iter().enumerate().skip(part as usize) {
-                if let Err(reason) = post(client,dest,body) {
-                    failure = Some(reason);
-                    break;
-                }
-                // A failed later part must not resend earlier ones.
-                if index+1 < len && db.blocking_lock().execute(
-                    "UPDATE webhook_queue SET part=?2 WHERE id=?1", params![id,(index+1) as i64])? == 0 {
-                    return Ok(true);
-                }
-            }
-        }
-        Err(_) => failure = Some("nečitelná zpráva ve frontě".into()),
-    }
-    let finished = crate::now();
-    let mut c = db.blocking_lock();
-    let tx = c.transaction()?;
-    if let Some(reason) = failure {
-        log(&format!("{channel} · zpráva {id} · pokus {}/3 selhal ({reason}).", attempts+1));
-        tx.execute("INSERT INTO notification_status(channel,failed_at,error) VALUES (?1,?2,?3)
-            ON CONFLICT(channel) DO UPDATE SET failed_at=?2,error=?3", params![channel,finished,reason])?;
-        if attempts >= 2 {
-            tx.execute("DELETE FROM webhook_queue WHERE id=?1", [id])?;
-        } else {
-            tx.execute("UPDATE webhook_queue SET attempts=attempts+1,due=?2 WHERE id=?1",
-                params![id,finished+if attempts==0 { 5 } else { 30 }])?;
-        }
-    } else {
-        tx.execute("INSERT INTO notification_status(channel,delivered_at) VALUES (?1,?2)
-            ON CONFLICT(channel) DO UPDATE SET delivered_at=?2", params![channel,finished])?;
-        tx.execute("DELETE FROM webhook_queue WHERE id=?1", [id])?;
-    }
-    tx.commit()?;
-    Ok(true)
-}
-
-fn client(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).redirects(0).build()
-}
-
-pub fn start(db: Database, config: Config) {
-    let config = std::sync::Arc::new(config);
-    for index in 0..config.destinations.len() {
-        let db = db.clone();
-        let config = config.clone();
-        std::thread::spawn(move || {
-            let dest = &config.destinations[index];
-            let client = client(Duration::from_secs(5));
-            loop {
-                match deliver(&db,&config,dest,&client,crate::now(),|line| eprintln!("{line}")) {
-                    Ok(true) => continue,
-                    Ok(false) => (),
-                    Err(_) => eprintln!("{} · chyba databáze fronty.", dest.channel.name()),
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-    }
-    if config.digest.is_some() {
-        std::thread::spawn(move || loop {
-            if digest(&mut db.blocking_lock(), &config, crate::now()).is_err() {
-                eprintln!("Denní souhrn se nepodařilo zařadit do fronty.");
-            }
-            std::thread::sleep(Duration::from_secs(10));
-        });
-    }
 }

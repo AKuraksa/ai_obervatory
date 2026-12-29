@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result};
 use super::{Config, Detail, Message};
 use crate::{filters, web::{esc, layout, ts}, Shared};
 
-fn render(c: &Connection, config: Option<&Config>, sent: bool, authenticated: bool) -> Result<String> {
+pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authenticated: bool) -> Result<String> {
     let mut html = String::from("<h1>Upozornění</h1>");
     let legacy: i64 = c.query_row("SELECT COUNT(*) FROM webhook_queue WHERE channel='legacy'", [], |r| r.get(0))?;
     if legacy > 0 {
@@ -17,7 +17,7 @@ fn render(c: &Connection, config: Option<&Config>, sent: bool, authenticated: bo
         return Ok(layout("Upozornění", "/notifications", &html));
     };
     let detail = match config.detail {
-        Detail::Counts => "Pouze počty",
+        Detail::Counts => "Rizika a počty bez jmen",
         Detail::Hosts => "Počty a stanice",
         Detail::Users => "Počty, stanice a uživatelé",
     };
@@ -26,22 +26,23 @@ fn render(c: &Connection, config: Option<&Config>, sent: bool, authenticated: bo
     let _ = write!(html, r#"<dl class="facts">
         <div><dt>Minimální závažnost</dt><dd>{level}</dd></div>
         <div><dt>Podrobnosti zpráv</dt><dd>{detail}</dd></div>
+        <div><dt>Okno pro slučování</dt><dd>{} s</dd></div>
         <div><dt>Denní souhrn podle času serveru</dt><dd>{digest}</dd></div></dl>
-        <h2>Zapnuté kanály</h2>"#);
+        <h2>Zapnuté kanály</h2>"#, config.batch);
     if sent {
         html.push_str(r#"<p class="banner" role="status">Zkušební zpráva byla zařazena do fronty všech zapnutých kanálů. Pro kontrolu doručení obnovte stránku.</p>"#);
     }
-    html.push_str(r#"<div class="results"><table><tr><th>Kanál</th><th>Cíl</th><th>Ve frontě</th><th>Poslední doručení</th><th>Poslední chyba</th></tr>"#);
+    html.push_str(r#"<div class="results"><table><tr><th>Kanál</th><th>Cíl</th><th>Ve frontě</th><th>Zahozeno po 24 h</th><th>Poslední doručení</th><th>Poslední chyba</th></tr>"#);
     let mut st = c.prepare("SELECT (SELECT COUNT(*) FROM webhook_queue WHERE channel=?1),
-        COALESCE(delivered_at,0),COALESCE(failed_at,0),COALESCE(error,'')
+        COALESCE(delivered_at,0),COALESCE(failed_at,0),COALESCE(error,''),COALESCE(dropped,0)
         FROM (SELECT ?1 AS channel) LEFT JOIN notification_status USING(channel)")?;
     for dest in &config.destinations {
         let name = dest.channel.name();
-        let (pending,ok,failed,reason): (i64,i64,i64,String) =
-            st.query_row([name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (pending,ok,failed,reason,dropped): (i64,i64,i64,String,i64) =
+            st.query_row([name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         let error = if failed > 0 { format!("{} · {}", ts(failed), esc(&reason)) } else { "–".into() };
         let _ = write!(html, r#"<tr><td><strong>{name}</strong></td><td><code>{}</code></td>
-            <td class="num">{pending}</td><td>{}</td><td>{error}</td></tr>"#, esc(dest.masked()),ts(ok));
+            <td class="num">{pending}</td><td class="num">{dropped}</td><td>{}</td><td>{error}</td></tr>"#, esc(dest.masked()),ts(ok));
     }
     html.push_str(r#"</table></div><p class="muted">Zprávy pro chatovací služby procházejí jejich cloudem. Adresy i podrobnosti změníte v <code>server.env</code>.</p>"#);
     if authenticated {

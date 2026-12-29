@@ -184,6 +184,21 @@ pub const MIGRATIONS: &[&str] = &[
      CREATE TABLE notification_status (
         channel TEXT PRIMARY KEY, delivered_at INTEGER, failed_at INTEGER, error TEXT NOT NULL DEFAULT ''
      );",
+    "ALTER TABLE webhook_queue ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE webhook_queue ADD COLUMN batch_until INTEGER;
+     UPDATE webhook_queue SET created_at=COALESCE(
+        CASE WHEN json_valid(payload) THEN json_extract(payload,'$.at') END, due);
+     CREATE INDEX channel_fifo ON webhook_queue(channel,id);
+     CREATE INDEX channel_window ON webhook_queue(channel,batch_until);
+     CREATE INDEX webhook_age ON webhook_queue(created_at);
+     ALTER TABLE notification_status ADD COLUMN dropped INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE notification_status ADD COLUMN next_send_ms INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE notification_events (
+        job INTEGER NOT NULL REFERENCES webhook_queue(id) ON DELETE CASCADE,
+        hostname TEXT NOT NULL, payload TEXT NOT NULL
+     );
+     CREATE INDEX notification_job ON notification_events(job);
+     CREATE INDEX notification_host ON notification_events(hostname);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -430,7 +445,8 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     )", [])?;
     // Ids are only needed while an agent may still resend; keep them as long as the data.
     conn.execute("DELETE FROM reports WHERE received_at < ?1", [cutoff])?;
-    conn.execute("DELETE FROM webhook_queue WHERE due < ?1", [cutoff])?;
+    crate::notify::expire(conn, now)?;
+    conn.execute("DELETE FROM webhook_queue WHERE channel='legacy' AND due < ?1", [cutoff])?;
     Ok(())
 }
 
@@ -440,6 +456,10 @@ pub fn host_exists(conn: &Connection, host: &str) -> bool {
 
 pub fn delete_host(conn: &mut Connection, host: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    tx.execute("DELETE FROM notification_events WHERE hostname=?1", [host])?;
+    tx.execute("DELETE FROM webhook_queue WHERE batch_until IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM notification_events WHERE job=webhook_queue.id
+    )", [])?;
     for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
