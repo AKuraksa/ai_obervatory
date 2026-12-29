@@ -136,7 +136,7 @@ fn findings_table(c: &Connection, v: &View) -> String {
     let columns = &[
         ("severity", "Riziko", "4"),
         ("state", "Stav", "11"),
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("tool", "Nástroj", "3"),
         ("title", "Nález", "5"),
@@ -146,9 +146,9 @@ fn findings_table(c: &Connection, v: &View) -> String {
     let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 WHEN closed_at IS NOT NULL THEN level WHEN mitigated_by!='' THEN 0 ELSE severity END,
         title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at,code FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    let compact = [("severity", "Riziko", "4"), ("title", "Nález", "5"), ("host", "Stanice", "1")];
+    let compact = [("severity", "Riziko", "4"), ("title", "Nález", "5"), ("host", "Stanice", "1 COLLATE station")];
     let headers = if v.overview { &compact[..] } else { &columns[..] };
-    v.table(c, "findings", sql, headers, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
+    v.table(c, "findings", sql, headers, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1 COLLATE station,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
         let decision: String = r.get(10)?;
         let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
@@ -198,7 +198,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
     let columns = &[
         ("time", "Poslední výskyt", "1"),
         ("severity", "Riziko", "8"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("user", "Uživatel", "3"),
         ("tool", "AI agent", "4"),
         ("command", "Proces a příkaz", "6"),
@@ -218,7 +218,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
             ), ?1))", v.page_size());
     }
     let _ = write!(sql, " {group}");
-    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2")];
+    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2 COLLATE station")];
     let headers = if v.overview { &compact[..] } else { &columns[..] };
     v.table(c, "activity", &sql, headers, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
         let (t, h, u, agent, chain, cmd, tg, s, n) = (
@@ -250,7 +250,7 @@ fn activity_table(c: &Connection, v: &View) -> String {
 
 fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("name", "Nástroj", "4"),
         ("category", "Typ", "5"),
@@ -261,7 +261,7 @@ fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
     ];
     let sql = "SELECT hostname,user,tool,name,category,version,source,sessions_7d,last_used,first_seen FROM installs
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    v.table(c, "installs", sql, if show_host { columns } else { &columns[1..] }, "category='model',4,1,2,3", "Žádné AI nástroje.", |r, body| {
+    v.table(c, "installs", sql, if show_host { columns } else { &columns[1..] }, "category='model',4,1 COLLATE station,2,3", "Žádné AI nástroje.", |r, body| {
         let (h, u, tool, name, cat, ver, src, s7, last, first) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
@@ -285,7 +285,7 @@ fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
 
 fn mcp_table(c: &Connection, v: &View, show_host: bool) -> String {
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("user", "Uživatel", "2"),
         ("tool", "Klient", "3"),
         ("name", "Server", "4"),
@@ -295,7 +295,7 @@ fn mcp_table(c: &Connection, v: &View, show_host: bool) -> String {
     ];
     let sql = "SELECT hostname,user,client,name,transport,command,args,url,env_keys,tags,auto_approve,source
         FROM mcp WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7)";
-    v.table(c, "mcp", sql, if show_host { columns } else { &columns[1..] }, "1,3,4,seq", "Žádné MCP servery.", |r, body| {
+    v.table(c, "mcp", sql, if show_host { columns } else { &columns[1..] }, "1 COLLATE station,3,4,seq", "Žádné MCP servery.", |r, body| {
         let v = (0..12).map(|i| r.get::<_,String>(i)).collect::<rusqlite::Result<Vec<_>>>()?;
         let host_col = if show_host { format!("<td>{}</td>", host_link(&v[0])) } else { String::new() };
         let target = if v[7].is_empty() { format!("{} {}", v[5], v[6]) } else { v[7].clone() };
@@ -469,14 +469,29 @@ fn agent_notice(c: &Connection, v: &View) -> String {
     format!(r#"<a class="notice" href="/hosts?days=30&amp;agent=other"><strong>{count}</strong> Jiná verze agenta <span>· posledních 30 dní</span> →</a>"#)
 }
 
-fn downloads(available: Option<&str>) -> String {
+fn transport(https: bool) -> &'static str {
+    if https { "HTTPS" } else { r#"<span class="b medium">HTTP · nešifrováno</span>"# }
+}
+
+fn downloads(available: Option<&str>, install: Option<&(String, String)>) -> String {
+    let mut setup = String::new();
+    if let Some((url, pin)) = install {
+        // Only interpolate a plain DNS name or IP and optional port in shell examples.
+        let address = url.strip_prefix("https://").map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)))
+            .unwrap_or("SERVER:8080");
+        let _ = write!(setup, r#"<p>Otisk certifikátu SHA-256 <code>{pin}</code></p>
+            <p>Porovnejte otisk s výpisem instalátoru serveru. Skript si token vyžádá. Při přímé instalaci nahraďte TOKEN hodnotou AO_TOKEN.</p>
+            <pre>.\Install-AOAgent.ps1 -Server https://{address} -Pin {pin}</pre>
+            <pre>.\ao-agent.exe install --server https://{address} --token TOKEN --pin {pin}</pre>"#);
+    }
     let Some(version) = available else {
-        return r#"<p class="muted">Agent ke stažení není k dispozici. Na serveru spusťte <code>bash build.sh update</code>.</p>"#.into();
+        return format!(r#"<p class="muted">Agent ke stažení není k dispozici. Na serveru spusťte <code>bash build.sh update</code>.</p>{setup}"#);
     };
     format!(r#"<details class="downloads"><summary>Stáhnout agenta <code>{}</code></summary>
         <div class="actions"><a class="btn" href="/download/ao-agent.exe">↓ ao-agent.exe</a>
         <a href="/download/Install-AOAgent.ps1">Instalace pro GPO (.ps1)</a>
-        <a href="/download/Uninstall-AOAgent.ps1">Odinstalace pro GPO (.ps1)</a></div></details>"#, esc(version))
+        <a href="/download/Uninstall-AOAgent.ps1">Odinstalace pro GPO (.ps1)</a></div>{setup}</details>"#, esc(version))
 }
 
 fn department(ou: &str, dn: &str) -> String {
@@ -487,14 +502,14 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
     let mut b = format!(r#"<div class="heading"><h1>Stanice</h1>{}</div>{}{panel}"#,
-        agent_notice(c, v), downloads(available));
+        agent_notice(c, v), downloads(available, v.tls_install.as_ref()));
     if v.other_agent && available.is_none() {
         b.push_str(&empty("Bez dostupné verze nelze porovnat agenty. Zrušte filtry pro zobrazení všech stanic."));
         return layout("Stanice", "/hosts", &b);
     }
     let now = v.now;
     let columns = &[
-        ("host", "Stanice", "1"),
+        ("host", "Stanice", "1 COLLATE station"),
         ("ou", "Oddělení/OU", "11"),
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
@@ -507,15 +522,21 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host')),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
-                h.computer_ou,h.computer_dn
+                h.computer_ou,h.computer_dn,h.https,h.station_fingerprint IS NOT NULL,
+                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname)
                FROM hosts h";
-    let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
+    let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?,
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?, r.get::<_, i64>(9)?
         );
+        let channel = transport(r.get(12)?);
+        let mut key = String::new();
+        if !r.get::<_,bool>(13)? { key.push_str(r#"<div><span class="b medium">bez klíče</span></div>"#); }
+        let refused: i64 = r.get(14)?;
+        if refused > 0 { let _ = write!(key, r#"<div class="b high">Odmítnutá hlášení · {refused}</div>"#); }
         let users: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
         let users = users.iter().map(|s| user_link(&s.user)).collect::<Vec<_>>().join(", ");
         let risk = format!("{}{}", if high > 0 { format!("<span class=\"b high\">{high} vys.</span> ") } else { String::new() }, if med > 0 { format!("<span class=\"b medium\">{med} stř.</span>") } else { String::new() });
@@ -526,7 +547,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             None => "",
         };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
-            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div></td>
+            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
             host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
@@ -547,7 +568,7 @@ pub fn users(c: &Connection, v: &View) -> String {
     let columns = &[
         ("user", "Uživatel", "1"),
         ("ou", "Oddělení/OU", "8"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("count", "AI nástrojů", "3"),
         ("tools", "Nástroje", "4"),
         ("risk", "Rizika", "5"),
@@ -560,7 +581,7 @@ pub fn users(c: &Connection, v: &View) -> String {
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
            COALESCE(o.ou,''),COALESCE(o.dn,'')
-         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname) AS hosts FROM matches WHERE user!='' GROUP BY user) u
+         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname ORDER BY hostname COLLATE station) AS hosts FROM matches WHERE user!='' GROUP BY user) u
          LEFT JOIN user_ous o ON o.rowid=(SELECT rowid FROM user_ous WHERE user=u.user ORDER BY last_seen DESC, hostname LIMIT 1)";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
@@ -609,12 +630,12 @@ pub fn web(c: &Connection, v: &View) -> String {
     let panel = v.panel(c);
     let columns = &[
         ("service", "Služba", "1"),
-        ("host", "Stanice", "2"),
+        ("host", "Stanice", "2 COLLATE station"),
         ("days", "Dní s výskytem", "3"),
         ("last", "Naposledy", "4"),
     ];
     let sql = "SELECT service, hostname, COUNT(DISTINCT day), MAX(day) FROM web GROUP BY service, hostname";
-    let table = v.table(c, "web", sql, columns, "1,3 DESC,2", "Žádné odpovídající záznamy.", |r, body| {
+    let table = v.table(c, "web", sql, columns, "1,3 DESC,2 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (svc, h, days, last) = (
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?
@@ -626,17 +647,59 @@ pub fn web(c: &Connection, v: &View) -> String {
     layout("Webové AI", "/web", &b)
 }
 
+fn station_key(c: &Connection, v: &View) -> rusqlite::Result<String> {
+    let h = &v.host;
+    let (fp, bound): (Option<String>,Option<i64>) = c.query_row(
+        "SELECT station_fingerprint,bound_at FROM hosts WHERE hostname=?1", [h],
+        |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut html = String::from(r#"<section class="banner"><h2>Klíč stanice</h2>"#);
+    if let Some(fp) = fp {
+        let short = proto::station::short(&fp);
+        let _ = write!(html, "<p>Otisk <code>{}</code> · svázáno {}</p>", esc(&short), ts(bound.unwrap_or_default()));
+        if v.can_unbind {
+            let _ = write!(html, r#"<details><summary>Zrušit vazbu klíče…</summary>
+                <p>Po zrušení vazby rozhodne první hlášení s klíčem. Nejdřív ověřte, že jde o vaši stanici.</p>
+                <form method="post" action="/host/{}/unbind">
+                <input type="hidden" name="fingerprint" value="{}">
+                <label>Pro potvrzení napište přesně <strong>{}</strong>
+                <input required name="confirm" autocomplete="off" maxlength="63"></label>
+                <button class="danger" type="submit">Zrušit vazbu klíče</button></form></details>"#,
+                enc(h), esc(&short.replace(' ', "")), esc(h));
+        }
+    } else {
+        html.push_str(r#"<p><span class="b medium">bez klíče</span> První hlášení s klíčem vytvoří vazbu.</p>"#);
+    }
+    let total: i64 = c.query_row("SELECT COUNT(*) FROM station_refusals WHERE hostname=?1", [h], |r| r.get(0))?;
+    if total > 0 {
+        let _ = write!(html, r#"<h3>Odmítnutá hlášení · {total}</h3><p>Posledních až 5 pokusů</p><ul>"#);
+        let mut st = c.prepare("SELECT attempted_at,ip,short_fingerprint FROM station_refusals
+            WHERE hostname=?1 ORDER BY id DESC LIMIT 5")?;
+        let mut rows = st.query([h])?;
+        while let Some(row) = rows.next()? {
+            let reason = match row.get::<_,Option<String>>(2)? {
+                Some(short) => format!("pokus o hlášení s cizím klíčem · otisk <code>{}</code>",esc(&short)),
+                None => "pokus o hlášení bez klíče u svázané stanice".into(),
+            };
+            let _ = write!(html, "<li>{} · {} · {reason}</li>", ts(row.get(0)?), esc(&row.get::<_,String>(1)?));
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str("</section>");
+    Ok(html)
+}
+
 pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
     let row = c.query_row(
-        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn FROM hosts WHERE hostname=?1",
+        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn, https FROM hosts WHERE hostname=?1",
         [h],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?,
-                r.get::<_, String>(10)?, r.get::<_, String>(11)?)),
+                r.get::<_, String>(10)?, r.get::<_, String>(11)?, r.get::<_, bool>(12)?)),
     ).ok()?;
-    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn) = row;
+    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn, https) = row;
+    let channel = transport(https);
     let sessions: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
     let profiles: Vec<String> = serde_json::from_str(&profs).unwrap_or_default();
     let errors: Vec<String> = serde_json::from_str(&errs).unwrap_or_default();
@@ -645,12 +708,13 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
          <div><dt>Oddělení/OU</dt><dd>{}</dd></div><div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
          <div><dt>Přihlášeni</dt><dd>{}</dd></div><div><dt>Profily</dt><dd>{}</dd></div>
          <div><dt>Verze agenta</dt><dd>{}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
-         <div><dt>Poslední hlášení</dt><dd>{} ({})</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
+         <div><dt>Poslední hlášení</dt><dd>{} ({}) · {channel}</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
         department(&ou, &dn), esc(&dom), esc(&os), esc(&ip),
         sessions.iter().map(|s| format!("{} <span class=\"muted\">({})</span>", user_link(&s.user), esc(&s.state))).collect::<Vec<_>>().join(", "),
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),
         esc(&ver), ts(first), ts(last), ago(last, now)
     );
+    b.push_str(&station_key(c,v).unwrap_or_else(|_| empty("Stav klíče nelze načíst.")));
     b.push_str(&v.panel(c));
     if !errors.is_empty() {
         let _ = write!(b, "<h2>Upozornění agenta</h2><ul>{}</ul>", errors.iter().map(|e| format!("<li class=\"mono\">{}</li>", esc(e))).collect::<String>());
@@ -695,7 +759,7 @@ pub fn confirm_delete(host: &str, mismatch: bool) -> String {
     let h = esc(host);
     let path = enc(host);
     let body = format!(r#"<section class="confirm"><h1>Smazat data stanice {h}?</h1>
-        <p>Ze serveru trvale odstraníte záznam stanice, inventář, rizika, MCP servery, příkazy, dobu běhu a záznamy DNS. <strong>Tuto akci nelze vrátit.</strong></p>
+        <p>Ze serveru trvale odstraníte záznam stanice, vazbu klíče, odmítnuté pokusy, inventář, rizika, MCP servery, příkazy, dobu běhu a záznamy DNS. <strong>Tuto akci nelze vrátit.</strong></p>
         <p>Agent zůstane nainstalovaný. Při dalším hlášení se stanice znovu objeví bez původní historie. Seznam z AD zůstane zachovaný.</p>
         <form method="post" action="/host/{path}/delete">{error}
         <label>Pro potvrzení napište přesně <strong>{h}</strong>
@@ -771,18 +835,18 @@ fn csv_cell(s: &str) -> String {
 
 pub fn export(c: &Connection, kind: &str) -> Option<String> {
     let sql = match kind {
-        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
+        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname COLLATE station",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
-        "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
+        "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname COLLATE station, user, name",
         "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
             datetime(p.closed_at,'unixepoch','localtime') AS zmizelo,p.closed_at-p.opened_at AS 'trvání v sekundách'
             FROM findings f JOIN finding_states s USING(hostname,user,code,detail)
             JOIN finding_periods p ON p.id=(SELECT MAX(id) FROM finding_periods WHERE decision=s.id)
-            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname",
+            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname COLLATE station",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
-        "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname",
-        "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname",
-        "web" => "SELECT day, hostname, service, domain, samples FROM web ORDER BY day DESC, hostname",
+        "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname COLLATE station",
+        "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
+        "web" => "SELECT day, hostname, service, domain, samples FROM web ORDER BY day DESC, hostname COLLATE station",
         _ => return None,
     };
     let mut st = c.prepare(sql).ok()?;

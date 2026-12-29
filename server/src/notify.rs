@@ -15,6 +15,8 @@ use message::{Message, Risks};
 pub use delivery::{expire, start};
 pub use page::{dashboard, test_message};
 
+const STATION_INTERVAL: i64 = 3600;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channel {
     Telegram, Slack, Discord, Teams, Json,
@@ -71,12 +73,22 @@ fn valid_url(s: &str) -> bool {
         uri.authority().is_some_and(|a| !a.as_str().contains('@')))
 }
 
+pub fn dashboard_url(listen: &str, https: bool, get: impl Fn(&str, &str) -> String) -> String {
+    let scheme = if https { "https" } else { "http" };
+    let address = match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() =>
+            format!("{}:{}", get("AO_DASHBOARD_HOST", "localhost"), addr.port()),
+        _ => listen.to_owned(),
+    };
+    get("AO_DASHBOARD_URL", &format!("{scheme}://{address}"))
+}
+
 impl Config {
-    pub fn from_env(listen: &str) -> std::result::Result<Option<Self>, &'static str> {
-        Self::parse(listen, env)
+    pub fn from_env(listen: &str, https: bool) -> std::result::Result<Option<Self>, &'static str> {
+        Self::parse(listen, https, env)
     }
 
-    fn parse(listen: &str, get: impl Fn(&str, &str) -> String)
+    fn parse(listen: &str, https: bool, get: impl Fn(&str, &str) -> String)
         -> std::result::Result<Option<Self>, &'static str> {
         let mut destinations = Vec::new();
         let token = get("AO_TELEGRAM_BOT_TOKEN", "");
@@ -107,12 +119,7 @@ impl Config {
             destinations.push(Destination { channel, url, chat: String::new() });
         }
         if destinations.is_empty() { return Ok(None); }
-        let address = match listen.parse::<std::net::SocketAddr>() {
-            Ok(addr) if addr.ip().is_unspecified() =>
-                format!("{}:{}", get("AO_DASHBOARD_HOST", "localhost"), addr.port()),
-            _ => listen.to_owned(),
-        };
-        let dashboard = get("AO_DASHBOARD_URL", &format!("http://{address}"));
+        let dashboard = dashboard_url(listen, https, &get);
         if !valid_url(&dashboard) || dashboard.contains(['?', '#', '|', '<', '>', '"']) ||
             (destinations.iter().any(|d| d.channel == Channel::Discord) && dashboard.len() > 1400) ||
             (destinations.iter().any(|d| d.channel == Channel::Telegram) && crate::web::esc(&dashboard).len() > 3000) {
@@ -138,15 +145,63 @@ impl Config {
         Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, detail, digest }))
     }
 
-    fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
-        let payload = serde_json::to_string(&data)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let mut insert = c.prepare("INSERT INTO webhook_queue(hostname,payload,due,channel,created_at) VALUES (?1,?2,?3,?4,?3)")?;
+    pub fn station_refusal(&self, c: &Connection, host: &str, at: i64, missing: bool) -> Result<()> {
+        // A delayed summary must not sit at the head of the channel's FIFO.
+        let visible = self.detail != Detail::Counts;
         for dest in &self.destinations {
-            insert.execute(params![host,payload,at,dest.channel.name()])?;
+            let channel = dest.channel.name();
+            let immediate: bool = c.query_row("INSERT INTO station_key_alerts
+                (hostname,channel,next_at,pending,include_host) VALUES (?1,?2,?3,1,?4)
+                ON CONFLICT(hostname,channel) DO UPDATE SET
+                    pending=pending+1, include_host=?4 AND (pending=0 OR include_host)
+                RETURNING pending=1 AND job IS NULL AND next_at<=?3",
+                params![host,channel,at,visible], |r| r.get(0))?;
+            if immediate {
+                let text = if missing { "pokus o hlášení bez klíče u svázané stanice" }
+                           else { "pokus o hlášení s cizím klíčem" };
+                enqueue_station(c, channel, host, at, Message::StationKey {
+                    at, count: 1, hostname: visible.then(|| host.to_owned()), text: text.into(),
+                })?;
+            }
         }
         Ok(())
     }
+
+    fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
+        for dest in &self.destinations {
+            enqueue_message(c, dest.channel.name(), host, at, &data)?;
+        }
+        Ok(())
+    }
+}
+
+fn enqueue_message(c: &Connection, channel: &str, host: &str, at: i64, message: &Message) -> Result<i64> {
+    let payload = serde_json::to_string(message)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    c.query_row("INSERT INTO webhook_queue(hostname,payload,due,channel,created_at)
+        VALUES (?1,?2,?3,?4,?3) RETURNING id", params![host,payload,at,channel], |r| r.get(0))
+}
+
+// Both callers hold the writer lock and a transaction. The job reference keeps
+// retries from creating another message for this station before delivery.
+fn enqueue_station(c: &Connection, channel: &str, host: &str, at: i64, message: Message) -> Result<()> {
+    let job = enqueue_message(c, channel, host, at, &message)?;
+    c.execute("UPDATE station_key_alerts SET job=?3,pending=0,next_at=?4 WHERE hostname=?1 AND channel=?2",
+        params![host,channel,job,at+STATION_INTERVAL])?;
+    Ok(())
+}
+
+fn flush_station_summary(c: &Connection, channel: &str, at: i64, detail: Detail) -> Result<()> {
+    let due = c.query_row("SELECT hostname,pending,include_host FROM station_key_alerts
+        WHERE channel=?1 AND pending>0 AND job IS NULL AND next_at<=?2 ORDER BY next_at LIMIT 1",
+        params![channel,at], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as usize,r.get::<_,bool>(2)?)))
+        .optional()?;
+    let Some((host,count,visible)) = due else { return Ok(()) };
+    let tx = c.unchecked_transaction()?;
+    let hostname = (visible && detail != Detail::Counts).then(|| host.clone());
+    let text = format!("Další odmítnutá hlášení kvůli klíči stanice od poslední zprávy · {count}");
+    enqueue_station(&tx, channel, &host, at, Message::StationKey { at, count, hostname, text })?;
+    tx.commit()
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

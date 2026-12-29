@@ -37,10 +37,11 @@ fn retry_after(value: &str, now: i64) -> Option<i64> {
 struct Failure {
     reason: String,
     wait: i64,
+    permanent: bool,
 }
 
 impl Failure {
-    fn new(reason: &str) -> Self { Self { reason: reason.into(), wait: 0 } }
+    fn new(reason: &str) -> Self { Self { reason: reason.into(), wait: 0, permanent: false } }
 }
 
 // Never retain callback URLs, response bodies or transport error strings.
@@ -64,10 +65,13 @@ fn post(client: &ureq::Agent, dest: &Destination, body: &serde_json::Value, at: 
                 wait = wait.max(error.parameters.retry_after.into());
             }
         }
-        return Err(Failure { reason: "HTTP 429".into(), wait });
+        return Err(Failure { reason: "HTTP 429".into(), wait, permanent: false });
     }
     if !(200..300).contains(&status) {
-        return Err(Failure::new(&format!("HTTP {status}")));
+        return Err(Failure {
+            reason: format!("HTTP {status}"), wait: 0,
+            permanent: (400..500).contains(&status) && status != 408,
+        });
     }
     if dest.channel == Channel::Telegram {
         #[derive(serde::Deserialize)]
@@ -87,6 +91,7 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
     let at = now / 1000;
     let (id,attempts,part,payload,events,created) = {
         let c = db.blocking_lock();
+        super::flush_station_summary(&c, channel, at, config.detail)?;
         // Inspect the head BEFORE testing due time so a delayed retry cannot be overtaken.
         let head = c.query_row("SELECT id,attempts,part,created_at,due,batch_until IS NOT NULL,
                 COALESCE(next_send_ms,0)
@@ -137,17 +142,24 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
         ON CONFLICT(channel) DO UPDATE SET next_send_ms=?2",
         params![channel,finished_ms+spacing.max(retry_ms)])?;
     match result {
-        Err(Failure { reason, wait }) => {
+        Err(Failure { reason, wait, permanent }) => {
             log(&format!("{channel} · zpráva {id} · pokus {} selhal ({reason}).", attempts+1));
             tx.execute("UPDATE notification_status SET failed_at=?2,error=?3 WHERE channel=?1",
                 params![channel,finished,reason])?;
             let due = (finished_ms+999)/1000 + backoff(attempts).max(wait);
-            tx.execute("UPDATE webhook_queue SET attempts=attempts+1,due=?2 WHERE id=?1",params![id,due])?;
+            tx.execute("UPDATE webhook_queue SET attempts=attempts+1,due=?2,
+                permanent_failures=permanent_failures+?3 WHERE id=?1",params![id,due,permanent])?;
+            if tx.execute("DELETE FROM webhook_queue WHERE id=?1 AND permanent_failures>=3",[id])? == 1 {
+                tx.execute("UPDATE notification_status SET dropped=dropped+1 WHERE channel=?1",[channel])?;
+            }
         }
         Ok(true) => {
-            tx.execute("UPDATE webhook_queue SET part=part+1,attempts=0 WHERE id=?1",[id])?;
+            tx.execute("UPDATE webhook_queue SET part=part+1,attempts=0,permanent_failures=0 WHERE id=?1",[id])?;
         }
         Ok(false) => {
+            // Start the full quiet hour at delivery, even after a long outage.
+            tx.execute("UPDATE station_key_alerts SET next_at=?2 WHERE job=?1",
+                params![id,(finished_ms+999)/1000+super::STATION_INTERVAL])?;
             tx.execute("UPDATE notification_status SET delivered_at=?2 WHERE channel=?1",params![channel,finished])?;
             tx.execute("DELETE FROM webhook_queue WHERE id=?1",[id])?;
         }

@@ -2,6 +2,10 @@
 //!
 //! Configuration (environment, e.g. /etc/ai-observatory/server.env):
 //!   AO_LISTEN          address to bind, default 0.0.0.0:8080
+//!   AO_TLS_CERT        PEM certificate chain (leaf first)
+//!   AO_TLS_KEY         matching PEM key
+//!   AO_LISTEN_HTTP     optional plaintext address for older agents during migration
+//!   AO_REQUIRE_STATION_KEY  reject reports without a station key when set to 1
 //!   AO_DB              SQLite file, default /var/lib/ai-observatory/ao.db
 //!   AO_TOKEN           shared token the agents send (required)
 //!   AO_ADMIN_USER      dashboard login, default admin
@@ -17,6 +21,8 @@ mod risks;
 mod history;
 mod report;
 mod notify;
+mod tls;
+use axum::serve::ListenerExt;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -39,6 +45,8 @@ use proto::{Ack, Report};
 type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
+    require_station_key: bool,
+    tls_install: Option<(String, String)>,
     notifications: Option<notify::Config>,
     db: Database,
     reader: Database,
@@ -87,11 +95,18 @@ fn valid_hostname(h: &str) -> bool {
     !h.is_empty() && h.len() <= 63 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    axum::Extension(https): axum::Extension<bool>, headers: HeaderMap, body: Bytes) -> Response {
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     if auth.strip_prefix("Bearer ") != Some(st.token.as_str()) {
         return ack(StatusCode::UNAUTHORIZED, false, "neplatný token");
     }
+    let mut keys = headers.get_all(proto::station::HEADER).iter();
+    let key = match (keys.next(), keys.next()) {
+        (None, _) => proto::station::presented(None),
+        (Some(value), None) => proto::station::presented(Some(value.to_str().unwrap_or(""))),
+        _ => proto::station::Presented::Malformed,
+    };
     let report: Report = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return ack(StatusCode::BAD_REQUEST, false, &format!("neplatný JSON: {e}")),
@@ -102,20 +117,24 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let at = now();
-        db::ingest_with_notifications(&mut conn, &report, &ip, at, st.notifications.as_ref())
-            .map_err(|e| e.to_string()).map(|fresh| (report, fresh))
+        let context = db::Reception { ip: &ip, now: now(), https, config: st.notifications.as_ref(),
+            key, required: st.require_station_key };
+        db::receive(&mut conn, &report, context).map(|result| (report, result))
     })
     .await;
     match res {
-        Ok(Ok((r, true))) => {
+        Ok(Ok((_, db::Outcome::Malformed))) => ack(StatusCode::BAD_REQUEST, false, "neplatný formát klíče stanice"),
+        Ok(Ok((_, db::Outcome::Required))) => ack(StatusCode::FORBIDDEN, false, "chybí povinný klíč stanice"),
+        Ok(Ok((_, db::Outcome::Refused))) =>
+            (StatusCode::FORBIDDEN, Json(serde_json::json!({"ok":false,"error":"station key mismatch"}))).into_response(),
+        Ok(Ok((r, db::Outcome::Accepted(true)))) => {
             println!(
                 "report {} ({}): {} nástrojů, {} nálezů, {} událostí",
                 r.hostname, addr.ip(), r.installs.len(), r.findings.len(), r.activity.len()
             );
             ack(StatusCode::OK, true, "přijato")
         }
-        Ok(Ok((r, false))) => {
+        Ok(Ok((r, db::Outcome::Accepted(false)))) => {
             // The agent resent a batch whose first delivery arrived; confirm it so the agent drops it.
             println!("report {} ({}): opakovaná dávka {}, události už jsou uložené", r.hostname, addr.ip(), r.report_id);
             ack(StatusCode::OK, true, "přijato, dávka už byla uložena")
@@ -131,7 +150,25 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     }
 }
 
+fn same_origin(headers: &HeaderMap, https: bool) -> bool {
+    if headers.get_all("sec-fetch-site").iter().any(|v| v != "same-origin" && v != "none") {
+        return false;
+    }
+    // Older clients may omit both headers. Reject opaque or malformed origins.
+    headers.get_all(header::ORIGIN).iter().all(|value| {
+        let Some(origin) = value.to_str().ok().and_then(|v| v.parse::<axum::http::Uri>().ok()) else {
+            return false;
+        };
+        origin.scheme_str() == Some(if https { "https" } else { "http" })
+            && origin.path() == "/" && origin.query().is_none()
+            && origin.authority().is_some_and(|a| headers.get(header::HOST).is_some_and(|h| h == a.as_str()))
+    })
+}
+
 async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    if req.method() == axum::http::Method::POST && !same_origin(req.headers(), st.tls_install.is_some()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if st.admin_password.is_empty() {
         return next.run(req).await;
     }
@@ -189,9 +226,6 @@ async fn p_coverage(State(st): State<Shared>, Query(q): Query<filters::Query>) -
 }
 
 async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    if headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let computers = match coverage::file(kind, &body).and_then(coverage::parse) {
         Ok(list) => list,
@@ -211,15 +245,19 @@ async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: B
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
+    let install = st.tls_install.clone();
     page(&st, move |c| {
         let mut v = View::new(c, &q, "/hosts", now());
+        v.tls_install = install;
         v.available_agent = available;
         web::hosts(c, &v)
     }).await
 }
 async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query<filters::Query>) -> Response {
+    let can_unbind = !st.admin_password.is_empty();
     read_dashboard(&st, move |c| {
         let mut view = View::new(c, &q, "/host", now());
+        view.can_unbind = can_unbind;
         view.host = h;
         match web::host(c, &view) {
             Some(html) => Html(html).into_response(),
@@ -227,6 +265,24 @@ async fn p_host(State(st): State<Shared>, Path(h): Path<String>, Query(q): Query
         }
     }).await
 }
+async fn p_unbind(State(st): State<Shared>, Path(h): Path<String>, Form(form): Form<filters::Query>) -> Response {
+    if st.admin_password.is_empty() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !valid_hostname(&h) || form.get("confirm").map(|s| s.trim()) != Some(h.as_str()) {
+        return (StatusCode::BAD_REQUEST, "Název stanice nesouhlasí. Vazba zůstala zachována.").into_response();
+    }
+    let c = st.db.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let expected = form.get("fingerprint").map(String::as_str).unwrap_or("");
+        match db::unbind(&c, &h, expected) {
+            Ok(true) => Redirect::to(&format!("/host/{h}")).into_response(),
+            Ok(false) => (StatusCode::CONFLICT, "Vazba již neodpovídá. Obnovte detail stanice.").into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn p_host_confirm(State(st): State<Shared>, Path(h): Path<String>) -> Response {
     read_dashboard(&st, move |c| {
         if db::host_exists(c, &h) {
@@ -338,6 +394,7 @@ fn connections(path: &str) -> rusqlite::Result<(Database, Database)> {
     let reader = match writer.path() {
         Some(file) if !file.is_empty() => {
             let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db::register_order(&c)?;
             Some(Arc::new(Mutex::new(c)))
         }
         _ => None,
@@ -373,6 +430,12 @@ async fn main() {
         eprintln!("Nastavte AO_ADMIN_PASSWORD (nebo AO_NO_AUTH=1 pro test bez přihlášení).");
         std::process::exit(2);
     }
+    let http = env("AO_LISTEN_HTTP", "");
+    let identity = tls::load(&env("AO_TLS_CERT", ""), &env("AO_TLS_KEY", ""), &http)
+        .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    let tls_install = identity.as_ref().map(|id| (notify::dashboard_url(&listen, true, env), id.pin.clone()));
+    let listener = bind(&listen).await;
+    let legacy = if http.is_empty() { None } else { Some(bind(&http).await) };
     let (db, reader) = match connections(&db_path) {
         Ok(c) => c,
         Err(e) => {
@@ -381,11 +444,15 @@ async fn main() {
         }
     };
     maintain(&mut *db.lock().await, now(), retention_days);
-    let notifications = notify::Config::from_env(&listen).unwrap_or_else(|e| {
+    let notifications = notify::Config::from_env(&listen, identity.is_some()).unwrap_or_else(|e| {
         eprintln!("Upozornění vypnuta. {e}");
         None
     });
-    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
+    let require_station_key = match env("AO_REQUIRE_STATION_KEY", "0").as_str() {
+        "0" => false, "1" => true,
+        _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
+    };
+    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -404,35 +471,68 @@ async fn main() {
         });
     }
 
-    let app = Router::new()
-        .route("/api/v1/report", post(ingest))
-        .route("/health", get(health))
-        .merge(dashboard(state.clone()))
-        .layer(DefaultBodyLimit::max(16 << 20))
-        .with_state(state.clone());
-
-    let listener = match tokio::net::TcpListener::bind(&listen).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Nelze naslouchat na {listen}: {e}");
-            std::process::exit(1);
-        }
-    };
     if let Some(config) = &state.notifications {
         notify::start(state.db.clone(), config.clone());
     }
-    println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", proto::version());
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let shutdown = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
-        tokio::select! { _ = shutdown => {}, _ = term.recv() => {} }
-    };
-    if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await {
-        eprintln!("server: {e}");
+    let scheme = if identity.is_some() { "https" } else { "http" };
+    println!("AI Observatory server {} naslouchá na {scheme}://{listen} (databáze {db_path})", proto::version());
+    if legacy.is_some() {
+        eprintln!("Přechodný port http://{http} pro agenty je nešifrovaný.");
     }
+    if let Err(e) = serve(state, listener, identity, legacy, shutdown()).await {
+        eprintln!("server: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn bind(address: &str) -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind(address).await.unwrap_or_else(|e| {
+        eprintln!("Nelze naslouchat na {address}: {e}");
+        std::process::exit(1)
+    })
+}
+
+async fn shutdown() {
+    let ctrl = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        tokio::select! { _ = ctrl => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl.await;
+}
+
+fn routes(state: Shared, https: bool, admin: bool) -> Router {
+    let api = Router::new()
+        .route("/api/v1/report", post(ingest))
+        .route("/health", get(health))
+        .layer(axum::Extension(https));
+    let app = if admin { api.merge(dashboard(state.clone())) } else { api };
+    app.layer(DefaultBodyLimit::max(16 << 20)).with_state(state)
+}
+
+async fn serve(state: Shared, listener: tokio::net::TcpListener, identity: Option<tls::Identity>,
+    legacy: Option<tokio::net::TcpListener>, stop: impl std::future::Future<Output=()> + Send + 'static)
+    -> std::io::Result<()> {
+    let app = routes(state.clone(), identity.is_some(), true)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let Some(identity) = identity else {
+        return axum::serve(listener, app).with_graceful_shutdown(stop).await;
+    };
+    let socket = tls::Https::new(listener, identity).tap_io(|tls| {
+        let _ = tls.get_ref().0.set_nodelay(true);
+    });
+    let secure = axum::serve(socket, app);
+    let Some(http) = legacy else {
+        return secure.with_graceful_shutdown(stop).await;
+    };
+    let api = routes(state, false, false).into_make_service_with_connect_info::<SocketAddr>();
+    let (signal, mut rx) = tokio::sync::watch::channel(());
+    let https = secure.with_graceful_shutdown(async move { stop.await; drop(signal); });
+    let http = axum::serve(http, api).with_graceful_shutdown(async move { let _ = rx.changed().await; });
+    tokio::try_join!(async { https.await }, async { http.await })?;
+    Ok(())
 }
 
 fn dashboard(state: Shared) -> Router<Shared> {
@@ -445,6 +545,7 @@ fn dashboard(state: Shared) -> Router<Shared> {
         .route("/coverage", get(p_coverage))
         .route("/coverage/import", post(p_coverage_import).layer(DefaultBodyLimit::max(coverage::MAX_UPLOAD)))
         .route("/host/{h}", get(p_host))
+        .route("/host/{h}/unbind", post(p_unbind))
         .route("/host/{h}/delete", get(p_host_confirm).post(p_host_delete))
         .route("/users", get(p_users))
         .route("/user", get(p_user))
@@ -488,6 +589,24 @@ mod tests {
             web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3 }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stations_sort_before_paging_and_inside_user_lists() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        for n in (1..=30).rev() {
+            r.hostname = format!("LAB{n}");
+            db::ingest(&mut c,&r,"127.0.0.1",now()).unwrap();
+        }
+        for page in [web::hosts(&c,&filtered(&c,"/hosts")), web::users(&c,&filtered(&c,"/users")),
+            web::findings(&c,&filtered(&c,"/findings?sort=host")), web::export(&c,"hosts").unwrap()] {
+            assert!(page.find("LAB2").unwrap() < page.find("LAB10").unwrap());
+        }
+        let desc = web::hosts(&c,&filtered(&c,"/hosts?sort=host&dir=desc"));
+        assert!(desc.find("LAB30").unwrap() < desc.find("LAB9").unwrap());
+        assert!(!desc.contains(">LAB2<"));
+        assert!(db::host_order("X02A9","X2A10").is_lt());
     }
 
     #[test]
@@ -685,7 +804,8 @@ mod tests {
         let overview = web::overview(&c,&filtered(&c,"/"));
         assert!(overview.contains("Vysoká rizika na 0 stanicích") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
         let report = report::page(&c,t+1,"").unwrap();
-        assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
+        assert!(report.contains("Codex: plný přístup k systému a nikdy se neptá <b>× 1"));
+        assert!(!report.contains("codex.yolo") && !report.contains("=Policy"));
         assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert!(web::export(&c,"findings").unwrap().contains("\"'=Policy"));
@@ -1283,9 +1403,11 @@ mod migrations {
 mod downloads {
     use super::*;
 
-    fn state(dir: &std::path::Path, path: &str) -> Shared {
+    pub(super) fn state(dir: &std::path::Path, path: &str) -> Shared {
         let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
+            require_station_key: false,
+            tls_install: None,
             notifications: None,
             db, reader,
             token: "t".repeat(16),
@@ -1315,7 +1437,7 @@ mod downloads {
         ready.await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, format!("Bearer {}", st.token).parse().unwrap());
-        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), headers,
+        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), axum::Extension(false), headers,
             Bytes::from_static(br#"{"hostname":"LAB01"}"#));
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

@@ -66,6 +66,15 @@ pub(super) enum Message {
         #[serde(default)]
         risks: Vec<Risk>,
     },
+    #[serde(rename = "station_key")]
+    StationKey {
+        at: i64,
+        #[serde(default = "one")]
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        text: String,
+    },
     Test { at: i64, text: String },
 }
 
@@ -97,6 +106,8 @@ impl Message {
         let station_count = stations.len();
         let mut hosts = Vec::new();
         let mut names = BTreeSet::new();
+        let mut visible: Vec<_> = visible.into_iter().collect();
+        visible.sort_by(|a,b| crate::db::host_order(&a.0,&b.0));
         for (host,users) in visible.into_iter().take(10) {
             hosts.push(host);
             names.extend(users);
@@ -127,6 +138,14 @@ impl Message {
                 url.push_str("/findings");
             }
         }
+        if let Self::StationKey { hostname, .. } = &mut self {
+            if config.detail == Detail::Counts { *hostname = None; }
+            if let Some(host) = hostname {
+                url.push_str(&format!("/host/{}",crate::web::enc(host)));
+            } else {
+                url.push_str("/hosts");
+            }
+        }
         let channel = dest.channel;
         if channel == Channel::Json {
             let mut value = json!(self);
@@ -151,6 +170,10 @@ impl Message {
                 ("Denní souhrn AI Observatory",
                  format!("Nové a znovu otevřené {opened} · vyřešené {resolved} · z toho krátkodobé {short_lived}\n\nStanice bez hlášení déle než 24 h · {stale_hosts}\n\nZ AD dosud bez hlášení · {missing_hosts}"),
                  risks, Vec::new()),
+            Self::StationKey { hostname, text, .. } => {
+                let body = match hostname { Some(h) => format!("{h} · {text}"), None => text };
+                ("Hlášení odmítnuto", body, Vec::new(), Vec::new())
+            }
             Self::Test { text, .. } => ("AI Observatory", text, Vec::new(), Vec::new()),
         };
         let limit = match channel {

@@ -84,6 +84,8 @@ pub struct View {
     pub host: String,
     pub account: String,
     pub id: String,
+    pub can_unbind: bool,
+    pub tls_install: Option<(String, String)>,
     pub available_agent: Option<String>,
     pub other_agent: bool,
     days: i64,
@@ -120,6 +122,8 @@ impl View {
         ).unwrap_or(false);
         let text = get("q");
         Self {
+            can_unbind: false,
+            tls_install: None,
             available_agent: None,
             other_agent: path == "/hosts" && get("agent") == "other",
             now, days, since, day, overview: path == "/", path: path.into(), host: String::new(), id: String::new(),

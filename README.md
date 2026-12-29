@@ -3,9 +3,9 @@
 Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s jakými oprávněními**. Hlavním cílem je odhalit nebezpečné nastavení AI agentů, třeba když uživatel povolí agentovi spouštět příkazy bez ptaní, připojí MCP server se shellem nebo agent začne skenovat síť.
 
 - **Agent pro Windows** (`ao-agent.exe`, 2,4 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
-- **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP API, databázi SQLite a českou webovou nástěnku.
+- **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP/HTTPS API, databázi SQLite a českou webovou nástěnku.
 
-> Jde o výzkumný prototyp. Výchozí spojení je zatím **nešifrované HTTP** se sdíleným tokenem. Agent už umí `https://` s ověřením otisku certifikátu serveru a posílá vlastní klíč stanice (viz [Zabezpečení spojení](#zabezpečení-spojení-tls-a-klíč-stanice)). Server zatím HTTPS ani vazbu klíče na stanici nemá, ty přijdou v serverové části. Řízení přístupu k nástěnce přijde v další fázi.
+> Nová instalace serveru používá **HTTPS**. Agent ověřuje certifikát podle otisku `--pin`. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token, případný klíč stanice a hlášení nešifrovaně. Nové agenty nastavte rovnou na HTTPS.
 
 ## Co agent zjišťuje
 
@@ -60,9 +60,26 @@ tar xzf ai-observatory-server-debian.tar.gz
 sudo bash debian/install.sh
 ```
 
-Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai-observatory/server.env` najdete přihlášení do nástěnky (`AO_ADMIN_USER`, `AO_ADMIN_PASSWORD`) a token pro agenty (`AO_TOKEN`). Nástěnku otevřete na `http://SERVER:8080/`. Nahraďte `SERVER` názvem nebo IP adresou serveru. Instalátor nemění firewall. Port zpřístupněte jen v testovací síti.
+Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai-observatory/server.env` najdete přihlášení do nástěnky (`AO_ADMIN_USER`, `AO_ADMIN_PASSWORD`) a token pro agenty (`AO_TOKEN`). Nástěnku otevřete na `https://SERVER:8080/`. Nahraďte `SERVER` názvem nebo IP adresou serveru. Instalátor nemění firewall. Port zpřístupněte jen v testovací síti.
 
 Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
+
+#### HTTPS a přechod ze starších verzí
+
+Pro instalaci z balíčku potřebujete OpenSSL. Při prvním spuštění instalátor vygeneruje certifikát s vlastním podpisem na 3 650 dní. Do SAN zahrne jméno serveru, dostupné plné jméno, IP adresy a místní smyčku. Zobrazí SHA-256 otisk certifikátu pro `--pin`. Před přihlášením ověřte v prohlížeči otisk proti výpisu na serveru. Aktualizace původní dvojici souborů zachová. Klíč musí být čitelný pro službu, chraňte ho stejně jako konfiguraci.
+
+Při aktualizaci starší instalace HTTP zůstane původní konfigurace aktivní. Instalátor připraví dvojici souborů. Pro přechod ponechte starým agentům původní port a přesuňte nástěnku na HTTPS. Například v `/etc/ai-observatory/server.env` nastavte
+
+```ini
+AO_LISTEN=0.0.0.0:8443
+AO_TLS_CERT=/etc/ai-observatory/server.crt
+AO_TLS_KEY=/etc/ai-observatory/server.key
+AO_LISTEN_HTTP=0.0.0.0:8080
+```
+
+Po restartu služby je nástěnka v tomto příkladu na `https://SERVER:8443/`. Pokud používáte `AO_DASHBOARD_URL`, změňte i tu. Port HTTP zpřístupňuje jen hlášení a `/health`. V seznamu stanic a v detailu ukazuje štítek **nešifrováno** poslední hlášení přijaté přes HTTP. Po převodu stanic odstraňte `AO_LISTEN_HTTP` a restartujte službu.
+
+Server přijímá řetězec certifikátů PEM s certifikátem serveru na prvním místě a odpovídající nešifrovaný privátní klíč PEM. Samotné `AO_LISTEN` bez obou cest zachovává režim HTTP. Neúplná konfigurace, nečitelná dvojice nebo neshoda klíče zastaví start. Po výměně certifikátu aktualizujte otisk na stanicích. V nástěnce jej najdete u stažení agenta na stránce **Stanice**.
 
 #### Volitelná upozornění ze serveru
 
@@ -79,7 +96,7 @@ AO_NOTIFY_DETAIL=hosts
 AO_NOTIFY_BATCH=60
 AO_WEBHOOK_MIN=high
 # AO_DAILY_DIGEST=08:00
-# AO_DASHBOARD_URL=http://SERVER:8080
+# AO_DASHBOARD_URL=https://SERVER:8080
 ```
 
 Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
@@ -90,29 +107,30 @@ Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
 | Slack | V aplikaci Slack aktivujte [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/), zvolte **Add New Webhook to Workspace**, vyberte kanál a adresu vložte do `AO_SLACK_WEBHOOK_URL`. |
 | Discord | V nastavení serveru otevřete [Integrace a webhooky](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks), vytvořte webhook pro vybraný kanál a zkopírujte jeho URL do `AO_DISCORD_WEBHOOK_URL`. |
 | Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez dalšího přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
-| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
+| Obecný JSON | Do `AO_WEBHOOK_URL` zadejte adresu příjemce pro POST typu `findings`, `digest`, `station_key` nebo `test`. Pro WhatsApp použijte vlastní bránu, která spravuje přístup k WhatsApp Business API a šablony zpráv. Server tyto účty a šablony nespravuje. |
 
-Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a počet zpráv zahozených po 24 hodinách. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
+Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevřete **Upozornění** a stiskněte **Odeslat zkušební zprávu**. Po obnovení stránky uvidíte pro každý kanál počet zpráv ve frontě, poslední doručení, poslední chybu a celkový počet zahozených zpráv. Test vyžaduje přihlášení a odešle na všechny zapnuté kanály zprávu bez údajů o stanicích a uživatelích.
 
 - **Slučování zpráv** nastavíte v sekundách přes `AO_NOTIFY_BATCH`. První nový nebo znovu otevřený nález spustí v každém kanálu okno dlouhé standardně 60 sekund. Další nálezy okno neprodlužují. Po jeho konci odejde společná zpráva. Hodnota `0` vypíná slučování mezi hlášeními. Rozpracované okno přežije restart včetně původního času uzavření.
 - **Závažnost** vybírá `AO_WEBHOOK_MIN` s možnostmi `info`, `low`, `medium` a výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se vynechávají. Zpráva ukazuje počet stanic a počty nálezů podle závažnosti. Druhy rizik řadí podle počtu různých stanic. U každého uvádí název z katalogu (u neznámého kód) a nejvyšší zjištěnou závažnost.
 - **Podrobnosti** určuje `AO_NOTIFY_DETAIL` pro všechny kanály. Volba `counts` zachová přehled rizik a odkaz na Rizika bez jmen stanic a uživatelů. Výchozí `hosts` přidá až deset stanic a počet dalších. Při jediné stanici vede odkaz přímo na její detail. `users` přidá i uživatele uvedených stanic. Nikdy se neposílají obsahy nastavení, detaily nálezů, příkazy ani poznámky. Adresu nástěnky lze změnit přes `AO_DASHBOARD_URL`, jinak vychází z `AO_LISTEN` a při naslouchání na všech rozhraních ze jména serveru v systemd.
 - **Denní souhrn** zapíná `AO_DAILY_DIGEST` ve tvaru `HH:MM` podle místního času serveru. Obsahuje přehled druhů rizik a součty od minulého souhrnu (poprvé za 24 h) bez jmen stanic a uživatelů. Zahrnuje nové, znovu otevřené, vyřešené a krátkodobé nálezy od nízké závažnosti a počty stanic bez hlášení déle než 24 hodin i počítačů z AD, které se dosud neohlásily.
 - **Doručování** zachovává v každém kanálu pořadí zpráv. Zdržení jednoho kanálu neblokuje ostatní. Telegram dostane nejvýše jednu zprávu za 3 sekundy, ostatní nejvýše jednu za sekundu. To platí i pro části dlouhých zpráv. Při změně adresy kanálu se čekající zprávy doručí na novou adresu. Zpřísnění úrovně podrobností platí i pro zprávy ve frontě.
-- **Při výpadku** se po neúspěšném pokusu čeká postupně 5 sekund, 30 sekund, 2 minuty, 10 minut, 30 minut a dále vždy hodinu. Časový limit požadavku je 5 sekund. U HTTP 429 se čekání prodlouží podle [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) nebo [parameters.retry_after](https://core.telegram.org/bots/api#responseparameters) Telegramu. Po 24 hodinách od zařazení (u skupiny od první události) zpráva propadne a server ji započítá mezi zahozené.
+- **Při výpadku** se po neúspěšném pokusu čeká postupně 5 sekund, 30 sekund, 2 minuty, 10 minut, 30 minut a dále vždy hodinu. Časový limit požadavku je 5 sekund. U HTTP 429 se čekání prodlouží podle [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) nebo [parameters.retry_after](https://core.telegram.org/bots/api#responseparameters) Telegramu. Po třetí trvalé chybě HTTP 4xx (kromě 408 a 429) server zprávu zahodí, zvýší počítadlo a pokračuje další zprávou. Po 24 hodinách od zařazení (u skupiny od první události) zpráva propadne a server ji započítá mezi zahozené.
 - **Přechod z verze databáze 9** zachová čekající zprávy i jejich termíny opakování. Starší zprávy neobsahují kódy rizik, proto se názvy zobrazí až u nově zařazených zpráv.
 - **Přechod z verze databáze 8** vyžaduje u Teams přesun adresy do `AO_TEAMS_WEBHOOK_URL`. Proměnná `AO_WEBHOOK_URL` nyní vždy znamená obecný JSON. Starší zprávy bez určeného kanálu mohou obsahovat uživatele, proto se při migraci 9 ponechají do konce retence bez odeslání.
 
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
-V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte na výzvu.
+Na stránce **Stanice** stáhněte agenta a instalační skript do stejné složky. V PowerShellu jako správce použijte adresu serveru a ověřený otisk. Skript si vyžádá token. Pro přechodné nastavení výše platí příkaz
 
 ```powershell
-.\build.ps1 Install -Server http://SERVER:8080
-& "$env:ProgramFiles\AIObservatory\ao-agent.exe" status
+.\Install-AOAgent.ps1 -Server https://SERVER:8443 -Pin OTISK_SHA256
 ```
 
-Pokud už máte `release/ai-observatory-agent-windows.zip`, rozbalte ho a v jeho složce spusťte `.\Install-AOAgent.ps1 -Server http://SERVER:8080`. Tato varianta nevyžaduje kompilátor. Ve složce s binárkou můžete po konfiguraci služby použít také:
+Pro čerstvou instalaci změňte v příkazu port na `8080`. Pokud máte balíček `release/ai-observatory-agent-windows.zip`, rozbalte ho a spusťte stejný příkaz v jeho složce. Kompilátor nepotřebujete. Ze zdrojů nejdřív spusťte `.\build.ps1 Agent` a přejděte do `release/windows`. Zkratka `.\build.ps1 Install` zatím podporuje jen HTTP.
+
+Stav služby ověříte příkazem `& "$env:ProgramFiles\AIObservatory\ao-agent.exe" status`. Ve složce s binárkou můžete po konfiguraci služby použít také
 
 ```powershell
 .\ao-agent.exe scan    # vypíše souhrn hlášení včetně OU bez odeslání (--json celé hlášení)
@@ -134,10 +152,12 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 
 ### Zabezpečení spojení (TLS a klíč stanice)
 
-**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server si má při prvním hlášení stanice uložit otisk klíče (vazba) a další hlášení téže stanice s jiným klíčem nebo bez klíče odmítnout, dokud správce vazbu nezruší. Tuto část server v tomto vydání zatím nemá, hlavičku ignoruje.
+**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server nejdřív ověří sdílený token. Při prvním přijatém hlášení s klíčem uloží ke jménu stanice jen otisk SHA-256 klíče a čas vazby. Zkrácený otisk v detailu porovnejte s výpisem `ao-agent status`. Při prvním kontaktu rozhoduje první přijatý klíč, proto před nasazením chraňte přístup k serveru a sdílenému tokenu.
 
-- **Starší agent bez klíče** se bude přijímat jen u stanice, která vazbu ještě nemá, a na nástěnce dostane štítek „bez klíče“. U stanice s vazbou se hlášení bez klíče odmítne, jinak by šlo ochranu obejít pouhým vynecháním hlavičky. Návrat ke starší verzi agenta (např. starší `ao-agent.exe` ve sdílené složce GPO) proto u svázaných stanic vyžaduje zrušit vazbu na serveru.
-
+- **Starý agent** může posílat bez klíče, dokud stanice nemá vazbu. V seznamu stanic i detailu má štítek „bez klíče“. Po přechodu všech stanic nastavte v `server.env` volbu `AO_REQUIRE_STATION_KEY=1` a restartujte službu. Pak i první hlášení bez klíče skončí chybou 403.
+- **Návrat ke starší verzi agenta** (např. starší `ao-agent.exe` ve sdílené složce GPO) posílá hlášení bez klíče. U svázané stanice ho server odmítne, je proto potřeba nejdřív zrušit vazbu.
+- **Odmítnuté hlášení** u svázané stanice s jiným nebo chybějícím klíčem vrátí 403. Stav stanice ani události se nezmění. V detailu uvidíte počet a posledních pět pokusů s časem, IP a případným zkráceným otiskem. Platí retence `AO_RETENTION_DAYS`. Server zaznamená každý pokus. První odmítnutí za stanici oznámí hned. Další pokusy shrne nejvýš jednou za hodinu pro každý kanál. Po deseti odmítnutích tak přijde první upozornění a po hodině souhrn zbývajících devíti, i když už další pokus nepřijde. Počítadlo přežije restart. Upozornění `station_key` obsahuje počet pokusů (`count`) bez IP a otisku, v režimu `counts` i bez jména. Neplatný formát klíče vrací 400, neplatný sdílený token 401.
+- **Zrušení vazby** vyžaduje přihlášení. V detailu stanice rozbalte **Zrušit vazbu klíče**, napište jméno stanice a potvrďte. Historie zůstane zachovaná. Další přijaté hlášení s klíčem vytvoří novou vazbu. Úplné smazání stanice odstraní i vazbu a odmítnuté pokusy.
 - **Opakovaná instalace** (GPO skript při každém startu, hodinová úloha, `ao-agent install` přes starou verzi) klíč nemění.
 - **Odinstalace** (`ao-agent uninstall` i s `--purge`, `Uninstall-AOAgent.ps1`) klíč smaže. Po nové instalaci má stanice nový klíč, proto je potřeba na serveru zrušit její starou vazbu, jinak server hlášení odmítne. Totéž platí po reinstalaci Windows nebo obnovení stanice z image.
 - Neplatnou hodnotu `Key` (ruční úprava) agent nahradí novým klíčem. I pak je potřeba vazbu zrušit.
@@ -150,7 +170,7 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 # Otisk z certifikátu (PowerShell), na Debianu: openssl x509 -in cert.pem -noout -fingerprint -sha256
 (New-Object Security.Cryptography.X509Certificates.X509Certificate2 .\server.crt).GetCertHashString('SHA256')
 # Jedna stanice (jako správce), oddělovače : jsou povolené
-.\ao-agent.exe install --server https://SERVER:8443 --pin 3F2A9C1B...
+.\ao-agent.exe install --server https://SERVER:8443 --token TOKEN --pin 3F2A9C1B...
 # Nebo instalační skript (ručně i v GPO)
 .\Install-AOAgent.ps1 -Server https://SERVER:8443 -Pin 3F2A9C1B...
 ```
@@ -176,13 +196,15 @@ Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích otevře počítače, k
 - **Testovací stanice:** stáhněte `ao-agent.exe` z nástěnky a jako správce spusťte `.\ao-agent.exe install`. Služba se zastaví, exe se vymění a služba se znovu spustí. Konfigurace zůstane v registru.
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí.
 
-Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `http://SERVER:8080/health`.
+Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `https://SERVER:8080/health` při nové instalaci.
 
 Databáze se při spuštění nového serveru sama převede na nové schéma (číslované migrace). Starší server novější databázi odmítne otevřít, místo aby ji poškodil.
 
 ## Nástěnka
 
 **Přehled** · **Stanice** · **Pokrytí** · **Uživatelé** · **Nástroje** · **Rizika** · **Katalog rizik** · **Report pro vedení** · **Upozornění** · **Příkazy agentů** · **MCP servery** · **Webové AI** · export do CSV (pro Excel, oddělovač `;`).
+
+V tabulkách i upozorněních se stanice řadí přirozeně (LAB2 před LAB10). Report uvádí u zmírněných rizik názvy z katalogu. Všechny formuláře POST v nástěnce odmítají cizí původ podle hlaviček `Sec-Fetch-Site` a `Origin`, pokud je klient posílá.
 
 Na **Přehledu** najdete hned pod souhrnnými počty riziková nastavení a poslední příkazy s názvy stanic. Kliknutím na počet vysokých rizik, vysoce rizikových příkazů nebo zmírněných nálezů otevřete odpovídající seznam. Tabulky na Přehledu ukazují vždy pět řádků na stránku. Dlouhý příkaz lze rozbalit. Výchozí filtry jsou sbalené, po změně zůstanou viditelné.
 
@@ -213,6 +235,7 @@ Pro smazání historie otevřete detail stanice a dole vyberte **Smazat data sta
 - **Oddělení/OU** ve Stanicích patří počítači, v Uživatelích se bere z nejnovějšího záznamu účtu napříč stanicemi. Celé DN najdete po najetí na OU a v CSV ve Stanicích. Export OU uživatelů zahrnuje i dřívější účty ze stavu GPO. Přítomnost účtu nedokládá používání AI.
 - **Okamžité hlášení změn** sleduje složky s nastavením v profilech a firemní politiky v `C:\Program Files`, `C:\ProgramData` a `HKLM\SOFTWARE\Policies`. Nastavení, které existovalo kratší dobu než ~2 s, se může minout. Při mnoha změnách po sobě se spojí do jednoho hlášení za 30 s a mezistavy se nemusí odeslat. Nastavení v projektových složkách (`.claude` v projektu), politiky uživatele (HKCU) a síťové disky se hlídají jen při pravidelném skenu: sledování by bránilo přejmenování projektové složky a odhlášení uživatele.
 - Nevidí přenosné aplikace mimo známé cesty, WSL ani soukromá zařízení.
+- **Codex v rozšíření editoru** (VS Code, Cursor, Windsurf) se zatím hlásí jako OpenAI Codex CLI, protože rozšíření spouští vlastní `codex.exe`. Příkazy, které spustí, se zachytí, nesedí jen název nástroje.
 - Přiřazení k uživateli je podle profilu a relace. Na sdílených stanicích se procesy přiřazují relaci, ve které běží.
 - **Právně:** hostname a uživatel jsou osobní údaje. Před ostrým provozem informujte zaměstnance (GDPR, § 316 zákoníku práce). Agent nečte obsah promptů, souborů ani historii prohlížeče.
 
@@ -235,16 +258,20 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 182 testů prošlo (92 agent, 7 protokol, 83 server) |
-| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení jen pro server z `ServerUrl`, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. Vazbu klíče na serveru zatím server nemá |
-| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív, otisk jiného typu než REG_SZ ověření nevypne | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Proti skutečnému serveru **zatím neověřeno** (server HTTPS zatím nemá) |
-| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, HTTP 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
-| Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
-| Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 191 testů prošlo (92 agent, 7 protokol, 92 server) |
+| HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu zatím neověřena. |
+| Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Ve VM doručena zkušební zpráva i upozornění na nový nález do Telegramu, odkaz na nástěnku funguje po nastavení `AO_DASHBOARD_URL` na IP nebo plné jméno serveru. Slack, Discord, Teams a obecný webhook proti skutečné službě zatím neověřeny |
+| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení jen pro server z `ServerUrl`, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. |
+| Vazba na serveru | Na 127.0.0.1 ověřena první vazba, odmítnutí cizího a chybějícího klíče, hodinové souhrny po restartu i při zpožděném doručení, rušení vazby, starší agent, povinný klíč a návrat změn při chybě zápisu. |
+| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív, otisk jiného typu než REG_SZ ověření nevypne | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Spojení služby na stanici s nasazeným serverem **zatím neověřeno** |
+| Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM ověřeno: zapnutí i vypnutí rizikového nastavení Claude Code odešlo hlášení do 2 s, na nástěnce vyřešený krátkodobý nález |
+| Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | před zavedením TLS ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |
-| ETW jádra s příkazovým řádkem i u velmi krátkých příkazů | běží ve VM (`ao-agent status`), zachycené příkazy zatím nezkontrolovány |
+| ETW jádra s příkazovým řádkem i u velmi krátkých příkazů | ověřeno ve VM: `arp -a` a `ping` spuštěné Codex Desktop zachyceny s celým příkazovým řádkem, příkazy zadané ručně uživatelem se nezobrazí |
 | Neodeslané události přežijí restart služby a odešlou se znovu se stejným ID | ověřeno ve VM, že server je započítá jen jednou, ověřují testy |
 | OU stanice a uživatele | ověřeno ručním `scan` na stanici v doméně, jako služba zatím ne |
 | Výkon nástěnky na 300 stanicích | změřeno na syntetických datech |
-| Nasazení a aktualizace přes GPO (naplánovaná úloha), druhá stanice, účinek doporučených politik Claude Code a Codexu | **zatím neověřeno** |
+| Firemní politiky Claude Code (`HKLM\SOFTWARE\Policies\ClaudeCode`) a Codexu (`requirements.toml`) | ověřeno ve VM: agent politiku rozpozná, rizikové nastavení uživatele označí jako zmírněné a nástěnka ukáže původní závažnost. Odmítnutí režimu bez potvrzování samotným Claude Code zatím neověřeno |
+| Politiky AI v prohlížečích (Copilot v Edge, Gemini v Chrome) | ověřeno ve VM: politika počítače, politika přihlášeného uživatele čtená agentem pod SYSTEM a přednost politiky počítače před uživatelem, shoda s `edge://policy` |
+| Nasazení a aktualizace přes GPO (naplánovaná úloha), druhá stanice | **zatím neověřeno** |
