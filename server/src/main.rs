@@ -798,10 +798,8 @@ mod tests {
 
     #[test]
     fn policy_columns_preserve_legacy_records_and_clear_on_unmitigated_reports() {
-        let mut c = Connection::open_in_memory().unwrap();
-        for sql in &db::MIGRATIONS[..5] { c.execute_batch(sql).unwrap(); }
-        c.execute_batch("PRAGMA user_version=5;
-            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
+        let mut c = crate::test_support::schema(5);
+        c.execute_batch("INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
             VALUES ('OLD','one','x','A',3,'X',10,20)").unwrap();
         db::migrate(&mut c).unwrap();
         assert_eq!(c.query_row("SELECT count(*) FROM findings WHERE mitigated_by='' AND raw_severity IS NULL",
@@ -862,10 +860,8 @@ mod tests {
 
     #[test]
     fn state_migration_groups_existing_findings_by_decision_key() {
-        let mut c = Connection::open_in_memory().unwrap();
-        for sql in &db::MIGRATIONS[..3] { c.execute_batch(sql).unwrap(); }
-        c.execute_batch("PRAGMA user_version=3;
-            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
+        let mut c = crate::test_support::schema(3);
+        c.execute_batch("INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen)
             VALUES ('LAB','one','x','A',3,'X',10,20),('LAB','two','x','A',3,'X',5,20),('LAB','two','x','B',3,'X',5,20)").unwrap();
         db::migrate(&mut c).unwrap();
         assert_eq!(c.query_row("SELECT count(*) FROM finding_states WHERE changed_at=5 AND state='new'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
@@ -918,10 +914,8 @@ mod tests {
 
     #[test]
     fn version_six_backfills_open_and_closed_periods() {
-        let mut c = Connection::open_in_memory().unwrap();
-        for sql in &db::MIGRATIONS[..6] { c.execute_batch(sql).unwrap(); }
-        c.execute_batch("PRAGMA user_version=6;
-            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen,active)
+        let mut c = crate::test_support::schema(6);
+        c.execute_batch("INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen,active)
             VALUES ('LAB','t','x','A',3,'X',10,20,0),('LAB','t','y','A',3,'Y',10,50,1);
             INSERT INTO finding_states(hostname,user,code,detail,state,changed_at)
             VALUES ('LAB','','x','A','resolved',30),('LAB','','y','A','new',40)").unwrap();
@@ -932,23 +926,34 @@ mod tests {
     }
 
     #[test]
-    fn browser_machine_counts_exclude_users_and_missing_reports() {
+    fn browser_summary_excludes_user_policies_but_details_show_them() {
         let mut c = db::open(":memory:").unwrap();
         let now = 1_800_000_000;
         let old = sample(false);
         db::ingest(&mut c,&old,"127.0.0.1",now).unwrap();
         assert_eq!(web::browser_summary(&c,"").unwrap().matches("bez údajů").count(),2);
-        let mut machine: Report = serde_json::from_str(r#"{"hostname":"IT01","computer_ou":"Org/IT/QA",
+        let machine: Report = serde_json::from_str(r#"{"hostname":"IT01","computer_ou":"Org/IT/QA",
             "findings":[{"code":"edge.copilot-enabled","tool":"edge-copilot","severity":"info"},
                         {"code":"chrome.gemini-disabled","tool":"chrome-gemini","severity":"info"}]}"#).unwrap();
         db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
         let summary = web::browser_summary(&c,"").unwrap();
         assert!(summary.contains("Copilot v Edge</b> · povoleno na 1 stanici, vypnuto politikou na 0"));
         assert!(summary.contains("Gemini v Chrome</b> · povoleno na 0 stanicích, vypnuto politikou na 1"));
-        machine.hostname = "OUTSIDE".into();
-        machine.computer_ou = "Org/IT2".into();
-        db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
+
+        let outside: Report = serde_json::from_str(r#"{"hostname":"OUTSIDE","computer_ou":"Org/IT2",
+            "findings":[{"code":"edge.copilot-enabled","tool":"edge-copilot","severity":"info"},
+                        {"code":"chrome.gemini-enabled","tool":"chrome-gemini","severity":"info"},
+                        {"code":"chrome.gemini-disabled","tool":"chrome-gemini","user":"Amy","severity":"info",
+                         "detail":"GeminiSettings=1 (HKCU)"}]}"#).unwrap();
+        db::ingest(&mut c,&outside,"127.0.0.1",now).unwrap();
         assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 2 stanicích"));
+        let outside_summary = web::browser_summary(&c,"Org/IT2").unwrap();
+        assert!(outside_summary.contains("Gemini v Chrome</b> · povoleno na 1 stanici, vypnuto politikou na 0"));
+        let mut host = filtered(&c,"/host");
+        host.host = outside.hostname;
+        for html in [web::host(&c,&host).unwrap(), web::user(&c,&filtered(&c,"/user?name=Amy"))] {
+            assert!(html.contains("Uživatel (HKCU) · vypnuto politikou") && html.contains("GeminiSettings=1 (HKCU)"));
+        }
         for html in [web::overview(&c,&filtered(&c,"/?ou=Org%2FIT")), report::page(&c,now,"Org/IT").unwrap()] {
             assert!(html.contains(&summary.replace("<h2>AI v prohlížečích</h2>","")));
         }
@@ -956,22 +961,6 @@ mod tests {
         assert!(report.contains("Informativní<strong>0 ") && report.contains("Žádné nové aktivní"));
         assert!(!db::change_finding(&c,1,"accepted","test",now).unwrap());
         assert!(!risks::detail(&c,1).unwrap().unwrap().contains("Přijmout riziko"));
-    }
-
-    #[test]
-    fn user_browser_policy_is_only_counted_in_details() {
-        let mut c = db::open(":memory:").unwrap();
-        let r: Report = serde_json::from_str(r#"{"hostname":"PC","findings":[
-            {"code":"chrome.gemini-enabled","tool":"chrome-gemini","severity":"info"},
-            {"code":"chrome.gemini-disabled","tool":"chrome-gemini","user":"Amy","severity":"info",
-             "detail":"GeminiSettings=1 (HKCU)"}]}"#).unwrap();
-        db::ingest(&mut c,&r,"127.0.0.1",1_800_000_000).unwrap();
-        assert!(web::browser_summary(&c,"").unwrap().contains("povoleno na 1 stanici, vypnuto politikou na 0"));
-        let mut host = filtered(&c,"/host");
-        host.host = "PC".into();
-        for html in [web::host(&c,&host).unwrap(), web::user(&c,&filtered(&c,"/user?name=Amy"))] {
-            assert!(html.contains("Uživatel (HKCU) · vypnuto politikou") && html.contains("GeminiSettings=1 (HKCU)"));
-        }
     }
 
     fn filtered(c: &Connection, url: &str) -> View {
@@ -1133,19 +1122,29 @@ mod tests {
     }
 
     #[test]
-    fn short_overview_pages_keep_all_commands_accessible() {
+    fn overview_and_activity_paginate_commands_and_preserve_filters() {
         let c = db::open(":memory:").unwrap();
-        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<26)
+        // Reverse chronological order differs from descending host order.
+        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<26)
             INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
-            SELECT printf('LAB%02d',i),'alice',1000+i,'demo','test','demo','','',2,1 FROM n").unwrap();
+            SELECT printf('LAB-%02d',i),'alice',1000-i,'demo','test','demo','','',2,1 FROM n").unwrap();
         let first = web::overview(&c, &filtered(&c, "/"));
-        assert_eq!(first.matches("/host/LAB").count(), 5);
-        assert!(first.contains("/host/LAB26") && !first.contains("/host/LAB21"));
+        assert_eq!(first.matches("/host/LAB-").count(), 5);
+        assert!(first.contains("/host/LAB-00") && !first.contains("/host/LAB-05"));
         assert!(first.contains("table=activity&amp;page=2#activity"));
         let second = web::overview(&c, &filtered(&c, "/?table=activity&page=2"));
-        assert!(second.contains("/host/LAB21") && !second.contains("/host/LAB22"));
+        assert!(second.contains("/host/LAB-05") && !second.contains("/host/LAB-04"));
         let full = web::activity(&c, &filtered(&c, "/activity"));
-        assert_eq!(full.matches("/host/LAB").count(), 25);
+        assert_eq!(full.matches("/host/LAB-").count(), 25);
+
+        let url = "/activity?min=2&tool=demo&q=LAB-&sort=host&dir=desc";
+        let html = web::activity(&c, &filtered(&c, url));
+        assert!(html.find("/host/LAB-26").unwrap() < html.find("/host/LAB-02").unwrap());
+        assert!(!html.contains("/host/LAB-01"));
+        assert!(html.contains("q=LAB-&amp;table=activity&amp;sort=host&amp;dir=desc&amp;page=2"));
+        let next = web::activity(&c, &filtered(&c, &format!("{url}&page=2")));
+        assert!(next.contains("/host/LAB-01") && !next.contains("/host/LAB-02"));
+        assert_eq!(next.matches("/host/LAB-").count(), 2);
     }
 
     #[test]
@@ -1187,24 +1186,6 @@ mod tests {
             let actual = web::activity(&c, &filtered(&c, &format!("/activity?{query}")));
             assert!(actual == expected, "{query}");
         }
-    }
-
-    #[test]
-    fn sort_before_paging_and_keep_filters() {
-        let mut c = db::open(":memory:").unwrap();
-        for n in 0..27 {
-            let mut r = sample(false);
-            r.hostname = format!("LAB-{n:02}");
-            db::ingest(&mut c, &r, "127.0.0.1", 1_800_000_000).unwrap();
-        }
-        let url = "/activity?min=2&tool=claude-code&q=LAB-&sort=host&dir=desc";
-        let html = web::activity(&c, &filtered(&c, url));
-        assert!(html.find("/host/LAB-26").unwrap() < html.find("/host/LAB-02").unwrap());
-        assert!(!html.contains("/host/LAB-01"));
-        assert!(html.contains("q=LAB-&amp;table=activity&amp;sort=host&amp;dir=desc&amp;page=2"));
-        let next = web::activity(&c, &filtered(&c, &format!("{url}&page=2")));
-        assert!(next.contains("/host/LAB-01") && !next.contains("/host/LAB-02"));
-        assert_eq!(next.matches("/host/LAB-").count(), 2);
     }
 
     #[test]
@@ -1273,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn resent_batch_is_counted_once() {
+    fn report_ids_deduplicate_per_host_until_retention_expires() {
         let mut c = db::open(":memory:").unwrap();
         let t = now();
         let mut r = sample(true);
@@ -1301,20 +1282,13 @@ mod tests {
         assert!(db::ingest(&mut c, &r, "10.0.0.5", t + 180).unwrap());
         assert!(db::ingest(&mut c, &r, "10.0.0.5", t + 240).unwrap());
         assert_eq!(count(&c, "SELECT SUM(seconds) FROM usage"), 600 * 5);
-    }
 
-    #[test]
-    fn report_ids_expire_with_retention() {
-        let mut c = db::open(":memory:").unwrap();
-        let t = now();
-        let mut r = sample(false);
-        r.report_id = "0123456789abcdef0123456789abcdef".into();
-        db::ingest(&mut c, &r, "10.0.0.5", t - 200 * 86400).unwrap();
-        r.report_id = "fedcba9876543210fedcba9876543210".into();
-        db::ingest(&mut c, &r, "10.0.0.5", t).unwrap();
-        db::cleanup(&c, t + 86400, 180).unwrap();
-        let ids: i64 = c.query_row("SELECT COUNT(*) FROM reports", [], |row| row.get(0)).unwrap();
-        assert_eq!(ids, 1, "only the id older than retention is removed");
+        // Only the first batch is outside retention. The newer ID belongs to both hosts.
+        db::cleanup(&c, t + 180 * 86400 + 90, 180).unwrap();
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM reports"), 2);
+        let kept: i64 = c.query_row("SELECT COUNT(*) FROM reports WHERE report_id=?1",
+            [&other.report_id], |row| row.get(0)).unwrap();
+        assert_eq!(kept, 2);
     }
 
     #[test]
@@ -1421,22 +1395,12 @@ mod migrations {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod downloads {
     use super::*;
-
-    pub(super) fn state(dir: &std::path::Path, path: &str) -> Shared {
-        let (db, reader) = connections(path).unwrap();
-        Arc::new(AppState {
-            require_station_key: false,
-            tls_install: None,
-            notifications: None,
-            db, reader,
-            token: "t".repeat(16),
-            auth: auth::Config::local(),
-            retention_days: 180,
-            agent_dir: dir.to_path_buf(),
-        })
-    }
+    use crate::test_support::state;
 
     #[tokio::test]
     async fn report_commits_while_dashboard_keeps_its_snapshot() {

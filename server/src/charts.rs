@@ -407,6 +407,9 @@ mod tests {
     fn adoption_waits_for_two_daily_totals_before_drawing_a_trend() {
         let mut c = crate::db::open(":memory:").unwrap();
         let t = 1_800_000_000;
+        crate::history::refresh(&mut c, t, 180).unwrap();
+        assert!(crate::history::trend(&c, t, "", "").unwrap().users.is_empty());
+        assert!(adoption(&c, t, "", "").contains("první denní souhrn"));
         let report = proto::Report { hostname: "LAB01".into(), ..Default::default() };
         crate::db::ingest(&mut c, &report, "127.0.0.1", t).unwrap();
         crate::history::refresh(&mut c, t, 180).unwrap();

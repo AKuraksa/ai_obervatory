@@ -148,27 +148,22 @@ mod tests {
     }
 
     #[test]
-    fn repeated_refresh_is_idempotent_and_chart_spans_ninety_days() {
-        let mut c = db::open(":memory:").unwrap();
-        db::ingest(&mut c, &station(1), "127.0.0.1", NOW-110*DAY).unwrap();
-        for _ in 0..2 {
-            refresh(&mut c, NOW, 180).unwrap();
-            let trend = trend(&c, NOW, "", "").unwrap();
-            assert_eq!(trend.first, date(NOW)-Days::new(89));
-            assert_eq!(trend.stations, vec![1;90]);
-            assert_eq!(c.query_row("SELECT COUNT(*) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 90*4*4);
-        }
-    }
-
-    #[test]
     fn hourly_maintenance_updates_today_and_keeps_closed_days_until_retention() {
         let mut c = db::open(":memory:").unwrap();
         let mut r = station(2);
         let baseline = NOW-110*DAY;
         db::ingest(&mut c, &r, "127.0.0.1", baseline).unwrap();
         crate::maintain(&mut c, baseline, 180);
-        crate::maintain(&mut c, NOW, 180);
-        assert_eq!(trend(&c, NOW, "", "").unwrap().stations, vec![1;90]);
+        // Repeating maintenance must not duplicate any of the 4 tools × 4 OU scopes.
+        for _ in 0..2 {
+            crate::maintain(&mut c, NOW, 180);
+            let data = trend(&c, NOW, "", "").unwrap();
+            assert_eq!(data.first, date(NOW)-Days::new(89));
+            assert_eq!(data.stations, vec![1;90]);
+            let rows: i64 = c.query_row("SELECT COUNT(*) FROM daily_summary WHERE day>=?1",
+                [data.first.to_string()], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 90*4*4);
+        }
 
         r.installs.clear();
         db::ingest(&mut c, &r, "127.0.0.1", NOW+100).unwrap();
@@ -200,14 +195,6 @@ mod tests {
         assert!(data.estimated);
         assert_eq!(data.stations, [1,1]);
         assert_eq!(data.users, [1,1]);
-    }
-
-    #[test]
-    fn empty_database_has_no_fabricated_history() {
-        let mut c = db::open(":memory:").unwrap();
-        refresh(&mut c, NOW, 180).unwrap();
-        assert!(trend(&c, NOW, "", "").unwrap().users.is_empty());
-        assert!(crate::charts::adoption(&c, NOW, "", "").contains("první denní souhrn"));
     }
 
     #[test]

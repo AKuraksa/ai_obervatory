@@ -23,9 +23,8 @@ fn detail(c: &Connection, now: i64) -> View {
 
 #[test]
 fn legacy_upgrade_preserves_hosts_and_uses_35_minutes() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for sql in &db::MIGRATIONS[..16] { c.execute_batch(sql).unwrap(); }
-    c.execute_batch("PRAGMA user_version=16; PRAGMA foreign_keys=ON;").unwrap();
+    let mut c = crate::test_support::schema(16);
+    c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     c.execute("INSERT INTO hosts(hostname,first_seen,last_seen,agent_version) VALUES('LAB',1,?1,'old')",[T]).unwrap();
     db::migrate(&mut c).unwrap();
     db::migrate(&mut c).unwrap();

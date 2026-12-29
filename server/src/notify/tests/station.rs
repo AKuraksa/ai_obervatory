@@ -2,25 +2,10 @@ use super::*;
 use proto::station::{self, HEADER};
 use rusqlite::Connection;
 
-async fn listen(st: &crate::Shared) -> String {
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}",socket.local_addr().unwrap());
-    let app = crate::routes(st.clone(),false,true)
-        .into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(socket,app).await.unwrap() });
-    base
-}
-
-const AUTH: &str = "Basic YWRtaW46dGVzdA==";
 const TOKEN: &str = "Bearer test-token-1234567890";
 
 fn response(result: std::result::Result<ureq::Response,ureq::Error>, expected: u16) -> String {
-    let reply = match result {
-        Ok(r) | Err(ureq::Error::Status(_,r)) => r,
-        Err(e) => panic!("request failed: {e}"),
-    };
-    assert_eq!(reply.status(),expected);
-    reply.into_string().unwrap()
+    crate::test_support::expect(result, expected).into_string().unwrap()
 }
 
 fn stored(c: &Connection) -> (Option<String>,i64,String) {
@@ -117,12 +102,7 @@ async fn ten_refusals_send_one_immediate_alert_then_nine_in_an_hour_even_after_r
     let (url,mut messages) = receiver(false).await;
     let config = configured(&[("AO_WEBHOOK_URL",&url)]);
     let path = std::env::temp_dir().join(format!("ao-key-alert-{}-{}.db",std::process::id(),crate::now()));
-    let reopen = || {
-        let mut st = state(Some(config.clone()));
-        let inner = Arc::get_mut(&mut st).unwrap();
-        (inner.db,inner.reader) = crate::connections(path.to_str().unwrap()).unwrap();
-        st
-    };
+    let reopen = || state_at(path.to_str().unwrap(), Some(config.clone()));
     {
         let st = reopen();
         assert!(matches!(key_report(&st,"LAB",T0,Some(1)).await,db::Outcome::Accepted(_)));
@@ -207,10 +187,8 @@ async fn station_required_rejects_legacy_and_counts_omit_identity() {
 
 #[test]
 fn station_binding_rolls_back_with_snapshot_after_migration() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for migration in &db::MIGRATIONS[..12] { c.execute_batch(migration).unwrap(); }
-    c.execute_batch("PRAGMA user_version=12;
-        INSERT INTO hosts(hostname,first_seen,last_seen) VALUES ('LAB',1,1);
+    let mut c = crate::test_support::schema(12);
+    c.execute_batch("INSERT INTO hosts(hostname,first_seen,last_seen) VALUES ('LAB',1,1);
         CREATE TRIGGER reject_snapshot BEFORE INSERT ON findings BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
     db::migrate(&mut c).unwrap();
     let context = db::Reception { ip:"127.0.0.1", now:T0, https:true, config:None,

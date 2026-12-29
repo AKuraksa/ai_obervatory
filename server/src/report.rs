@@ -133,17 +133,13 @@ pub fn page(c: &Connection, now: i64, browser_ou: &str) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn empty_report_has_no_invented_coverage_or_adoption() {
-        let c = db::open(":memory:").unwrap();
-        let html = page(&c, 1_800_000_000, "").unwrap();
-        assert!(html.contains("Bez seznamu z AD") && html.contains("Žádné nové aktivní"));
-        assert!(!html.contains("<script") && html.contains("@media print"));
-    }
-
-    #[test]
     fn report_shows_aggregates_and_advice_without_personal_details() {
         let mut c = db::open(":memory:").unwrap();
         let now = 1_800_000_000;
+        let html = page(&c, now, "").unwrap();
+        assert!(html.contains("Bez seznamu z AD") && html.contains("Žádné nové aktivní"));
+        assert!(!html.contains("<script") && html.contains("@media print"));
+
         let r = serde_json::from_str(r#"{"hostname":"PRIVATE-PC","installs":[{"name":"<Demo>","tool":"demo","user":"private-user"}],
             "findings":[{"code":"claude.bypass-permissions","detail":"private-detail","severity":"high"}]}"#).unwrap();
         db::ingest(&mut c,&r,"127.0.0.1",now-8*86400).unwrap();

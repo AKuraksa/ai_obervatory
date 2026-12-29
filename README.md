@@ -383,7 +383,7 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Automatické testy agenta, protokolu, serveru a sestavení | 239 testů prošlo (107 agent, 8 protokol, 118 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
+| Automatické testy agenta, protokolu, serveru a sestavení | 233 testů prošlo (107 agent, 8 protokol, 112 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu |
 | Dostupnost stanic | Na syntetických hlášeních ověřeny přechody, starý agent, migrace ze schémat 16 a 17, filtry, historie a sloučená upozornění na 127.0.0.1. Testy prodlevy zahrnují návrat po minutě, hromadný restart služeb na 300 stanicích a opětovné otevření databáze při čekání na upozornění. Skutečné vypnutí a obnovení stanice ve VM zatím neověřeno. |
 | Přihlášení k AD | Syntetický server LDAPS na 127.0.0.1 ověřil přenos požadavků, skupinové filtry, změny rolí, chybná hesla, odmítnutí cizí identity, kontrolu certifikátu, časový limit, pevnou délku relace a místní přihlášení při výpadku. Skutečné vnořené členství a oprávnění v AD ve VM zatím neověřeny. |
 | Účty, role a audit | Na syntetických datech a 127.0.0.1 ověřeno přihlášení včetně HTTPS, vypršení relace, odhlášení, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence a přechod z verze databáze 14. Ve VM zatím neověřeno. |
