@@ -71,12 +71,22 @@ fn valid_url(s: &str) -> bool {
         uri.authority().is_some_and(|a| !a.as_str().contains('@')))
 }
 
+pub fn dashboard_url(listen: &str, https: bool, get: impl Fn(&str, &str) -> String) -> String {
+    let scheme = if https { "https" } else { "http" };
+    let address = match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() =>
+            format!("{}:{}", get("AO_DASHBOARD_HOST", "localhost"), addr.port()),
+        _ => listen.to_owned(),
+    };
+    get("AO_DASHBOARD_URL", &format!("{scheme}://{address}"))
+}
+
 impl Config {
-    pub fn from_env(listen: &str) -> std::result::Result<Option<Self>, &'static str> {
-        Self::parse(listen, env)
+    pub fn from_env(listen: &str, https: bool) -> std::result::Result<Option<Self>, &'static str> {
+        Self::parse(listen, https, env)
     }
 
-    fn parse(listen: &str, get: impl Fn(&str, &str) -> String)
+    fn parse(listen: &str, https: bool, get: impl Fn(&str, &str) -> String)
         -> std::result::Result<Option<Self>, &'static str> {
         let mut destinations = Vec::new();
         let token = get("AO_TELEGRAM_BOT_TOKEN", "");
@@ -107,12 +117,7 @@ impl Config {
             destinations.push(Destination { channel, url, chat: String::new() });
         }
         if destinations.is_empty() { return Ok(None); }
-        let address = match listen.parse::<std::net::SocketAddr>() {
-            Ok(addr) if addr.ip().is_unspecified() =>
-                format!("{}:{}", get("AO_DASHBOARD_HOST", "localhost"), addr.port()),
-            _ => listen.to_owned(),
-        };
-        let dashboard = get("AO_DASHBOARD_URL", &format!("http://{address}"));
+        let dashboard = dashboard_url(listen, https, &get);
         if !valid_url(&dashboard) || dashboard.contains(['?', '#', '|', '<', '>', '"']) ||
             (destinations.iter().any(|d| d.channel == Channel::Discord) && dashboard.len() > 1400) ||
             (destinations.iter().any(|d| d.channel == Channel::Telegram) && crate::web::esc(&dashboard).len() > 3000) {

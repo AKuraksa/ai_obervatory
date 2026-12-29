@@ -17,6 +17,8 @@ mod risks;
 mod history;
 mod report;
 mod notify;
+mod tls;
+use axum::serve::ListenerExt;
 use filters::View;
 
 use std::net::SocketAddr;
@@ -39,6 +41,7 @@ use proto::{Ack, Report};
 type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
+    tls_install: Option<(String, String)>,
     notifications: Option<notify::Config>,
     db: Database,
     reader: Database,
@@ -87,7 +90,8 @@ fn valid_hostname(h: &str) -> bool {
     !h.is_empty() && h.len() <= 63 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    axum::Extension(https): axum::Extension<bool>, headers: HeaderMap, body: Bytes) -> Response {
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     if auth.strip_prefix("Bearer ") != Some(st.token.as_str()) {
         return ack(StatusCode::UNAUTHORIZED, false, "neplatný token");
@@ -103,7 +107,7 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
         let at = now();
-        db::ingest_with_notifications(&mut conn, &report, &ip, at, st.notifications.as_ref())
+        db::ingest_with_notifications(&mut conn, &report, &ip, at, https, st.notifications.as_ref())
             .map_err(|e| e.to_string()).map(|fresh| (report, fresh))
     })
     .await;
@@ -131,7 +135,7 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     }
 }
 
-fn same_origin(headers: &HeaderMap) -> bool {
+fn same_origin(headers: &HeaderMap, https: bool) -> bool {
     if headers.get_all("sec-fetch-site").iter().any(|v| v != "same-origin" && v != "none") {
         return false;
     }
@@ -140,14 +144,14 @@ fn same_origin(headers: &HeaderMap) -> bool {
         let Some(origin) = value.to_str().ok().and_then(|v| v.parse::<axum::http::Uri>().ok()) else {
             return false;
         };
-        matches!(origin.scheme_str(), Some("http" | "https"))
+        origin.scheme_str() == Some(if https { "https" } else { "http" })
             && origin.path() == "/" && origin.query().is_none()
             && origin.authority().is_some_and(|a| headers.get(header::HOST).is_some_and(|h| h == a.as_str()))
     })
 }
 
 async fn basic_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    if req.method() == axum::http::Method::POST && !same_origin(req.headers()) {
+    if req.method() == axum::http::Method::POST && !same_origin(req.headers(), st.tls_install.is_some()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if st.admin_password.is_empty() {
@@ -226,8 +230,10 @@ async fn p_coverage_import(State(st): State<Shared>, headers: HeaderMap, body: B
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
+    let install = st.tls_install.clone();
     page(&st, move |c| {
         let mut v = View::new(c, &q, "/hosts", now());
+        v.tls_install = install;
         v.available_agent = available;
         web::hosts(c, &v)
     }).await
@@ -389,6 +395,12 @@ async fn main() {
         eprintln!("Nastavte AO_ADMIN_PASSWORD (nebo AO_NO_AUTH=1 pro test bez přihlášení).");
         std::process::exit(2);
     }
+    let http = env("AO_LISTEN_HTTP", "");
+    let identity = tls::load(&env("AO_TLS_CERT", ""), &env("AO_TLS_KEY", ""), &http)
+        .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    let tls_install = identity.as_ref().map(|id| (notify::dashboard_url(&listen, true, env), id.pin.clone()));
+    let listener = bind(&listen).await;
+    let legacy = if http.is_empty() { None } else { Some(bind(&http).await) };
     let (db, reader) = match connections(&db_path) {
         Ok(c) => c,
         Err(e) => {
@@ -397,11 +409,11 @@ async fn main() {
         }
     };
     maintain(&mut *db.lock().await, now(), retention_days);
-    let notifications = notify::Config::from_env(&listen).unwrap_or_else(|e| {
+    let notifications = notify::Config::from_env(&listen, identity.is_some()).unwrap_or_else(|e| {
         eprintln!("Upozornění vypnuta. {e}");
         None
     });
-    let state: Shared = Arc::new(AppState { db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
+    let state: Shared = Arc::new(AppState { tls_install, db, reader, token, admin_user, admin_password, retention_days, agent_dir, notifications });
 
     // Refresh today's snapshot and enforce retention together every hour.
     {
@@ -420,35 +432,68 @@ async fn main() {
         });
     }
 
-    let app = Router::new()
-        .route("/api/v1/report", post(ingest))
-        .route("/health", get(health))
-        .merge(dashboard(state.clone()))
-        .layer(DefaultBodyLimit::max(16 << 20))
-        .with_state(state.clone());
-
-    let listener = match tokio::net::TcpListener::bind(&listen).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Nelze naslouchat na {listen}: {e}");
-            std::process::exit(1);
-        }
-    };
     if let Some(config) = &state.notifications {
         notify::start(state.db.clone(), config.clone());
     }
-    println!("AI Observatory server {} naslouchá na http://{listen} (databáze {db_path})", proto::version());
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let shutdown = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
-        tokio::select! { _ = shutdown => {}, _ = term.recv() => {} }
-    };
-    if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await {
-        eprintln!("server: {e}");
+    let scheme = if identity.is_some() { "https" } else { "http" };
+    println!("AI Observatory server {} naslouchá na {scheme}://{listen} (databáze {db_path})", proto::version());
+    if legacy.is_some() {
+        eprintln!("Přechodný port http://{http} pro agenty je nešifrovaný.");
     }
+    if let Err(e) = serve(state, listener, identity, legacy, shutdown()).await {
+        eprintln!("server: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn bind(address: &str) -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind(address).await.unwrap_or_else(|e| {
+        eprintln!("Nelze naslouchat na {address}: {e}");
+        std::process::exit(1)
+    })
+}
+
+async fn shutdown() {
+    let ctrl = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        tokio::select! { _ = ctrl => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl.await;
+}
+
+fn routes(state: Shared, https: bool, admin: bool) -> Router {
+    let api = Router::new()
+        .route("/api/v1/report", post(ingest))
+        .route("/health", get(health))
+        .layer(axum::Extension(https));
+    let app = if admin { api.merge(dashboard(state.clone())) } else { api };
+    app.layer(DefaultBodyLimit::max(16 << 20)).with_state(state)
+}
+
+async fn serve(state: Shared, listener: tokio::net::TcpListener, identity: Option<tls::Identity>,
+    legacy: Option<tokio::net::TcpListener>, stop: impl std::future::Future<Output=()> + Send + 'static)
+    -> std::io::Result<()> {
+    let app = routes(state.clone(), identity.is_some(), true)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let Some(identity) = identity else {
+        return axum::serve(listener, app).with_graceful_shutdown(stop).await;
+    };
+    let socket = tls::Https::new(listener, identity).tap_io(|tls| {
+        let _ = tls.get_ref().0.set_nodelay(true);
+    });
+    let secure = axum::serve(socket, app);
+    let Some(http) = legacy else {
+        return secure.with_graceful_shutdown(stop).await;
+    };
+    let api = routes(state, false, false).into_make_service_with_connect_info::<SocketAddr>();
+    let (signal, mut rx) = tokio::sync::watch::channel(());
+    let https = secure.with_graceful_shutdown(async move { stop.await; drop(signal); });
+    let http = axum::serve(http, api).with_graceful_shutdown(async move { let _ = rx.changed().await; });
+    tokio::try_join!(async { https.await }, async { http.await })?;
+    Ok(())
 }
 
 fn dashboard(state: Shared) -> Router<Shared> {
@@ -1318,9 +1363,10 @@ mod migrations {
 mod downloads {
     use super::*;
 
-    fn state(dir: &std::path::Path, path: &str) -> Shared {
+    pub(super) fn state(dir: &std::path::Path, path: &str) -> Shared {
         let (db, reader) = connections(path).unwrap();
         Arc::new(AppState {
+            tls_install: None,
             notifications: None,
             db, reader,
             token: "t".repeat(16),
@@ -1350,7 +1396,7 @@ mod downloads {
         ready.await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, format!("Bearer {}", st.token).parse().unwrap());
-        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), headers,
+        let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), axum::Extension(false), headers,
             Bytes::from_static(br#"{"hostname":"LAB01"}"#));
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

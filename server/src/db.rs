@@ -200,6 +200,7 @@ pub const MIGRATIONS: &[&str] = &[
      CREATE INDEX notification_job ON notification_events(job);
      CREATE INDEX notification_host ON notification_events(hostname);",
     "ALTER TABLE webhook_queue ADD COLUMN permanent_failures INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE hosts ADD COLUMN https INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -283,24 +284,24 @@ fn json<T: serde::Serialize>(v: &T) -> String {
 
 #[cfg(test)]
 pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite::Result<bool> {
-    ingest_with_notifications(conn, r, ip, now, None)
+    ingest_with_notifications(conn, r, ip, now, false, None)
 }
 
 /// A duplicate event batch still updates station state. Only actual transitions
 /// to a new finding enqueue alerts, in the same transaction as the report.
 pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, now: i64,
-    config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
+    https: bool, config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
     let host = r.hostname.to_uppercase();
     let mut alert = crate::notify::Alert::default();
 
     tx.execute(
-        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1, ?10, ?11)
+        "INSERT INTO hosts (hostname, domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_dn, computer_ou, https)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12)
          ON CONFLICT(hostname) DO UPDATE SET domain=?2, os=?3, agent_version=?4, ip=?5, last_seen=?6,
-            sessions=?7, profiles=?8, errors=?9, reports=reports+1, computer_dn=?10, computer_ou=?11",
+            sessions=?7, profiles=?8, errors=?9, reports=reports+1, computer_dn=?10, computer_ou=?11, https=?12",
         params![host, r.domain, r.os, r.agent_version, ip, now, json(&r.sessions), json(&r.profiles), json(&r.errors),
-            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>()],
+            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>(), https],
     )?;
 
     tx.execute("DELETE FROM user_ous WHERE hostname=?1", [&host])?;

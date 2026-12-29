@@ -469,14 +469,28 @@ fn agent_notice(c: &Connection, v: &View) -> String {
     format!(r#"<a class="notice" href="/hosts?days=30&amp;agent=other"><strong>{count}</strong> Jiná verze agenta <span>· posledních 30 dní</span> →</a>"#)
 }
 
-fn downloads(available: Option<&str>) -> String {
+fn transport(https: bool) -> &'static str {
+    if https { "HTTPS" } else { r#"<span class="b medium">HTTP · nešifrováno</span>"# }
+}
+
+fn downloads(available: Option<&str>, install: Option<&(String, String)>) -> String {
+    let mut setup = String::new();
+    if let Some((url, pin)) = install {
+        // Only interpolate a plain DNS name or IP and optional port in shell examples.
+        let address = url.strip_prefix("https://").map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)))
+            .unwrap_or("SERVER:8080");
+        let _ = write!(setup, r#"<p>Otisk certifikátu SHA-256 <code>{pin}</code></p>
+            <p>Porovnejte otisk s výpisem instalátoru serveru. Pro agenta s podporou <code>--pin</code> nahraďte TOKEN hodnotou AO_TOKEN.</p>
+            <pre>.\ao-agent.exe install --server https://{address} --token TOKEN --pin {pin}</pre>"#);
+    }
     let Some(version) = available else {
-        return r#"<p class="muted">Agent ke stažení není k dispozici. Na serveru spusťte <code>bash build.sh update</code>.</p>"#.into();
+        return format!(r#"<p class="muted">Agent ke stažení není k dispozici. Na serveru spusťte <code>bash build.sh update</code>.</p>{setup}"#);
     };
     format!(r#"<details class="downloads"><summary>Stáhnout agenta <code>{}</code></summary>
         <div class="actions"><a class="btn" href="/download/ao-agent.exe">↓ ao-agent.exe</a>
         <a href="/download/Install-AOAgent.ps1">Instalace pro GPO (.ps1)</a>
-        <a href="/download/Uninstall-AOAgent.ps1">Odinstalace pro GPO (.ps1)</a></div></details>"#, esc(version))
+        <a href="/download/Uninstall-AOAgent.ps1">Odinstalace pro GPO (.ps1)</a></div>{setup}</details>"#, esc(version))
 }
 
 fn department(ou: &str, dn: &str) -> String {
@@ -487,7 +501,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
     let mut b = format!(r#"<div class="heading"><h1>Stanice</h1>{}</div>{}{panel}"#,
-        agent_notice(c, v), downloads(available));
+        agent_notice(c, v), downloads(available, v.tls_install.as_ref()));
     if v.other_agent && available.is_none() {
         b.push_str(&empty("Bez dostupné verze nelze porovnat agenty. Zrušte filtry pro zobrazení všech stanic."));
         return layout("Stanice", "/hosts", &b);
@@ -507,7 +521,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(DISTINCT tool) FROM installs i WHERE i.hostname=h.hostname AND i.category NOT IN ('model','host')),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
-                h.computer_ou,h.computer_dn
+                h.computer_ou,h.computer_dn,h.https
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
@@ -516,6 +530,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?, r.get::<_, i64>(9)?
         );
+        let channel = transport(r.get(12)?);
         let users: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
         let users = users.iter().map(|s| user_link(&s.user)).collect::<Vec<_>>().join(", ");
         let risk = format!("{}{}", if high > 0 { format!("<span class=\"b high\">{high} vys.</span> ") } else { String::new() }, if med > 0 { format!("<span class=\"b medium\">{med} stř.</span>") } else { String::new() });
@@ -526,7 +541,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             None => "",
         };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td>
-            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div></td>
+            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}</td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
             host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
@@ -630,13 +645,14 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
     let row = c.query_row(
-        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn FROM hosts WHERE hostname=?1",
+        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn, https FROM hosts WHERE hostname=?1",
         [h],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?,
-                r.get::<_, String>(10)?, r.get::<_, String>(11)?)),
+                r.get::<_, String>(10)?, r.get::<_, String>(11)?, r.get::<_, bool>(12)?)),
     ).ok()?;
-    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn) = row;
+    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn, https) = row;
+    let channel = transport(https);
     let sessions: Vec<proto::Session> = serde_json::from_str(&sess).unwrap_or_default();
     let profiles: Vec<String> = serde_json::from_str(&profs).unwrap_or_default();
     let errors: Vec<String> = serde_json::from_str(&errs).unwrap_or_default();
@@ -645,7 +661,7 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
          <div><dt>Oddělení/OU</dt><dd>{}</dd></div><div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
          <div><dt>Přihlášeni</dt><dd>{}</dd></div><div><dt>Profily</dt><dd>{}</dd></div>
          <div><dt>Verze agenta</dt><dd>{}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
-         <div><dt>Poslední hlášení</dt><dd>{} ({})</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
+         <div><dt>Poslední hlášení</dt><dd>{} ({}) · {channel}</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
         department(&ou, &dn), esc(&dom), esc(&os), esc(&ip),
         sessions.iter().map(|s| format!("{} <span class=\"muted\">({})</span>", user_link(&s.user), esc(&s.state))).collect::<Vec<_>>().join(", "),
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),

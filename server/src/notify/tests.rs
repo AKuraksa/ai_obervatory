@@ -24,7 +24,7 @@ fn config(url: &str, format: &str, time: &str) -> Config {
 }
 
 fn parse(vars: &[(&str,&str)]) -> std::result::Result<Option<Config>, &'static str> {
-    Config::parse("127.0.0.1:8080", |key,default|
+    Config::parse("127.0.0.1:8080", false, |key,default|
         vars.iter().find(|(k,_)| *k == key).map(|(_,v)| *v).unwrap_or(default).into())
 }
 
@@ -34,7 +34,7 @@ fn configured(vars: &[(&str,&str)]) -> Config {
 
 fn state(config: Option<Config>) -> crate::Shared {
     let (db,reader) = crate::connections(":memory:").unwrap();
-    Arc::new(crate::AppState { db,reader,notifications:config, token:"test-token-1234567890".into(),
+    Arc::new(crate::AppState { tls_install:None,db,reader,notifications:config, token:"test-token-1234567890".into(),
         admin_user:"admin".into(),admin_password:"test".into(),retention_days:180,agent_dir:Default::default() })
 }
 
@@ -42,7 +42,7 @@ async fn receive(st: &crate::Shared, input: &'static str) {
     let mut headers = HeaderMap::new();
     headers.insert("Authorization","Bearer test-token-1234567890".parse().unwrap());
     let res = crate::ingest(State(st.clone()),ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-        headers,axum::body::Bytes::from_static(input.as_bytes())).await;
+        axum::Extension(false),headers,axum::body::Bytes::from_static(input.as_bytes())).await;
     assert_eq!(res.status(),StatusCode::OK);
 }
 
@@ -158,7 +158,7 @@ fn version_seven_upgrade_and_outbox_survive_reopen() {
         db::migrate(&mut c).unwrap();
         assert_eq!(c.query_row("SELECT initial_level FROM finding_periods",[],|r| r.get::<_,i64>(0)).unwrap(),3);
         let report = serde_json::from_str(INPUT).unwrap();
-        db::ingest_with_notifications(&mut c,&report,"127.0.0.1",100,Some(&config)).unwrap();
+        db::ingest_with_notifications(&mut c,&report,"127.0.0.1",100,false,Some(&config)).unwrap();
     }
     {
         let mut c = db::open(path.to_str().unwrap()).unwrap();
@@ -209,7 +209,7 @@ fn version_eight_keeps_legacy_payloads_separate_from_channel_queues() {
     let config = configured(&[("AO_SLACK_WEBHOOK_URL","http://127.0.0.1/hook"),
         ("AO_DISCORD_WEBHOOK_URL","http://127.0.0.1/other")]);
     let report = serde_json::from_str(INPUT).unwrap();
-    db::ingest_with_notifications(&mut c,&report,"127.0.0.1",200,Some(&config)).unwrap();
+    db::ingest_with_notifications(&mut c,&report,"127.0.0.1",200,false,Some(&config)).unwrap();
     let count = |sql| c.query_row(sql,[],|r| r.get::<_,i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM webhook_queue WHERE channel='legacy' AND payload='sensitive' AND attempts=2"),1);
     assert_eq!(count("SELECT COUNT(DISTINCT channel) FROM webhook_queue WHERE attempts=0 AND part=0"),2);
@@ -238,7 +238,7 @@ fn privacy_applies_to_every_format_and_to_already_queued_links() {
         let config = all_channels("http://127.0.0.1",level);
         let mut c = db::open(":memory:").unwrap();
         let report = serde_json::from_str(INPUT).unwrap();
-        db::ingest_with_notifications(&mut c,&report,"127.0.0.1",200,Some(&config)).unwrap();
+        db::ingest_with_notifications(&mut c,&report,"127.0.0.1",200,false,Some(&config)).unwrap();
         let payload = c.query_row("SELECT payload FROM notification_events LIMIT 1",[],|r| r.get(0)).unwrap();
         let body = serde_json::to_string(&Message::batch(200,vec![("LAB".into(),payload)]).unwrap()).unwrap();
         assert_eq!(body.contains("Amy"),level=="users");
@@ -411,7 +411,7 @@ fn report(host: &str) -> proto::Report {
 }
 
 async fn insert(st: &crate::Shared, r: &proto::Report, at: i64) {
-    db::ingest_with_notifications(&mut *st.db.lock().await,r,"127.0.0.1",at,
+    db::ingest_with_notifications(&mut *st.db.lock().await,r,"127.0.0.1",at,false,
         st.notifications.as_ref()).unwrap();
 }
 
@@ -456,7 +456,7 @@ async fn counts_preserve_catalog_names_severity_and_unknown_codes_across_restart
     let path = std::env::temp_dir().join(format!("ao-window-{}-{}.db",std::process::id(),crate::now()));
     {
         let mut c = db::open(path.to_str().unwrap()).unwrap();
-        db::ingest_with_notifications(&mut c,&report("PRIVATE-HOST"),"127.0.0.1",T0,Some(&config)).unwrap();
+        db::ingest_with_notifications(&mut c,&report("PRIVATE-HOST"),"127.0.0.1",T0,false,Some(&config)).unwrap();
     }
     {
         let mut cfg = config;

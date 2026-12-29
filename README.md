@@ -3,9 +3,9 @@
 Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s jakými oprávněními**. Hlavním cílem je odhalit nebezpečné nastavení AI agentů, třeba když uživatel povolí agentovi spouštět příkazy bez ptaní, připojí MCP server se shellem nebo agent začne skenovat síť.
 
 - **Agent pro Windows** (`ao-agent.exe`, 1,3 MB, ~10 MB RAM) běží jako služba pod SYSTEM. Nasazuje se přes GPO a data pouze odesílá. Od serveru nepřijímá žádné příkazy ani nastavení.
-- **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP API, databázi SQLite a českou webovou nástěnku.
+- **Server pro Debian** (`ao-server`, jedna statická binárka) obsahuje HTTP/HTTPS API, databázi SQLite a českou webovou nástěnku.
 
-> Jde o výzkumný prototyp. Spojení je zatím **nešifrované HTTP** se sdíleným tokenem. TLS, podpisy a řízení přístupu přijdou v další fázi.
+> Nová instalace serveru používá **HTTPS**. Před nasazením ověřte, že agent podporuje `--pin`. Agent v této větvi tento přepínač zatím nemá. Pro starší agenty lze výslovně povolit druhý port HTTP v izolované testovací síti. Přenáší token a hlášení nešifrovaně.
 
 ## Co agent zjišťuje
 
@@ -60,9 +60,26 @@ tar xzf ai-observatory-server-debian.tar.gz
 sudo bash debian/install.sh
 ```
 
-Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai-observatory/server.env` najdete přihlášení do nástěnky (`AO_ADMIN_USER`, `AO_ADMIN_PASSWORD`) a token pro agenty (`AO_TOKEN`). Nástěnku otevřete na `http://SERVER:8080/`. Nahraďte `SERVER` názvem nebo IP adresou serveru. Instalátor nemění firewall. Port zpřístupněte jen v testovací síti.
+Skript vytvoří systémového uživatele a službu `ai-observatory`. V `/etc/ai-observatory/server.env` najdete přihlášení do nástěnky (`AO_ADMIN_USER`, `AO_ADMIN_PASSWORD`) a token pro agenty (`AO_TOKEN`). Nástěnku otevřete na `https://SERVER:8080/`. Nahraďte `SERVER` názvem nebo IP adresou serveru. Instalátor nemění firewall. Port zpřístupněte jen v testovací síti.
 
 Opakovaná instalace zachová konfiguraci i SQLite databázi v `/var/lib/ai-observatory/ao.db`. Adresu a port určuje `AO_LISTEN`, databázi `AO_DB` a dobu uchování historie `AO_RETENTION_DAYS` (výchozí hodnota 180 dní). Po změně nastavení použijte `sudo systemctl restart ai-observatory`. Logy zobrazíte příkazem `sudo journalctl -u ai-observatory -f`. Server odinstalujete pomocí `sudo bash deploy/debian/uninstall.sh` ze zdrojů nebo `sudo bash debian/uninstall.sh` z balíčku. Volba `--purge` smaže i konfiguraci a databázi.
+
+#### HTTPS a přechod ze starších verzí
+
+Pro instalaci z balíčku potřebujete OpenSSL. Při prvním spuštění instalátor vygeneruje certifikát s vlastním podpisem na 3 650 dní. Do SAN zahrne jméno serveru, dostupné plné jméno, IP adresy a místní smyčku. Zobrazí SHA-256 otisk certifikátu pro `--pin`. Před přihlášením ověřte v prohlížeči otisk proti výpisu na serveru. Aktualizace původní dvojici souborů zachová. Klíč musí být čitelný pro službu, chraňte ho stejně jako konfiguraci.
+
+Při aktualizaci starší instalace HTTP zůstane původní konfigurace aktivní. Instalátor připraví dvojici souborů. Pro přechod ponechte starým agentům původní port a přesuňte nástěnku na HTTPS. Například v `/etc/ai-observatory/server.env` nastavte
+
+```ini
+AO_LISTEN=0.0.0.0:8443
+AO_TLS_CERT=/etc/ai-observatory/server.crt
+AO_TLS_KEY=/etc/ai-observatory/server.key
+AO_LISTEN_HTTP=0.0.0.0:8080
+```
+
+Po restartu služby je nástěnka v tomto příkladu na `https://SERVER:8443/`. Pokud používáte `AO_DASHBOARD_URL`, změňte i tu. Port HTTP zpřístupňuje jen hlášení a `/health`. V seznamu stanic a v detailu ukazuje štítek **nešifrováno** poslední hlášení přijaté přes HTTP. Po převodu stanic odstraňte `AO_LISTEN_HTTP` a restartujte službu.
+
+Server přijímá řetězec certifikátů PEM s certifikátem serveru na prvním místě a odpovídající nešifrovaný privátní klíč PEM. Samotné `AO_LISTEN` bez obou cest zachovává režim HTTP. Neúplná konfigurace, nečitelná dvojice nebo neshoda klíče zastaví start. Po výměně certifikátu aktualizujte otisk na stanicích. V nástěnce jej najdete u stažení agenta na stránce **Stanice**.
 
 #### Volitelná upozornění ze serveru
 
@@ -79,7 +96,7 @@ AO_NOTIFY_DETAIL=hosts
 AO_NOTIFY_BATCH=60
 AO_WEBHOOK_MIN=high
 # AO_DAILY_DIGEST=08:00
-# AO_DASHBOARD_URL=http://SERVER:8080
+# AO_DASHBOARD_URL=https://SERVER:8080
 ```
 
 Odkomentujte jen vybrané řádky a nahraďte příklady skutečnými hodnotami.
@@ -105,7 +122,13 @@ Po změně spusťte `sudo systemctl restart ai-observatory`. V nástěnce otevř
 
 ### 2. Zkouška na jedné stanici (Windows 10/11 x64)
 
-V PowerShellu **jako správce** spusťte následující příkazy. Token zadejte na výzvu.
+Pro verzi agenta s podporou HTTPS použijte v PowerShellu jako správce příkaz ze stránky **Stanice** a doplňte adresu, token a ověřený otisk. Příklad pro přechodné nastavení výše
+
+```powershell
+.\ao-agent.exe install --server https://SERVER:8443 --token TOKEN --pin OTISK_SHA256
+```
+
+Následující příkazy platí pro **starého agenta a port HTTP 8080**. Při čerstvé instalaci je 8080 ve výchozím stavu port HTTPS. Spusťte PowerShell jako správce a token zadejte na výzvu.
 
 ```powershell
 .\build.ps1 Install -Server http://SERVER:8080
@@ -148,7 +171,7 @@ Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích otevře počítače, k
 - **Testovací stanice:** stáhněte `ao-agent.exe` z nástěnky a jako správce spusťte `.\ao-agent.exe install`. Služba se zastaví, exe se vymění a služba se znovu spustí. Konfigurace zůstane v registru.
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí.
 
-Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `http://SERVER:8080/health`.
+Verze má tvar `3.0.0-alpha.1+<commit>.<čas UTC>` (s příponou `-dirty` u necommitnutých změn). Uvidíte ji v nástěnce u každé stanice, v patičce nástěnky (server), v `ao-agent status` a na `https://SERVER:8080/health` při nové instalaci.
 
 Databáze se při spuštění nového serveru sama převede na nové schéma (číslované migrace). Starší server novější databázi odmítne otevřít, místo aby ji poškodil.
 
@@ -209,10 +232,11 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 162 testů prošlo (73 agent, 4 protokol, 85 server) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 164 testů prošlo (73 agent, 4 protokol, 87 server) |
+| HTTPS a souběh s HTTP | Na 127.0.0.1 ověřen certifikát vytvořený v testu přes OpenSSL, shoda otisku, chyby při načítání klíče a certifikátu, označení stanic a oddělení nástěnky. Na Windows test využije OpenSSL z Git for Windows nebo PATH. Nová instalace s TLS na Debianu a agent s pinningem zatím neověřeny. |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, tři trvalé chyby 4xx, výjimky 408 a 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
-| Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |
+| Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | před zavedením TLS ověřeno ve VM |
 | Agent jako služba pod SYSTEM: instalace z nástěnky, aktualizace bez odinstalace, `ao-agent status` | ověřeno ve VM (Windows 11 v doméně) |
 | ETW pod SYSTEM: příkazy `arp -a`, `whoami`, `ping` spuštěné Codex Desktop zachyceny s řetězcem procesů a uživatelem | ověřeno ve VM |
 | ETW jádra s příkazovým řádkem i u velmi krátkých příkazů | běží ve VM (`ao-agent status`), zachycené příkazy zatím nezkontrolovány |

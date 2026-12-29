@@ -18,6 +18,50 @@ id ai-observatory >/dev/null 2>&1 || useradd --system --user-group --home-dir /v
 install -d -o ai-observatory -g ai-observatory -m 750 /var/lib/ai-observatory
 install -d -m 750 -g ai-observatory /etc/ai-observatory
 config=/etc/ai-observatory/server.env
+command -v openssl >/dev/null || { echo "Nainstalujte balíček openssl." >&2; exit 1; }
+
+# Never source the administrator's environment file as root.
+setting() {
+    awk -v key="$1" 'index($0,key "=")==1 {v=substr($0,length(key)+2)} END {print v}' "$config"
+}
+
+generate_certificate() (
+    umask 077
+    local host fqdn san ip tmp
+    host=$(hostname)
+    fqdn=$(hostname -f 2>/dev/null || true)
+    [[ "$host" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "Neplatné jméno serveru." >&2; exit 1; }
+    san="DNS:$host,DNS:localhost,IP:127.0.0.1,IP:::1"
+    if [[ "$fqdn" != "$host" && "$fqdn" =~ ^[a-zA-Z0-9._-]+$ ]]; then san+=",DNS:$fqdn"; fi
+    for ip in $(hostname -I); do
+        if [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]]; then san+=",IP:$ip"; fi
+    done
+    tmp=$(mktemp -d "$(dirname "$cert")/tls.XXXXXXXX")
+    trap 'rm -f "$tmp/key.pem" "$tmp/cert.pem"; rmdir "$tmp"' EXIT
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256 -nodes -days 3650 \
+        -subj "/CN=$host" -addext "subjectAltName=$san" -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "extendedKeyUsage=serverAuth" -keyout "$tmp/key.pem" -out "$tmp/cert.pem"
+    install -o root -g ai-observatory -m 640 "$tmp/key.pem" "$key"
+    install -o root -g ai-observatory -m 640 "$tmp/cert.pem" "$cert"
+)
+
+cert=/etc/ai-observatory/server.crt
+key=/etc/ai-observatory/server.key
+if [[ -f "$config" ]]; then
+    configured_cert=$(setting AO_TLS_CERT)
+    configured_key=$(setting AO_TLS_KEY)
+    if [[ -n "$configured_cert$configured_key" ]]; then
+        cert=$configured_cert
+        key=$configured_key
+    fi
+fi
+# Prepare a pair for older HTTP installations without changing their ports.
+if [[ -z "${configured_cert:-}${configured_key:-}" && ! -e "$cert" && ! -e "$key" ]]; then
+    generate_certificate
+fi
+[[ -s "$cert" && -s "$key" ]] || { echo "Chybí certifikát nebo klíč. Obnovte původní dvojici souborů." >&2; exit 1; }
+pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+echo "SHA-256 certifikátu pro agenta  --pin $pin"
 if [[ ! -f "$config" ]]; then
     token=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
     password=$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')
@@ -25,6 +69,9 @@ if [[ ! -f "$config" ]]; then
         umask 077
         cat > "$config" <<CONF
 AO_LISTEN=0.0.0.0:$port
+AO_TLS_CERT=$cert
+AO_TLS_KEY=$key
+# AO_LISTEN_HTTP=0.0.0.0:8081
 AO_DB=/var/lib/ai-observatory/ao.db
 AO_TOKEN=$token
 AO_ADMIN_USER=admin
@@ -40,7 +87,7 @@ AO_RETENTION_DAYS=180
 # AO_NOTIFY_BATCH=60
 # AO_WEBHOOK_MIN=high
 # AO_DAILY_DIGEST=08:00
-# AO_DASHBOARD_URL=http://SERVER:$port
+# AO_DASHBOARD_URL=https://SERVER:$port
 CONF
     )
 else
@@ -62,7 +109,21 @@ systemctl restart ai-observatory
 sleep 1
 systemctl is-active --quiet ai-observatory || { echo "Zkontrolujte journalctl -u ai-observatory." >&2; exit 1; }
 if command -v curl >/dev/null; then
-    listen=$(grep -m1 '^AO_LISTEN=' "$config" | cut -d= -f2)
-    curl -fsS --max-time 5 "http://127.0.0.1:${listen##*:}/health" && echo
+    listen=$(setting AO_LISTEN)
+    address=${listen%:*}
+    case "$address" in
+        0.0.0.0) address=127.0.0.1 ;;
+        '[::]') address='[::1]' ;;
+    esac
+    if [[ -n "$(setting AO_TLS_CERT)" ]]; then
+        # The local certificate may have only a DNS SAN. Authenticate the local
+        # probe with its public key even if the bind address is not in the SAN.
+        spki=$(openssl x509 -in "$cert" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+        curl --noproxy '*' -k --pinnedpubkey "sha256//$spki" -fsS --max-time 5 "https://$address:${listen##*:}/health"
+    else
+        echo "Dosavadní konfigurace stále používá HTTP. Pro HTTPS nastavte AO_TLS_CERT=$cert a AO_TLS_KEY=$key."
+        curl --noproxy '*' -fsS --max-time 5 "http://$address:${listen##*:}/health"
+    fi
+    echo
 fi
 echo "Služba ai-observatory běží. Adresu, heslo a token najdete příkazem sudo cat $config."

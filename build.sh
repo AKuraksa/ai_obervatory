@@ -33,7 +33,7 @@ fi
 
 admin=()
 if (( EUID != 0 )); then admin=(sudo); fi
-packages=(build-essential ca-certificates curl)
+packages=(build-essential ca-certificates curl openssl)
 # mingw-w64 builds the Windows agent here, so one Debian checkout produces both programs.
 if [[ "$task" != test ]]; then packages+=(musl-tools gcc-mingw-w64-x86-64); fi
 missing=()
