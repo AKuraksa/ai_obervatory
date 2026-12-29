@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use proto::{Activity, Report, Session, Usage, WebHit, PROTOCOL};
 
 use config::Config;
-use procwatch::{Collected, Watcher};
+use procwatch::{Collected, Dropped, Watcher};
 use spool::{Pending, Spool};
 
 const TICK: Duration = Duration::from_secs(2);
@@ -72,7 +72,7 @@ impl Phases {
     }
 }
 
-pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>, period: u64, dropped: u64) -> Report {
+pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>, period: u64, dropped: Dropped) -> Report {
     let mut phases = Phases::new();
     let profiles = win::profiles();
     phases.mark("profily");
@@ -85,9 +85,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     findings.extend(browser::scan(&profiles));
     phases.mark("prohlížeče");
     let mut errors = cfg.errors;
-    if dropped > 0 {
-        errors.push(format!("{dropped} událostí zahozeno kvůli limitu"));
-    }
+    errors.extend(dropped_notes(dropped));
     if !win::is_elevated_or_system() {
         errors.push("agent neběží jako SYSTEM, ostatní profily nemusely být čitelné".into());
     }
@@ -173,8 +171,41 @@ impl LoopOpts {
     }
 }
 
+/// Czech plural: 1, 2–4, other.
+fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    match n {
+        1 => one,
+        2..=4 => few,
+        _ => many,
+    }
+}
+
+/// Agent notes about commands left out of the report. Info commands over the
+/// limit are routine; a lost risky command is reported separately.
+fn dropped_notes(d: Dropped) -> Vec<String> {
+    let mut notes = Vec::new();
+    let risky = d.risky.min(d.total);
+    let info = d.total - risky;
+    if risky > 0 {
+        notes.push(format!(
+            "POZOR: {risky} {} nad limit {} různých příkazů za interval",
+            plural(risky, "rizikový příkaz nezaznamenán", "rizikové příkazy nezaznamenány", "rizikových příkazů nezaznamenáno"),
+            procwatch::MAX_ACTIVITY,
+        ));
+    }
+    if info > 0 {
+        let tail = if risky == 0 { ", rizikové zachyceny všechny" } else { "" };
+        notes.push(format!(
+            "{info} {} nad limit {} za interval{tail}",
+            plural(info, "běžný (info) příkaz nezaznamenán", "běžné (info) příkazy nezaznamenány", "běžných (info) příkazů nezaznamenáno"),
+            procwatch::MAX_INFO_ACTIVITY,
+        ));
+    }
+    notes
+}
+
 fn full_report(p: &Pending, period: u64) -> Report {
-    build_report(p.usage.clone(), p.activity.clone(), p.web.clone(), period, p.dropped)
+    build_report(p.usage.clone(), p.activity.clone(), p.web.clone(), period, Dropped { total: p.dropped, risky: p.dropped_risky })
 }
 
 struct Delivered {
@@ -205,7 +236,7 @@ impl State {
         let (usage, activity, dropped) = lock(&self.collected).map(|mut c| c.drain()).unwrap_or_default();
         let until = now();
         let since = std::mem::replace(&mut self.since, until);
-        Pending { id: String::new(), since, until, dropped, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
+        Pending { id: String::new(), since, until, dropped: dropped.total, dropped_risky: dropped.risky, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
     }
 
     /// Put back current events (never a batch that already went out).
@@ -217,7 +248,7 @@ impl State {
             self.web.entry(w.domain.clone()).and_modify(|e| e.samples += w.samples).or_insert(w);
         }
         if let Some(mut c) = lock(&self.collected) {
-            c.restore(p.usage, p.activity, p.dropped);
+            c.restore(p.usage, p.activity, Dropped { total: p.dropped, risky: p.dropped_risky });
         }
     }
 
@@ -597,7 +628,7 @@ fn main() {
         "scan" => {
             let mut web = HashMap::new();
             dns::sample(&mut web);
-            let report = build_report(vec![], vec![], web.into_values().collect(), 0, 0);
+            let report = build_report(vec![], vec![], web.into_values().collect(), 0, Dropped::default());
             if rest.iter().any(|a| a == "--json") {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             } else {
@@ -613,7 +644,7 @@ fn main() {
             }
             let mut web = HashMap::new();
             dns::sample(&mut web);
-            let report = build_report(vec![], vec![], web.into_values().collect(), 0, 0);
+            let report = build_report(vec![], vec![], web.into_values().collect(), 0, Dropped::default());
             match send(&cfg, &report) {
                 Ok(()) => {
                     println!("Odesláno na {}: {} nástrojů, {} nálezů, {} MCP serverů.", cfg.server, report.installs.len(), report.findings.len(), report.mcp_servers.len());
@@ -694,6 +725,21 @@ mod scan_text_tests {
         let t = scan_text(&Report { hostname: "HOME".into(), ..Default::default() });
         assert!(t.contains("mimo doménu nebo bez GPO"), "{t}");
         assert!(t.contains("OU uživatelů: -"), "{t}");
+    }
+
+    #[test]
+    fn dropped_notes_tell_routine_info_from_lost_risky_commands() {
+        assert!(dropped_notes(Dropped::default()).is_empty());
+        assert_eq!(dropped_notes(Dropped { total: 1867, risky: 0 }),
+            ["1867 běžných (info) příkazů nezaznamenáno nad limit 300 za interval, rizikové zachyceny všechny"]);
+        assert_eq!(dropped_notes(Dropped { total: 3, risky: 0 }),
+            ["3 běžné (info) příkazy nezaznamenány nad limit 300 za interval, rizikové zachyceny všechny"]);
+        assert_eq!(dropped_notes(Dropped { total: 6, risky: 1 }), [
+            "POZOR: 1 rizikový příkaz nezaznamenán nad limit 2000 různých příkazů za interval",
+            "5 běžných (info) příkazů nezaznamenáno nad limit 300 za interval",
+        ]);
+        // A risky count larger than the total (hand-edited spool) does not underflow.
+        assert_eq!(dropped_notes(Dropped { total: 2, risky: 5 }).len(), 1);
     }
 }
 
