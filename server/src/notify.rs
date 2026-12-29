@@ -15,6 +15,8 @@ use message::{Message, Risks};
 pub use delivery::{expire, start};
 pub use page::{dashboard, test_message};
 
+const STATION_INTERVAL: i64 = 3600;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channel {
     Telegram, Slack, Discord, Teams, Json,
@@ -144,21 +146,62 @@ impl Config {
     }
 
     pub fn station_refusal(&self, c: &Connection, host: &str, at: i64, missing: bool) -> Result<()> {
-        let hostname = (self.detail != Detail::Counts).then(|| host.to_owned());
-        let text = if missing { "pokus o hlášení bez klíče u svázané stanice" }
-                   else { "pokus o hlášení s cizím klíčem" };
-        self.queue(c, host, at, Message::StationKey { at, hostname, text: text.into() })
-    }
-
-    fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
-        let payload = serde_json::to_string(&data)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let mut insert = c.prepare("INSERT INTO webhook_queue(hostname,payload,due,channel,created_at) VALUES (?1,?2,?3,?4,?3)")?;
+        // A delayed summary must not sit at the head of the channel's FIFO.
+        let visible = self.detail != Detail::Counts;
         for dest in &self.destinations {
-            insert.execute(params![host,payload,at,dest.channel.name()])?;
+            let channel = dest.channel.name();
+            let immediate: bool = c.query_row("INSERT INTO station_key_alerts
+                (hostname,channel,next_at,pending,include_host) VALUES (?1,?2,?3,1,?4)
+                ON CONFLICT(hostname,channel) DO UPDATE SET
+                    pending=pending+1, include_host=?4 AND (pending=0 OR include_host)
+                RETURNING pending=1 AND job IS NULL AND next_at<=?3",
+                params![host,channel,at,visible], |r| r.get(0))?;
+            if immediate {
+                let text = if missing { "pokus o hlášení bez klíče u svázané stanice" }
+                           else { "pokus o hlášení s cizím klíčem" };
+                enqueue_station(c, channel, host, at, Message::StationKey {
+                    at, count: 1, hostname: visible.then(|| host.to_owned()), text: text.into(),
+                })?;
+            }
         }
         Ok(())
     }
+
+    fn queue(&self, c: &Connection, host: &str, at: i64, data: Message) -> Result<()> {
+        for dest in &self.destinations {
+            enqueue_message(c, dest.channel.name(), host, at, &data)?;
+        }
+        Ok(())
+    }
+}
+
+fn enqueue_message(c: &Connection, channel: &str, host: &str, at: i64, message: &Message) -> Result<i64> {
+    let payload = serde_json::to_string(message)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    c.query_row("INSERT INTO webhook_queue(hostname,payload,due,channel,created_at)
+        VALUES (?1,?2,?3,?4,?3) RETURNING id", params![host,payload,at,channel], |r| r.get(0))
+}
+
+// Both callers hold the writer lock and a transaction. The job reference keeps
+// retries from creating another message for this station before delivery.
+fn enqueue_station(c: &Connection, channel: &str, host: &str, at: i64, message: Message) -> Result<()> {
+    let job = enqueue_message(c, channel, host, at, &message)?;
+    c.execute("UPDATE station_key_alerts SET job=?3,pending=0,next_at=?4 WHERE hostname=?1 AND channel=?2",
+        params![host,channel,job,at+STATION_INTERVAL])?;
+    Ok(())
+}
+
+fn flush_station_summary(c: &Connection, channel: &str, at: i64, detail: Detail) -> Result<()> {
+    let due = c.query_row("SELECT hostname,pending,include_host FROM station_key_alerts
+        WHERE channel=?1 AND pending>0 AND job IS NULL AND next_at<=?2 ORDER BY next_at LIMIT 1",
+        params![channel,at], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as usize,r.get::<_,bool>(2)?)))
+        .optional()?;
+    let Some((host,count,visible)) = due else { return Ok(()) };
+    let tx = c.unchecked_transaction()?;
+    let hostname = (visible && detail != Detail::Counts).then(|| host.clone());
+    let text = format!("Další odmítnutá hlášení kvůli klíči stanice od poslední zprávy · {count}");
+    enqueue_station(&tx, channel, &host, at, Message::StationKey { at, count, hostname, text })?;
+    tx.commit()
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

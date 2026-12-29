@@ -69,6 +69,8 @@ pub(super) enum Message {
     #[serde(rename = "station_key")]
     StationKey {
         at: i64,
+        #[serde(default = "one")]
+        count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         hostname: Option<String>,
         text: String,

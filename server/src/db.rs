@@ -211,7 +211,18 @@ pub const MIGRATIONS: &[&str] = &[
          short_fingerprint TEXT
      );
      CREATE INDEX station_refusals_host ON station_refusals(hostname,id);
-     CREATE INDEX station_refusals_time ON station_refusals(attempted_at);"
+     CREATE INDEX station_refusals_time ON station_refusals(attempted_at);",
+    "CREATE TABLE station_key_alerts (
+         hostname TEXT NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+         channel TEXT NOT NULL,
+         next_at INTEGER NOT NULL,
+         pending INTEGER NOT NULL,
+         include_host INTEGER NOT NULL,
+         job INTEGER UNIQUE REFERENCES webhook_queue(id) ON DELETE SET NULL,
+         PRIMARY KEY(hostname,channel)
+     );
+     CREATE INDEX station_key_due ON station_key_alerts(channel,next_at)
+         WHERE pending>0 AND job IS NULL;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.

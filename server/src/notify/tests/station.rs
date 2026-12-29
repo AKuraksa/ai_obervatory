@@ -75,7 +75,7 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
         assert_eq!(count("SELECT COUNT(*) FROM reports WHERE report_id='forged'"),0);
         assert_eq!(count("SELECT COUNT(*) FROM station_refusals WHERE ip='127.0.0.1'"),2);
     }
-    assert_eq!(queued(&st).await,2);
+    assert_eq!(queued(&st).await,1);
     assert!(attempt(&st,crate::now()+1).await);
     let alert = messages.try_recv().unwrap();
     assert_eq!(alert["type"],"station_key");
@@ -97,9 +97,89 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
     let mut c = st.db.lock().await;
     assert_eq!(stored(&c).0,Some(other));
     db::delete_host(&mut c,"LAB").unwrap();
-    for table in ["station_refusals","hosts","webhook_queue"] {
+    for table in ["station_refusals","station_key_alerts","hosts","webhook_queue"] {
         assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r| r.get::<_,i64>(0)).unwrap(),0);
     }
+}
+
+async fn key_report(st: &crate::Shared, host: &str, at: i64, byte: Option<u8>) -> db::Outcome {
+    let report = proto::Report { hostname: host.into(), ..Default::default() };
+    let wire = byte.map(|b| station::encode_key(&[b;station::KEY_BYTES]));
+    let context = db::Reception { ip:"127.0.0.1", now:at, https:true, config:st.notifications.as_ref(),
+        key:station::presented(wire.as_deref()), required:false };
+    db::receive(&mut *st.db.lock().await,&report,context).unwrap()
+}
+
+#[tokio::test]
+async fn ten_refusals_send_one_immediate_alert_then_nine_in_an_hour_even_after_restart() {
+    let (url,mut messages) = receiver(false).await;
+    let config = configured(&[("AO_WEBHOOK_URL",&url)]);
+    let path = std::env::temp_dir().join(format!("ao-key-alert-{}-{}.db",std::process::id(),crate::now()));
+    let reopen = || {
+        let mut st = state(Some(config.clone()));
+        let inner = Arc::get_mut(&mut st).unwrap();
+        (inner.db,inner.reader) = crate::connections(path.to_str().unwrap()).unwrap();
+        st
+    };
+    {
+        let st = reopen();
+        assert!(matches!(key_report(&st,"LAB",T0,Some(1)).await,db::Outcome::Accepted(_)));
+        for i in 0..10 {
+            let key = if i%2 == 0 { Some(2) } else { None };
+            assert!(matches!(key_report(&st,"lab",T0,key).await,db::Outcome::Refused));
+        }
+        assert_eq!(queued(&st).await,1);
+        assert!(attempt(&st,T0).await);
+        let first = messages.try_recv().unwrap();
+        assert_eq!(first["count"],1);
+        assert_eq!(first["hostname"],"LAB");
+        assert_eq!(first["text"],"pokus o hlášení s cizím klíčem");
+        assert_eq!(queued(&st).await,0);
+    }
+    {
+        let st = reopen();
+        assert_eq!(st.db.lock().await.query_row("SELECT COUNT(*) FROM station_refusals WHERE hostname='LAB'",
+            [], |r| r.get::<_,i64>(0)).unwrap(),10);
+        assert!(!attempt(&st,T0+3599).await && messages.try_recv().is_err());
+        assert!(attempt(&st,T0+3600).await);
+        let summary = messages.try_recv().unwrap();
+        assert_eq!(summary["type"],"station_key");
+        assert_eq!(summary["hostname"],"LAB");
+        assert_eq!(summary["count"],9);
+        assert!(summary["text"].as_str().unwrap().ends_with("· 9"));
+        assert!(!attempt(&st,T0+7200).await && messages.try_recv().is_err());
+        assert_eq!(queued(&st).await,0);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn station_intervals_are_independent_and_start_at_delivery() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_DETAIL","counts")])));
+    for host in ["LAB1","LAB2"] {
+        key_report(&st,host,T0,Some(1)).await;
+        key_report(&st,host,T0,Some(2)).await;
+        key_report(&st,host,T0,Some(3)).await;
+    }
+    // A delayed first delivery must not cause back-to-back summaries.
+    assert!(attempt(&st,T0+4000).await);
+    assert!(attempt(&st,T0+4001).await);
+    for _ in 0..2 {
+        assert_eq!(messages.try_recv().unwrap()["text"],"pokus o hlášení s cizím klíčem");
+    }
+    key_report(&st,"LAB1",T0+5000,None).await;
+    assert!(!attempt(&st,T0+7599).await);
+    for (offset,count) in [(7600,2),(7601,1)] {
+        assert!(attempt(&st,T0+offset).await);
+        let data = messages.try_recv().unwrap();
+        assert_eq!(data["count"],count);
+        assert!(!data.to_string().contains("LAB"));
+    }
+    key_report(&st,"LAB1",T0+7602,Some(2)).await;
+    assert!(!attempt(&st,T0+11199).await);
+    assert!(attempt(&st,T0+11200).await);
+    assert_eq!(messages.try_recv().unwrap()["count"],1);
 }
 
 #[tokio::test]

@@ -91,6 +91,7 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
     let at = now / 1000;
     let (id,attempts,part,payload,events,created) = {
         let c = db.blocking_lock();
+        super::flush_station_summary(&c, channel, at, config.detail)?;
         // Inspect the head BEFORE testing due time so a delayed retry cannot be overtaken.
         let head = c.query_row("SELECT id,attempts,part,created_at,due,batch_until IS NOT NULL,
                 COALESCE(next_send_ms,0)
@@ -156,6 +157,9 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
             tx.execute("UPDATE webhook_queue SET part=part+1,attempts=0,permanent_failures=0 WHERE id=?1",[id])?;
         }
         Ok(false) => {
+            // Start the full quiet hour at delivery, even after a long outage.
+            tx.execute("UPDATE station_key_alerts SET next_at=?2 WHERE job=?1",
+                params![id,(finished_ms+999)/1000+super::STATION_INTERVAL])?;
             tx.execute("UPDATE notification_status SET delivered_at=?2 WHERE channel=?1",params![channel,finished])?;
             tx.execute("DELETE FROM webhook_queue WHERE id=?1",[id])?;
         }
