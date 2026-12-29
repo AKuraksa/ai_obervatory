@@ -123,11 +123,12 @@ header nav {display:grid; gap:2px}
 .identity button {min-height:34px; padding:5px 14px; background:var(--surface); color:var(--ink); border-color:var(--line-strong)}
 .identity button:hover {background:var(--hover)}
 .topbar .theme-label {position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap}
-.topbar .theme {margin:0; min-width:230px}
-.theme {display:flex; gap:2px; margin:10px 0 0; padding:3px; border-radius:9px; background:var(--sunken)}
-.theme a {flex:1; display:flex; align-items:center; justify-content:center; min-height:30px; padding:4px 6px; font-size:12.5px; border-radius:7px; color:var(--ink-2)}
+.topbar .theme {margin:0}
+.theme {display:inline-flex; gap:2px; margin:10px 0 0; padding:3px; border-radius:9px; background:var(--sunken)}
+.theme a {display:flex; align-items:center; justify-content:center; width:32px; height:30px; border-radius:7px; color:var(--muted)}
 .theme a:hover {text-decoration:none; color:var(--ink)}
-.theme [aria-current=true] {background:var(--surface); color:var(--ink); font-weight:650; box-shadow:var(--shadow)}
+.theme svg {width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linejoin:round; stroke-linecap:round}
+.theme [aria-current=true] {background:var(--surface); color:var(--accent-text); box-shadow:var(--shadow)}
 .theme-label {display:block; margin:12px 12px 0; font-size:11.5px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--muted)}
 
 /* Sign-in */
@@ -137,7 +138,7 @@ body.signin {padding:20px; display:grid; min-height:100vh; place-items:center}
 .signin h1 {margin:12px 0 4px}
 .signin .banner form {display:grid; gap:16px; margin-top:18px}
 .signin .theme-label {margin:24px 0 0}
-.signin .theme {margin-top:6px; max-width:280px}
+.signin .theme {margin-top:6px}
 
 /* Layout helpers */
 .heading,.actions,.manage,.pager {display:flex; flex-wrap:wrap; align-items:center; gap:12px 20px}

@@ -196,13 +196,24 @@ pub(crate) fn head(title: &str) -> String {
     )
 }
 
-/// Three links that store the preference in a cookie, no JavaScript.
+/// Three icon links that store the preference in a cookie, no JavaScript.
+/// The name stays available as the accessible name and as a tooltip.
 pub(crate) fn theme_switch() -> String {
+    const MONITOR: &str = "M3 4h18v12H3zM8 20h8M12 16v4";
+    const SUN: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
+    const MOON: &str = "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z";
     let current = Theme::current();
     let mut html = String::from(r#"<span class="theme-label" id="theme-label">Vzhled</span><div class="theme" role="group" aria-labelledby="theme-label">"#);
-    for (theme, key, label) in [(Theme::Auto, "auto", "Systém"), (Theme::Light, "light", "Světlý"), (Theme::Dark, "dark", "Tmavý")] {
+    for (theme, key, label, icon) in [
+        (Theme::Auto, "auto", "Podle systému", MONITOR),
+        (Theme::Light, "light", "Světlý", SUN),
+        (Theme::Dark, "dark", "Tmavý", MOON),
+    ] {
         let on = if theme == current { r#" aria-current="true""# } else { "" };
-        let _ = write!(html, r#"<a href="/theme?set={key}" rel="nofollow"{on}>{label}</a>"#);
+        let _ = write!(
+            html,
+            r#"<a href="/theme?set={key}" rel="nofollow"{on} title="{label}" aria-label="{label}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{icon}"/></svg></a>"#
+        );
     }
     html.push_str("</div>");
     html
@@ -1146,6 +1157,10 @@ mod theme_tests {
         assert!(dark.starts_with(r#"<!doctype html><html lang="cs" data-theme="dark">"#));
         assert!(dark.contains(r#"href="/theme?set=dark" rel="nofollow" aria-current="true""#));
         assert!(dark.contains(r#"<a href="/hosts" aria-current="page">"#));
+        // Icons only, but every choice keeps a name for screen readers and a tooltip.
+        for label in ["Podle systému", "Světlý", "Tmavý"] {
+            assert!(dark.contains(&format!(r#"title="{label}" aria-label="{label}"><svg aria-hidden="true""#)));
+        }
         assert!(!dark.contains("<script"));
     }
 
