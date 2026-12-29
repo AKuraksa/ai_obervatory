@@ -28,6 +28,7 @@ mod risks;
 mod history;
 mod report;
 mod notify;
+mod availability;
 mod tls;
 use axum::serve::ListenerExt;
 use filters::View;
@@ -454,6 +455,24 @@ async fn main() {
         _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
     };
     let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, auth, retention_days, agent_dir, notifications });
+
+    // Record timeouts even without dashboard traffic or notification channels.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                every.tick().await;
+                let mut c = st.db.clone().lock_owned().await;
+                let config = st.notifications.clone();
+                match tokio::task::spawn_blocking(move || availability::check(&mut c, now(), config.as_ref())).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(e)) => eprintln!("Kontrola dostupnosti stanic selhala: {e}"),
+                    Err(e) => eprintln!("availability: {e}"),
+                }
+            }
+        });
+    }
 
     // Refresh today's snapshot and enforce retention together every hour.
     {

@@ -161,6 +161,9 @@ textarea {resize:vertical; border:1px solid #7d8f9e; padding:10px; border-radius
 .totals .v {font-size:24px; line-height:1.35}
 .totals .l {font-size:13px; line-height:1.35}
 .totals .high .v {color:var(--red)}
+.totals .availability .v {font-size:19px}
+.availability .l a {display:inline-block}
+.station-history {max-height:18rem; overflow:auto}
 .overview .grid2 {gap:16px}
 .overview .grid2>div {min-width:0}
 .overview .grid2 h2,.attention .heading {margin:20px 0 9px; font-size:17px}

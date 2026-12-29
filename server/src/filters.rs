@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use rusqlite::{params_from_iter, Connection, Row, ToSql};
 
 use crate::web::{enc, esc};
+use crate::availability::STATES;
 
 pub type Query = HashMap<String, String>;
 
@@ -69,8 +70,14 @@ matches AS (
     UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
 ),
+station_status AS (
+    SELECT *, CASE WHEN deadline IS NULL THEN state WHEN deadline<=?9 THEN 'missing' ELSE 'online' END AS status,
+        CASE WHEN deadline<=?9 THEN deadline ELSE COALESCE(state_since,last_seen) END AS since
+    FROM main.station_clock
+),
 hosts AS (
-    SELECT * FROM main.hosts h WHERE (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
+    SELECT * FROM station_status WHERE (?15='' OR status=?15)
+    AND (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
         (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
           OR EXISTS (SELECT 1 FROM json_each(sessions) WHERE instr(lower(value->>'user'),lower(?5)))
           OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
@@ -94,6 +101,7 @@ pub struct View {
     pub ou: String,
     pub tool: String,
     state: String,
+    status: String,
     controls: &'static str,
     min: i64,
     text: String,
@@ -131,6 +139,9 @@ impl View {
             ou: query.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default(),
             tool: if known { tool.into() } else { String::new() },
             controls: crate::db::controls(),
+            status: if path == "/hosts" && STATES.iter().any(|(key,_)| *key == get("state")) {
+                get("state").into()
+            } else { String::new() },
             state: match (path, get("state")) {
                 ("/findings" | "/host" | "/user", state @ ("new" | "mitigated" | "accepted" | "resolved" | "active" | "short" | "open")) => state,
                 ("/findings" | "/host" | "/user", _) => "all",
@@ -148,9 +159,9 @@ impl View {
 
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
     // ?11 excludes the offered build when listing stations with a different version.
-    fn bind(&self) -> [&dyn ToSql; 14] {
+    fn bind(&self) -> [&dyn ToSql; 15] {
         let exclude: &dyn ToSql = if self.other_agent { &self.available_agent } else { &rusqlite::types::Null };
-        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou, &self.state, &self.controls]
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou, &self.state, &self.controls, &self.status]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -199,10 +210,24 @@ impl View {
         c.query_row(&format!("{} {sql}", self.filters()), self.bind(), |r| r.get(0)).unwrap_or(0)
     }
 
+    pub fn station_counts(&self, c: &Connection) -> rusqlite::Result<[i64; 4]> {
+        c.query_row(&format!("{} SELECT COUNT(*) FILTER(WHERE status='online'),
+            COUNT(*) FILTER(WHERE status='shutdown'), COUNT(*) FILTER(WHERE status='stop'),
+            COUNT(*) FILTER(WHERE status='missing') FROM hosts", self.filters()),
+            self.bind(), |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+    }
+
+    pub fn station_status(&self, c: &Connection) -> rusqlite::Result<(String,i64,i64,bool)> {
+        c.query_row(&format!("{} SELECT status,since,boot_time,missing_recorded
+            FROM station_status WHERE hostname=?6", self.filters()), self.bind(),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    }
+
     pub fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
+        if !self.status.is_empty() { let _ = write!(s, "&amp;state={}", self.status); }
         if self.other_agent {
             s.push_str("&amp;agent=other");
         }
@@ -250,6 +275,14 @@ impl View {
             s.push_str(r#"<label>Stav nálezu<select name="state">"#);
             for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("short","Krátkodobé")] {
                 option(&mut s, key, name, self.state == key);
+            }
+            s.push_str("</select></label>");
+        }
+        if self.path == "/hosts" {
+            s.push_str(r#"<label>Stav stanice<select name="state">"#);
+            option(&mut s, "", "Všechny", self.status.is_empty());
+            for (key, name) in STATES {
+                option(&mut s, key, name, self.status == key);
             }
             s.push_str("</select></label>");
         }

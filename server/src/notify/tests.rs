@@ -91,7 +91,9 @@ async fn no_webhook_without_url_and_invalid_settings_are_rejected() {
     receive(&st,INPUT).await;
     assert_eq!(queued(&st).await,0);
     let url = "http://127.0.0.1/";
-    for pair in [("AO_NOTIFY_DETAIL","other"),("AO_WEBHOOK_MIN","bad"),("AO_DAILY_DIGEST","25:30")] {
+    for pair in [("AO_NOTIFY_DETAIL","other"),("AO_WEBHOOK_MIN","bad"),("AO_DAILY_DIGEST","25:30"),
+        ("AO_NOTIFY_OFFLINE_HOURS","-1"),("AO_NOTIFY_OFFLINE_HOURS","bad"),
+        ("AO_NOTIFY_STOP_DELAY","-1"),("AO_NOTIFY_STOP_DELAY","1.5")] {
         assert!(parse(&[("AO_WEBHOOK_URL",url),pair]).is_err());
     }
 }
@@ -420,6 +422,176 @@ async fn insert(st: &crate::Shared, r: &proto::Report, at: i64) {
 
 async fn attempt(st: &crate::Shared, at: i64) -> bool {
     dispatch_at(st,0,3,at*1000).await.unwrap()
+}
+
+#[tokio::test]
+async fn zero_delay_stop_joins_findings_only_once_and_shutdown_is_silent() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_STOP_DELAY","0")])));
+    receive(&st,INPUT).await;
+    receive(&st,r#"{"hostname":"OFF","state":"shutdown"}"#).await;
+    for _ in 0..2 {
+        receive(&st,r#"{"hostname":"lab","state":"stop"}"#).await;
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(attempt(&st,crate::now()+61).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["hostname"],"LAB");
+    assert_eq!(body["total"],2);
+    assert_eq!(body["counts"]["high"],2);
+    assert!(body.to_string().contains("Agent zastaven bez vypnutí počítače"));
+    assert_eq!(queued(&st).await,0);
+}
+
+#[tokio::test]
+async fn quick_restart_cancels_stop_without_hiding_the_transition() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")])));
+    for (i,next) in ["start","resume","","shutdown"].into_iter().enumerate() {
+        let mut r = proto::Report { hostname:format!("LAB{i}"),state:"stop".into(),..Default::default() };
+        insert(&st,&r,T0).await;
+        {
+            let c = st.db.lock().await;
+            let mut view = crate::filters::View::new(&c,&Default::default(),"/host",T0);
+            view.host = r.hostname.clone();
+            assert_eq!(view.station_status(&c).unwrap().0,"stop");
+            let html = crate::web::host(&c,&view).unwrap();
+            assert!(html.contains("Agent zastaven"));
+        }
+        r.state = next.into();
+        insert(&st,&r,T0+60).await;
+    }
+    assert_eq!(queued(&st).await,0);
+    assert!(!attempt(&st,T0+601).await);
+    assert!(messages.try_recv().is_err());
+    let c = st.db.lock().await;
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM station_events WHERE state='stop' AND at=?1",
+        [T0],|r| r.get::<_,i64>(0)).unwrap(),4);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM pending_stops",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+}
+
+#[tokio::test]
+async fn fleet_update_only_alerts_for_the_station_that_stays_stopped() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url)])));
+    for (count,signal,at) in [(300,"stop",T0),(299,"start",T0+60)] {
+        for i in 1..=count {
+            let r = proto::Report {hostname:format!("LAB{i}"),state:signal.into(),..Default::default()};
+            insert(&st,&r,at).await;
+        }
+    }
+    assert!(!attempt(&st,T0+599).await);
+    assert!(!attempt(&st,T0+600).await);
+    assert!(attempt(&st,T0+660).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["hostname"],"LAB300");
+    assert_eq!(body["total"],1);
+    assert_eq!(body["risks"][0]["code"],"station.stop");
+    assert_eq!(queued(&st).await,0);
+}
+
+#[tokio::test]
+async fn pending_stop_survives_restart_and_fires_once_at_the_original_deadline() {
+    let (url,mut messages) = receiver(false).await;
+    let path = std::env::temp_dir().join(format!("ao-stop-{}-{}.db",std::process::id(),crate::now()));
+    let config = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0")]);
+    let stopped = proto::Report {hostname:"LAB".into(),state:"stop".into(),..Default::default()};
+    {
+        let mut c = Connection::open(&path).unwrap();
+        for sql in &db::MIGRATIONS[..17] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("PRAGMA user_version=17;
+            INSERT INTO hosts(hostname,first_seen,last_seen,state) VALUES ('OLD',1,2,'stop')").unwrap();
+        db::migrate(&mut c).unwrap();
+        db::ingest_with_notifications(&mut c,&stopped,"127.0.0.1",T0,false,Some(&config)).unwrap();
+    }
+    for restart in 0..2 {
+        let mut st = state(Some(config.clone()));
+        Arc::get_mut(&mut st).unwrap().db = Arc::new(tokio::sync::Mutex::new(db::open(path.to_str().unwrap()).unwrap()));
+        if restart == 0 {
+            assert_eq!(queued(&st).await,0);
+            assert!(!attempt(&st,T0+599).await);
+            assert!(attempt(&st,T0+600).await);
+            let body = messages.try_recv().unwrap();
+            assert_eq!(body["hostname"],"LAB");
+            assert_eq!(body["risks"][0]["code"],"station.stop");
+            assert_eq!(body["counts"]["high"],1);
+        } else {
+            assert!(!attempt(&st,T0+1200).await);
+            assert!(messages.try_recv().is_err());
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn custom_stop_delay_does_not_block_findings_or_extend_on_retry() {
+    let (url,mut messages) = receiver(false).await;
+    let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_STOP_DELAY","120"),
+        ("AO_NOTIFY_BATCH","30")])));
+    let stop = proto::Report {hostname:"LAB".into(),state:"stop".into(),..Default::default()};
+    insert(&st,&stop,T0).await;
+    insert(&st,&report("OTHER"),T0+1).await;
+    assert!(attempt(&st,T0+31).await);
+    assert_eq!(messages.try_recv().unwrap()["hostname"],"OTHER");
+    insert(&st,&stop,T0+60).await;
+    assert!(!attempt(&st,T0+119).await);
+    assert_eq!(queued(&st).await,0);
+    // The restart arrives after the grace period but before the next worker poll.
+    insert(&st,&proto::Report {hostname:"LAB".into(),state:"start".into(),..Default::default()},T0+121).await;
+    assert_eq!(queued(&st).await,1);
+    insert(&st,&report("NEXT"),T0+122).await;
+    assert!(!attempt(&st,T0+150).await);
+    assert!(attempt(&st,T0+151).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["total"],2);
+    assert_eq!(body["station_count"],2);
+    assert!(body.to_string().contains("station.stop"));
+    assert!(!attempt(&st,T0+900).await);
+}
+
+#[tokio::test]
+async fn offline_alert_is_optional_filtered_batched_and_once_per_gap() {
+    let (url,mut messages) = receiver(false).await;
+    let defaults = configured(&[("AO_WEBHOOK_URL",&url)]);
+    let high = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_OFFLINE_HOURS","1")]);
+    let config = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_OFFLINE_HOURS","1"),
+        ("AO_WEBHOOK_MIN","medium"),("AO_NOTIFY_DETAIL","counts")]);
+    let st = state(Some(config.clone()));
+    let limit = T0+2100+3600;
+    let check = |c: &mut Connection,at,cfg| crate::availability::check(c,at,Some(cfg)).unwrap();
+    {
+        let mut c = st.db.lock().await;
+        for host in ["LAB","LAB2"] {
+            db::ingest(&mut c,&proto::Report {hostname:host.into(),..Default::default()},"127.0.0.1",T0).unwrap();
+        }
+        check(&mut c,limit,&config);
+        check(&mut c,limit+1,&defaults);
+        check(&mut c,limit+2,&high);
+    }
+    assert_eq!(queued(&st).await,0);
+    {
+        let mut c = st.db.lock().await;
+        check(&mut c,limit+3,&config);
+        check(&mut c,limit+4,&config);
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(!attempt(&st,limit+62).await);
+    assert!(attempt(&st,limit+63).await);
+    let body = messages.try_recv().unwrap();
+    assert_eq!(body["station_count"],2);
+    assert_eq!(body["counts"]["medium"],2);
+    assert_eq!(body["risks"][0]["code"],"station.missing");
+    assert!(!body.to_string().contains("LAB"));
+    assert!(body["url"].as_str().unwrap().ends_with("/hosts"));
+    {
+        let mut c = st.db.lock().await;
+        check(&mut c,limit+100,&config);
+        db::ingest(&mut c,&serde_json::from_str(EMPTY).unwrap(),"127.0.0.1",limit+101).unwrap();
+        check(&mut c,limit+101+5701,&config);
+    }
+    assert_eq!(queued(&st).await,1);
+    assert!(attempt(&st,limit+6000).await);
+    assert_eq!(messages.try_recv().unwrap()["total"],1);
 }
 
 #[tokio::test]
