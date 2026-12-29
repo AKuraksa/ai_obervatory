@@ -30,7 +30,6 @@ mod web;
 mod filters;
 mod risks;
 mod history;
-mod report;
 mod notify;
 mod availability;
 mod tls;
@@ -181,26 +180,20 @@ fn same_origin(headers: &HeaderMap, https: bool) -> bool {
 // A single deferred transaction keeps the whole page on one WAL snapshot.
 async fn read_dashboard(st: &Shared, render: impl FnOnce(&Connection) -> Response + Send + 'static) -> Response {
     let viewer = auth::VIEWER.try_with(Clone::clone).ok();
+    // Task-locals do not cross into the blocking pool: carry them over.
+    let prefs = web::Prefs::current();
     let mut reader = st.reader.clone().lock_owned().await;
     tokio::task::spawn_blocking(move || {
         let Ok(tx) = reader.transaction() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-        match viewer {
+        web::PREFS.sync_scope(prefs, || match viewer {
             Some(user) => auth::VIEWER.sync_scope(user, || render(&tx)),
             None => render(&tx),
-        }
+        })
     }).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + 'static) -> Response {
     read_dashboard(st, move |c| Html(render(c)).into_response()).await
-}
-
-async fn p_report(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    let ou: String = q.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default();
-    read_dashboard(&st, move |c| match report::page(c, now(), &ou) {
-        Ok(html) => Html(html).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }).await
 }
 
 async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
@@ -585,7 +578,6 @@ async fn serve(state: Shared, listener: tokio::net::TcpListener, identity: Optio
 fn dashboard(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/", get(p_overview))
-        .route("/report", get(p_report))
         .route("/notifications", get(notify::dashboard))
         .route("/notifications/test", post(notify::test_message))
         .route("/hosts", get(p_hosts))
@@ -783,7 +775,6 @@ mod tests {
         db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
         let html = web::overview(&c, &filtered(&c, "/"));
         assert!(html.contains("Stanice s AI (0") && !html.contains("Visual Studio Code"));
-        assert!(report::page(&c,t,"").unwrap().contains("<strong>0</strong>Uživatelé s AI"));
         r.hostname = "LAB02".into();
         r.installs.push(Install { name: "GitHub Copilot".into(), tool: "ext-copilot".into(),
             category: "ide-extension".into(), user: Some("developer".into()), ..Default::default() });
@@ -792,11 +783,9 @@ mod tests {
         let all = history::trend(&c,t,"","").unwrap();
         assert_eq!((all.stations, all.users), (vec![1],vec![1]));
         assert_eq!(history::trend(&c,t,"vscode","").unwrap().stations, [0]);
-        let report = report::page(&c,t,"").unwrap();
-        assert!(report.contains("<strong>1</strong>Stanice s AI") && report.contains("<strong>1</strong>Uživatelé s AI"));
         let overview = web::overview(&c, &filtered(&c, "/"));
         assert!(overview.contains("Stanice s AI (50"));
-        for html in [report, overview, web::tools(&c, &filtered(&c, "/tools"))] {
+        for html in [overview, web::tools(&c, &filtered(&c, "/tools"))] {
             assert!(html.contains("GitHub Copilot") && !html.contains("Visual Studio Code"));
         }
         let hosts = web::hosts(&c, &filtered(&c, "/hosts?sort=count&dir=desc"));
@@ -852,10 +841,6 @@ mod tests {
         }
         let overview = web::overview(&c,&filtered(&c,"/"));
         assert!(overview.contains("Vysoká rizika na 0 stanicích") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
-        let report = report::page(&c,t+1,"").unwrap();
-        assert!(report.contains("Codex: plný přístup k systému a nikdy se neptá <b>× 1"));
-        assert!(!report.contains("codex.yolo") && !report.contains("=Policy"));
-        assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert!(web::export(&c,"findings").unwrap().contains("\"'=Policy"));
         db::ingest(&mut c,&legacy,"127.0.0.1",t+2).unwrap();
@@ -937,7 +922,6 @@ mod tests {
         assert!(overview.contains("Vysoká rizika na 1 stanici"));
         assert!(overview.contains("state=short") && overview.contains("(7 dní)</a> · <strong>2</strong>"));
         assert_eq!(web::findings(&c,&filtered(&c,"/findings?state=short&days=7")).matches("trvalo").count(),2);
-        assert!(report::page(&c,now,"").unwrap().contains("otevření, je <b>2</b>"));
         let csv = web::export(&c,"findings").unwrap();
         assert!(csv.contains("\"zmizelo\";\"trvání v sekundách\"") && csv.contains(";\"5\"\r\n"));
         assert_eq!(risks::duration(3*3600), "3 h");
@@ -1036,11 +1020,8 @@ mod tests {
         machine.computer_ou = "Org/IT2".into();
         db::ingest(&mut c,&machine,"127.0.0.1",now).unwrap();
         assert!(web::browser_summary(&c,"").unwrap().contains(r#"Ikona Copilotu v Edge</td><td class="num">2</td>"#));
-        for html in [web::overview(&c,&filtered(&c,"/?ou=Org%2FIT")), report::page(&c,now,"Org/IT").unwrap()] {
-            assert!(html.contains(&web::browser_summary(&c,"Org/IT").unwrap()));
-        }
-        let report = report::page(&c,now,"").unwrap();
-        assert!(report.contains("Informativní<strong>0 ") && report.contains("Žádné nové aktivní"));
+        let overview = web::overview(&c,&filtered(&c,"/?ou=Org%2FIT"));
+        assert!(overview.contains(&web::browser_summary(&c,"Org/IT").unwrap()));
         assert!(!db::change_finding(&c,1,"accepted","test",now).unwrap());
         assert!(!risks::detail(&c,1).unwrap().unwrap().contains("Přijmout riziko"));
     }

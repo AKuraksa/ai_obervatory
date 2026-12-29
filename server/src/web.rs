@@ -97,36 +97,241 @@ fn tool_link(id: &str, name: &str) -> String {
     format!("<a href=\"/tool/{}\">{}</a>", enc(id), esc(name))
 }
 
+/// Colour theme chosen by the viewer. `Auto` follows the system setting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// Name of the theme cookie. It holds only `light` or `dark`.
+pub const THEME_COOKIE: &str = "ao_theme";
+/// Name of the side rail cookie. It holds only `collapsed`.
+pub const RAIL_COOKIE: &str = "ao_rail";
+
+/// Display preferences of one browser, kept in cookies. Nothing else is stored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Prefs {
+    pub theme: Theme,
+    /// The side rail shows icons only.
+    pub collapsed: bool,
+}
+
+tokio::task_local! {
+    /// Set per request by `auth::access`, read while rendering.
+    pub static PREFS: Prefs;
+}
+
+fn cookie<'a>(headers: &'a axum::http::HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(move |pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+impl Prefs {
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        Self {
+            theme: Theme::from_headers(headers),
+            collapsed: cookie(headers, RAIL_COOKIE).any(|v| v == "collapsed"),
+        }
+    }
+
+    pub fn current() -> Self {
+        PREFS.try_with(|p| *p).unwrap_or_default()
+    }
+}
+
+impl Theme {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        cookie(headers, THEME_COOKIE).find_map(Self::parse).unwrap_or(Self::Auto)
+    }
+
+    pub fn current() -> Self {
+        Prefs::current().theme
+    }
+
+    /// Attributes for `<html>`: an explicit choice overrides the system setting.
+    pub fn html_attrs(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::Light => r#" data-theme="light""#,
+            Self::Dark => r#" data-theme="dark""#,
+        }
+    }
+
+    fn color_scheme(self) -> &'static str {
+        match self {
+            Self::Auto => "light dark",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// `<head>` shared by the dashboard and the sign-in pages.
+pub(crate) fn head(title: &str) -> String {
+    let prefs = Prefs::current();
+    let theme = prefs.theme;
+    format!(
+        r#"<!doctype html><html lang="cs"{}{}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta name="color-scheme" content="{}"><title>{} · AI Observatory</title><style>{CSS}</style></head>"#,
+        theme.html_attrs(),
+        if prefs.collapsed { r#" data-rail="collapsed""# } else { "" },
+        theme.color_scheme(),
+        esc(title)
+    )
+}
+
+/// Three icon links that store the preference in a cookie, no JavaScript.
+/// The name stays available as the accessible name and as a tooltip.
+pub(crate) fn theme_switch() -> String {
+    const MONITOR: &str = "M3 4h18v12H3zM8 20h8M12 16v4";
+    const SUN: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
+    const MOON: &str = "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z";
+    let current = Theme::current();
+    let mut html = String::from(r#"<span class="theme-label" id="theme-label">Vzhled</span><div class="theme" role="group" aria-labelledby="theme-label">"#);
+    for (theme, key, label, icon) in [
+        (Theme::Auto, "auto", "Podle systému", MONITOR),
+        (Theme::Light, "light", "Světlý", SUN),
+        (Theme::Dark, "dark", "Tmavý", MOON),
+    ] {
+        let on = if theme == current { r#" aria-current="true""# } else { "" };
+        let _ = write!(
+            html,
+            r#"<a href="/theme?set={key}" rel="nofollow"{on} title="{label}" aria-label="{label}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{icon}"/></svg></a>"#
+        );
+    }
+    html.push_str("</div>");
+    html
+}
+
+/// Only a local path from the Referer, so the redirect never leaves the server.
+fn back_path(headers: &axum::http::HeaderMap) -> String {
+    let referer = headers
+        .get(axum::http::header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let path = referer
+        .split_once("://")
+        .map(|(_, rest)| rest.find('/').map_or("/", |i| &rest[i..]))
+        .unwrap_or("/");
+    let path = path.split('#').next().unwrap_or("/");
+    let safe = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.starts_with("/theme")
+        && !path.starts_with("/rail")
+        && !path.starts_with("/logout");
+    if safe { path.to_string() } else { "/".into() }
+}
+
+/// `GET /theme?set=auto|light|dark`: a display preference, no data changes.
+pub async fn set_theme(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let cookie = match q.get("set").and_then(|v| Theme::parse(v)) {
+        Some(Theme::Auto) => format!("{THEME_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"),
+        Some(Theme::Light) => format!("{THEME_COOKIE}=light; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"),
+        Some(Theme::Dark) => format!("{THEME_COOKIE}=dark; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"),
+        None => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+    };
+    (
+        [(axum::http::header::SET_COOKIE, cookie)],
+        axum::response::Redirect::to(&back_path(&headers)),
+    )
+        .into_response()
+}
+
+/// `GET /rail?set=collapsed|expanded`: show the side rail as icons only, or in full.
+pub async fn set_rail(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let cookie = match q.get("set").map(String::as_str) {
+        Some("collapsed") => format!("{RAIL_COOKIE}=collapsed; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"),
+        Some("expanded") => format!("{RAIL_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"),
+        _ => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+    };
+    (
+        [(axum::http::header::SET_COOKIE, cookie)],
+        axum::response::Redirect::to(&back_path(&headers)),
+    )
+        .into_response()
+}
+
+/// One item of the side rail. With the rail collapsed only the icon shows: the
+/// label stays for screen readers and appears as a tooltip.
+pub(crate) fn nav_link(href: &str, label: &str, icon: &str, active: &str, badge: &str) -> String {
+    let on = if href == active { r#" aria-current="page""# } else { "" };
+    let tip = if Prefs::current().collapsed { format!(r#" title="{label}""#) } else { String::new() };
+    format!(r#"<a href="{href}"{on}{tip}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{icon}"/></svg><span class="t">{label}</span>{badge}</a>"#)
+}
+
+fn rail_toggle() -> &'static str {
+    if Prefs::current().collapsed {
+        r#"<a class="rail-toggle" href="/rail?set=expanded" rel="nofollow" title="Rozbalit panel" aria-label="Rozbalit postranní panel"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16M13 10l2 2-2 2"/></svg></a>"#
+    } else {
+        r#"<a class="rail-toggle" href="/rail?set=collapsed" rel="nofollow" title="Sbalit panel na ikony" aria-label="Sbalit postranní panel na ikony"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM9 4v16M16 10l-2 2 2 2"/></svg></a>"#
+    }
+}
+
 pub fn layout(title: &str, active: &str, body: &str) -> String {
-    let nav = [
-        ("/", "Přehled", "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"),
-        ("/hosts", "Stanice", "M3 4h18v13H3zM12 17v4M8 21h8"),
-        ("/coverage", "Pokrytí", "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M8 12l3 3 5-6"),
-        ("/users", "Uživatelé", "M5 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M2 21a7 6 0 0 1 14 0M17 5a4 4 0 0 1 0 7M18 15q4 1 4 6"),
-        ("/tools", "Nástroje", "M12 2l10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"),
-        ("/findings", "Rizika", "M12 2l9 4v6q-1 6-9 10-8-4-9-10V6zM12 8v4m0 4h.01"),
-        ("/catalog", "Katalog rizik", "M4 3h16v18H4zM8 3v18M11 8h6M11 12h6"),
-        ("/activity", "Příkazy agentů", "M2 4h20v16H2zM6 9l3 3-3 3M12 15h5"),
-        ("/mcp", "MCP servery", "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1"),
-        ("/report", "Report pro vedení", "M5 2h10l4 4v16H5zM9 10h6M9 14h6M9 18h4"),
-        ("/notifications", "Upozornění", "M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20a2 2 0 0 0 4 0M12 1v2"),
-        ("/web", "Webové AI", "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20"),
+    let groups: [(&str, &[(&str, &str, &str)]); 3] = [
+        ("Monitoring", &[
+            ("/", "Přehled", "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"),
+            ("/hosts", "Stanice", "M3 4h18v13H3zM12 17v4M8 21h8"),
+            ("/coverage", "Pokrytí", "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M8 12l3 3 5-6"),
+            ("/web", "Webové AI", "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20"),
+        ]),
+        ("Inventář", &[
+            ("/users", "Uživatelé", "M5 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M2 21a7 6 0 0 1 14 0M17 5a4 4 0 0 1 0 7M18 15q4 1 4 6"),
+            ("/tools", "Nástroje", "M12 2l10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"),
+            ("/mcp", "MCP servery", "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1"),
+        ]),
+        ("Rizika", &[
+            ("/findings", "Rizika", "M12 2l9 4v6q-1 6-9 10-8-4-9-10V6zM12 8v4m0 4h.01"),
+            ("/activity", "Příkazy agentů", "M2 4h20v16H2zM6 9l3 3-3 3M12 15h5"),
+            ("/catalog", "Katalog rizik", "M4 3h16v18H4zM8 3v18M11 8h6M11 12h6"),
+        ]),
     ];
     let mut n = String::new();
-    for (href, label, icon) in nav {
-        let on = if href == active { r#" aria-current="page""# } else { "" };
-        let _ = write!(n, r#"<a href="{href}"{on}><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{icon}"/></svg>{label}</a>"#);
+    for (group, items) in groups {
+        let _ = write!(n, r#"<div class="nav-group"><span class="nav-label">{group}</span>"#);
+        for (href, label, icon) in items {
+            n.push_str(&nav_link(href, label, icon, active, ""));
+        }
+        n.push_str("</div>");
     }
-    n.push_str(&crate::auth::navigation(active));
-    format!(r##"<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>{} · AI Observatory</title><style>{CSS}</style></head><body>
+    let (admin, identity) = crate::auth::navigation(active);
+    if !admin.is_empty() {
+        let _ = write!(n, r#"<div class="nav-group"><span class="nav-label">Správa</span>{admin}</div>"#);
+    }
+    format!(r##"{}<body>
         <a class="skip" href="#content">Přejít na obsah</a>
         <header><a class="brand" href="/"><svg viewBox="0 0 36 36" aria-hidden="true">
         <circle cx="18" cy="18" r="13"/><ellipse cx="18" cy="18" rx="18" ry="6" transform="rotate(-36 18 18)"/>
-        <circle cx="18" cy="18" r="3" fill="currentColor"/></svg>AI Observatory</a>
+        <circle cx="18" cy="18" r="3" fill="currentColor"/></svg><span class="t">AI Observatory</span></a>
         <nav aria-label="Hlavní navigace">{n}</nav></header>
+        <div class="topbar">{}{identity}{}</div>
         <main id="content">{body}</main><footer>AI Observatory · server {}</footer></body></html>"##,
-        esc(title), esc(&proto::version()))
+        head(title), rail_toggle(), theme_switch(), esc(&proto::version()))
 }
 
 pub(crate) fn empty(msg: &str) -> String {
@@ -946,4 +1151,179 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         out.push_str("\r\n");
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    fn headers(name: header::HeaderName, value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(name, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn theme_cookie_is_read_among_other_cookies_and_ignores_unknown_values() {
+        let read = |v: &str| Theme::from_headers(&headers(header::COOKIE, v));
+        assert_eq!(read("__Host-ao=abc; ao_theme=dark"), Theme::Dark);
+        assert_eq!(read("ao_theme=light"), Theme::Light);
+        assert_eq!(read("ao_theme=purple"), Theme::Auto);
+        assert_eq!(read("xao_theme=dark; ao_themes=dark"), Theme::Auto);
+        assert_eq!(Theme::from_headers(&HeaderMap::new()), Theme::Auto);
+    }
+
+    #[test]
+    fn layout_marks_the_chosen_theme_and_follows_the_system_otherwise() {
+        let auto = layout("T", "/", "");
+        assert!(auto.starts_with(r#"<!doctype html><html lang="cs"><head>"#) && auto.contains(r#"content="light dark""#));
+        assert!(auto.contains(r#"href="/theme?set=auto" rel="nofollow" aria-current="true""#));
+        let dark = futures_lite(PREFS.scope(Prefs { theme: Theme::Dark, collapsed: false }, async { layout("T", "/hosts", "") }));
+        assert!(dark.starts_with(r#"<!doctype html><html lang="cs" data-theme="dark">"#));
+        assert!(dark.contains(r#"href="/theme?set=dark" rel="nofollow" aria-current="true""#));
+        assert!(dark.contains(r#"<a href="/hosts" aria-current="page">"#));
+        // Icons only, but every choice keeps a name for screen readers and a tooltip.
+        for label in ["Podle systému", "Světlý", "Tmavý"] {
+            assert!(dark.contains(&format!(r#"title="{label}" aria-label="{label}"><svg aria-hidden="true""#)));
+        }
+        assert!(!dark.contains("<script"));
+    }
+
+    fn futures_lite<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn theme_redirect_stays_on_this_server() {
+        let back = |v: &str| back_path(&headers(header::REFERER, v));
+        assert_eq!(back("https://ao.example/hosts?days=30&ou=IT#x"), "/hosts?days=30&ou=IT");
+        assert_eq!(back("http://127.0.0.1:8080"), "/");
+        for bad in ["https://evil.example//evil.example/", "https://a/\\evil", "/hosts", "javascript:x",
+            "https://a/theme?set=dark", "https://a/logout"] {
+            assert_eq!(back(bad), "/", "{bad}");
+        }
+        assert_eq!(back_path(&HeaderMap::new()), "/");
+    }
+
+    #[test]
+    fn theme_switch_sets_or_clears_the_cookie_and_rejects_other_values() {
+        let run = |set: &str| {
+            let q = axum::extract::Query([("set".to_string(), set.to_string())].into_iter().collect());
+            futures_lite(set_theme(q, headers(header::REFERER, "https://ao.example/findings?page=2")))
+        };
+        let dark = run("dark");
+        assert_eq!(dark.status(), 303);
+        assert_eq!(dark.headers()[header::LOCATION], "/findings?page=2");
+        let cookie = dark.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("ao_theme=dark;") && cookie.contains("Max-Age=31536000"));
+        let auto = run("auto");
+        assert!(auto.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(run("<x>").status(), 400);
+    }
+
+    #[test]
+    fn rail_collapses_to_icons_with_labels_for_screen_readers() {
+        let read = |v: &str| Prefs::from_headers(&headers(header::COOKIE, v));
+        assert_eq!(read("ao_theme=dark; ao_rail=collapsed"), Prefs { theme: Theme::Dark, collapsed: true });
+        assert!(!read("ao_rail=yes").collapsed && !read("xao_rail=collapsed").collapsed);
+
+        let open = layout("T", "/hosts", "");
+        assert!(open.contains(r#"href="/rail?set=collapsed""#) && open.starts_with(r#"<!doctype html><html lang="cs"><head>"#));
+        assert!(open.contains(r#"<a href="/hosts" aria-current="page"><svg"#) && !open.contains(r#"title="Stanice""#));
+
+        let closed = futures_lite(PREFS.scope(Prefs { theme: Theme::Auto, collapsed: true }, async { layout("T", "/hosts", "") }));
+        assert!(closed.starts_with(r#"<!doctype html><html lang="cs" data-rail="collapsed">"#));
+        assert!(closed.contains(r#"href="/rail?set=expanded""#));
+        // The label stays in the link (screen readers) and becomes a tooltip.
+        assert!(closed.contains(r#"<a href="/hosts" aria-current="page" title="Stanice"><svg"#));
+        assert!(closed.contains(r#"<span class="t">Stanice</span>"#));
+    }
+
+    #[test]
+    fn rail_switch_sets_or_clears_the_cookie() {
+        let run = |set: &str| {
+            let q = axum::extract::Query([("set".to_string(), set.to_string())].into_iter().collect());
+            futures_lite(set_rail(q, headers(header::REFERER, "https://ao.example/tools?sort=hosts")))
+        };
+        let closed = run("collapsed");
+        assert_eq!(closed.status(), 303);
+        assert_eq!(closed.headers()[header::LOCATION], "/tools?sort=hosts");
+        assert!(closed.headers()[header::SET_COOKIE].to_str().unwrap().starts_with("ao_rail=collapsed;"));
+        assert!(run("expanded").headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(run("x").status(), 400);
+        assert_eq!(back_path(&headers(header::REFERER, "https://a/rail?set=collapsed")), "/");
+    }
+    // WCAG 2.2 relative luminance and contrast ratio.
+    fn luminance(hex: &str) -> f64 {
+        let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap();
+        let ch = |s: u32| {
+            let c = ((v >> s) & 0xff) as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    // Colour tokens declared in the block that starts at `selector`.
+    fn tokens(selector: &str) -> std::collections::HashMap<String, String> {
+        let start = CSS.find(selector).unwrap_or_else(|| panic!("{selector}"));
+        let block = &CSS[start..];
+        let block = &block[block.find('{').unwrap() + 1..block.find('}').unwrap()];
+        let mut plain = String::new();
+        for (i, part) in block.split("/*").enumerate() {
+            plain.push_str(if i == 0 { part } else { part.split_once("*/").map_or("", |p| p.1) });
+        }
+        plain
+            .split(';')
+            .filter_map(|d| d.trim().split_once(':'))
+            .filter(|(k, v)| k.starts_with("--") && v.trim().starts_with('#'))
+            .map(|(k, v)| (k[2..].to_string(), v.trim().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn colour_tokens_meet_wcag_aa_in_light_dark_and_print() {
+        // Text and its background (1.4.3, 4.5:1).
+        let text = [
+            ("ink", "page"), ("ink", "surface"), ("ink-2", "surface"), ("ink-2", "sunken"),
+            ("muted", "surface"), ("muted", "page"), ("muted", "sunken"), ("muted", "hover"),
+            ("accent-text", "surface"), ("accent-text", "page"), ("accent-text", "accent-soft"),
+            ("accent-ink", "accent"), ("accent-ink", "accent-hover"),
+            ("rail-ink", "rail-bg"), ("rail-on-ink", "rail-on"), ("muted", "rail-bg"),
+            ("high-ink", "high-bg"), ("med-ink", "med-bg"), ("low-ink", "low-bg"), ("ok-ink", "ok-bg"),
+            ("tag-ink", "tag-bg"), ("warn-ink", "warn-bg"), ("code-ink", "code-bg"),
+            ("red", "surface"), ("surface", "red"), ("chart-ink", "surface"),
+            ("q-ink", "q0"), ("q-ink", "q1"), ("q-ink", "q2"), ("q-ink-strong", "q3"), ("q-ink-strong", "q4"),
+        ];
+        // Control borders, focus ring and the first chart series (1.4.11, 3:1).
+        let ui = [("line-strong", "surface"), ("focus", "surface"), ("focus", "page"), ("red", "surface"), ("c1", "surface")];
+        for selector in [":root {", ":root[data-theme=dark] {", ":root,:root[data-theme] {"] {
+            let t = tokens(selector);
+            for (pairs, min) in [(&text[..], 4.5), (&ui[..], 3.0)] {
+                for (fg, bg) in pairs {
+                    if selector.starts_with(":root,") && !(t.contains_key(*fg) && t.contains_key(*bg)) {
+                        continue; // Print only overrides what it needs.
+                    }
+                    let ratio = contrast(&t[*fg], &t[*bg]);
+                    assert!(ratio >= min, "{selector} {fg} on {bg}: {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dark_theme_is_declared_for_the_system_setting_and_the_explicit_choice() {
+        let system = &CSS[CSS.find("@media (prefers-color-scheme:dark)").unwrap()..];
+        let system = &system[system.find('{').unwrap()..];
+        assert_eq!(tokens(":root:where(:not([data-theme=light])) {"), tokens(":root[data-theme=dark] {"));
+        assert!(system.contains(":root:where(:not([data-theme=light]))"));
+        let keys = |s: &str| tokens(s).into_keys().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys(":root {"), keys(":root[data-theme=dark] {"));
+        assert!(keys(":root {").len() > 40);
+    }
 }

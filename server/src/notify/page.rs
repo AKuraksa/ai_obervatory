@@ -7,14 +7,14 @@ use super::{Config, Detail, Message};
 use crate::{filters, web::{esc, layout, ts}, Shared};
 
 pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authenticated: bool) -> Result<String> {
-    let mut html = String::from("<h1>Upozornění</h1>");
+    let mut html = format!("{}<h2>Stav upozornění</h2>", crate::settings::header("notifications"));
     let legacy: i64 = c.query_row("SELECT COUNT(*) FROM webhook_queue WHERE channel='legacy'", [], |r| r.get(0))?;
     if legacy > 0 {
         let _ = write!(html, r#"<p class="notice">Zprávy ze staré fronty bez určeného kanálu ({legacy}) zůstanou do konce retence neodeslané.</p>"#);
     }
     let Some(config) = config else {
         html.push_str(r#"<div class="banner"><h2>Žádný aktivní kanál</h2><p>Nastavte Telegram, Slack, Discord, Teams nebo vlastní webhook v <a href="/settings?tab=notify">Nastavení</a>, nebo v <code>server.env</code> (má přednost).</p></div>"#);
-        return Ok(layout("Upozornění", "/notifications", &html));
+        return Ok(layout("Stav upozornění", "/settings", &html));
     };
     let detail = match config.detail {
         Detail::Counts => "Rizika a počty bez jmen",
@@ -59,7 +59,7 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
     } else {
         html.push_str("<p>Test může odeslat jen přihlášený správce.</p>");
     }
-    Ok(layout("Upozornění", "/notifications", &html))
+    Ok(layout("Stav upozornění", "/settings", &html))
 }
 
 pub async fn dashboard(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {

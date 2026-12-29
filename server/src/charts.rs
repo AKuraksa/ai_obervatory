@@ -3,8 +3,10 @@ use crate::web::esc;
 use chrono::{Days, NaiveDate};
 use std::fmt::Write as _;
 
-const BLUE: &str = "#2269a7";
-const COLORS: [&str; 6] = [BLUE, "#047857", "#b54708", "#7c3aed", "#be185d", "#0e7490"];
+// Fallback colours for SVG outside the dashboard. In the dashboard, CSS
+// classes (c1..c6, q0..q4, grid) take the light or dark theme value.
+const BLUE: &str = "#257de0";
+const COLORS: [&str; 6] = [BLUE, "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"];
 
 pub enum Orientation {
     Horizontal,
@@ -69,7 +71,7 @@ fn grid(out: &mut String, left: usize, top: usize, width: usize, height: usize, 
             label(out, left - 10, y + 4, "end", &tick.to_string(), 20);
             (left, y, width, 0)
         };
-        let _ = write!(out, r##"<path d="M{x} {y}h{dx}v{dy}" stroke="#d0d5dd" fill="none"/>"##);
+        let _ = write!(out, r##"<path class="grid" d="M{x} {y}h{dx}v{dy}" stroke="#e3e6ec" fill="none"/>"##);
     }
 }
 
@@ -94,7 +96,7 @@ pub fn bar_chart(title: &str, category: &str, unit: &str, data: &[(String, u64)]
                 label(&mut out, left - 12, y + 13, "end", name, 17);
                 let _ = write!(
                     out,
-                    r#"<rect x="{left}" y="{y}" width="{w}" height="16" rx="4" fill="{BLUE}"/>"#
+                    r#"<rect class="c1" x="{left}" y="{y}" width="{w}" height="16" rx="4" fill="{BLUE}"/>"#
                 );
                 label(&mut out, width - 16, y + 13, "end", &n.to_string(), 20);
             }
@@ -112,7 +114,7 @@ pub fn bar_chart(title: &str, category: &str, unit: &str, data: &[(String, u64)]
                 let y = 232 - h;
                 let _ = write!(
                     out,
-                    r#"<rect x="{}" y="{y}" width="48" height="{h}" rx="4" fill="{BLUE}"/>"#,
+                    r#"<rect class="c1" x="{}" y="{y}" width="48" height="{h}" rx="4" fill="{BLUE}"/>"#,
                     x - 24
                 );
                 label(&mut out, x, y - 8, "middle", &n.to_string(), 20);
@@ -188,8 +190,9 @@ pub fn time_series(title: &str, unit: &str, first: NaiveDate, series: &[(&str, &
     label(&mut out, left + width / 2, 275, "middle", "Den", 12);
     for (index, (name, values)) in series.iter().filter(|(_, v)| !v.is_empty()).enumerate() {
         let color = COLORS[index % COLORS.len()];
+        let class = index % COLORS.len() + 1;
         let line = 300 + index * 24;
-        let _ = write!(out, r#"<circle cx="22" cy="{line}" r="5" fill="{color}"/>"#);
+        let _ = write!(out, r#"<circle class="c{class}" cx="22" cy="{line}" r="5" fill="{color}"/>"#);
         label(&mut out, 36, line + 4, "start", name, 32);
         let end = first + Days::new((values.len() - 1) as u64);
         label(
@@ -203,7 +206,7 @@ pub fn time_series(title: &str, unit: &str, first: NaiveDate, series: &[(&str, &
         if values.len() > 1 {
             let _ = write!(
                 out,
-                r#"<polyline stroke="{color}" stroke-width="2.5" stroke-linejoin="round" fill="none" points=""#
+                r#"<polyline class="c{class}" stroke="{color}" stroke-width="2.5" stroke-linejoin="round" fill="none" points=""#
             );
             for (i, &n) in values.iter().enumerate() {
                 let _ = write!(out, "{},{} ", x(i), y(n));
@@ -215,7 +218,7 @@ pub fn time_series(title: &str, unit: &str, first: NaiveDate, series: &[(&str, &
             let tip = xml(&format!("{name} · {} · {n}", date.format("%d.%m.%Y")));
             let _ = write!(
                 out,
-                r#"<circle cx="{}" cy="{}" r="3" fill="{color}"><title>{tip}</title></circle>"#,
+                r#"<circle class="c{class}" cx="{}" cy="{}" r="4" fill="{color}"><title>{tip}</title></circle>"#,
                 x(i),
                 y(n)
             );
@@ -238,7 +241,8 @@ pub fn heatmap(title: &str, row_axis: &str, column_axis: &str, columns: &[&str],
     else {
         return empty(title);
     };
-    let colors = ["#f2f4f7", "#dbeafe", "#93c5fd", "#3b68cb", "#1e40af"];
+    // Sequential blue, light to dark (dark theme: CSS classes q0..q4).
+    let colors = ["#eef1f5", "#cce3fd", "#84b9f3", "#2370cd", "#0e3d7e"];
     let left = 174;
     let slot = 116.max(16 + 9 * max.to_string().len());
     let width = slot * columns.len();
@@ -258,11 +262,11 @@ pub fn heatmap(title: &str, row_axis: &str, column_axis: &str, columns: &[&str],
                 continue;
             };
             let level = (n as u128 * 4).div_ceil(max.max(1) as u128) as usize;
-            let ink = if level >= 3 { "#ffffff" } else { "#172554" };
+            let (ink, ink_class) = if level >= 3 { ("#ffffff", "qs") } else { ("#0e2a52", "qi") };
             let tip = xml(&format!("{name} · {column} · {n}"));
             let _ = write!(
                 out,
-                r#"<g><title>{tip}</title><rect x="{x}" y="{y}" width="{}" height="34" rx="4" fill="{}"/><text x="{}" y="{}" text-anchor="middle" fill="{ink}">{n}</text></g>"#,
+                r#"<g><title>{tip}</title><rect class="q{level}" x="{x}" y="{y}" width="{}" height="34" rx="4" fill="{}"/><text class="{ink_class}" x="{}" y="{}" text-anchor="middle" fill="{ink}">{n}</text></g>"#,
                 slot - 4,
                 colors[level],
                 x + slot / 2 - 2,
@@ -379,7 +383,7 @@ mod tests {
         );
         check_svg(&s);
         assert_eq!(s.matches("<polyline ").count(), 2);
-        assert_eq!(s.matches("<circle cx=").count(), 7); // Five samples and two legend marks.
+        assert_eq!(s.matches("<circle ").count(), 7); // Five samples and two legend marks.
         assert!(s.contains("První · 29.02.2024 · 3"));
         assert!(s.contains("01.03.2024 · 7"));
         assert!(s.contains("Druhá · 29.02.2024 · 2"));
@@ -400,7 +404,8 @@ mod tests {
         assert_eq!(s.matches("<rect ").count(), 3);
         assert!(s.contains("Obchod · A · 0") && s.contains("Obchod · B · 8"));
         assert!(s.contains("Vývoj · A · 2") && s.contains(">–</text>"));
-        assert!(s.contains("#f2f4f7") && s.contains("#1e40af"));
+        assert!(s.contains("#eef1f5") && s.contains("#0e3d7e"));
+        assert!(s.contains(r#"class="q0""#) && s.contains(r#"class="q4""#));
     }
 
     #[test]

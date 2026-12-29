@@ -15,12 +15,10 @@ fn panel(title: &str, message: &str, form: &str) -> String {
         format!(r#"<p class="notice" role="alert">{}</p>"#, esc(message))
     };
     format!(
-        r#"<!doctype html><html lang="cs"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>{title} · AI Observatory</title><style>{}</style></head>
-        <body class="signin"><main class="banner"><strong>AI Observatory</strong>
-        <h1>{title}</h1>{alert}{form}</main></body></html>"#,
-        crate::web::CSS
+        r#"{}<body class="signin"><main class="banner"><strong>AI Observatory</strong>
+        <h1>{title}</h1>{alert}{form}{}</main></body></html>"#,
+        crate::web::head(title),
+        crate::web::theme_switch()
     )
 }
 
@@ -68,34 +66,36 @@ pub(super) fn password(message: &str) -> String {
     )
 }
 
-pub fn navigation(active: &str) -> String {
+/// Administration links for the main navigation and the identity block below it.
+pub fn navigation(active: &str) -> (String, String) {
     VIEWER.try_with(|a| {
-        if a.name.is_empty() { return String::from(r#"<div class="identity">Test bez přihlášení</div>"#); }
+        if a.name.is_empty() {
+            return (String::new(), String::from(r#"<div class="identity">Test bez přihlášení</div>"#));
+        }
         let mut html = String::new();
         if a.admin {
-            for (path,title,icon) in [("/accounts","Účty","M4 20a7 7 0 0 1 14 0M7 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M19 6v6m-3-3h6"),
-                ("/audit","Audit","M4 4h16v16H4zM8 9h8M8 14h6"),
+            for (path,title,icon) in [("/audit","Audit","M4 4h16v16H4zM8 9h8M8 14h6"),
                 ("/settings","Nastavení","M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2")] {
-                let on = if active==path { r#" aria-current="page""# } else { "" };
                 let badge = if path=="/settings" && a.settings_warning {
                     r#" <strong class="warn" title="Některé uložené nastavení je neplatné">!</strong>"#
                 } else { "" };
-                let _ = write!(html,r#"<a href="{path}"{on}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="{icon}"/></svg>{title}{badge}</a>"#);
+                html.push_str(&crate::web::nav_link(path, title, icon, active, badge));
             }
         }
         let role = if a.admin { "správce" } else { "čtenář" };
-        let _ = write!(html,r#"<div class="identity"><strong>{}</strong> · {role}</div>"#,esc(&a.label()));
+        let mut identity = format!(r#"<div class="identity"><div><strong>{}</strong> · {role}</div>"#,esc(&a.label()));
         if a.session.is_some() {
-            if !a.ad { html.push_str(r#"<a href="/password">Změnit heslo</a>"#); }
-            html.push_str(r#"<form action="/logout" method="post"><button>Odhlásit se</button></form>"#);
+            if !a.ad { identity.push_str(r#"<a href="/password">Změnit heslo</a>"#); }
+            identity.push_str(r#"<form action="/logout" method="post"><button>Odhlásit se</button></form>"#);
         }
-        html
+        identity.push_str("</div>");
+        (html, identity)
     }).unwrap_or_default()
 }
 
 fn account_table(c: &Connection) -> Result<String> {
     let mut html = format!(
-        r#"<h1>Účty nástěnky</h1>
+        r#"{}<h2>Účty nástěnky</h2>
         <p>Správce může měnit data a spravovat účty. Čtenář může prohlížet data a exportovat CSV.</p>
         <h2>Přidat účet</h2>
         <p>Formulář vytvoří místní účet. Doménové účty se objeví po prvním přihlášení přes AD.</p>
@@ -105,7 +105,8 @@ fn account_table(c: &Connection) -> Result<String> {
         <label>Dočasné heslo<input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
         <button name="action" value="add">Přidat účet</button></form>
         <p class="muted">{POLICY} Po vytvoření účtu i po resetu si uživatel musí zvolit vlastní heslo. Každá změna účtu ukončí jeho relace.</p>
-        <h2>Správa účtů</h2><div class="results"><table><tr><th>Účet</th><th>Role</th><th>Stav</th><th>Akce</th></tr>"#
+        <h2>Správa účtů</h2><div class="results"><table><tr><th>Účet</th><th>Role</th><th>Stav</th><th>Akce</th></tr>"#,
+        crate::settings::header("accounts")
     );
     let mut st = c.prepare(
         "SELECT username,role='admin',blocked,must_change,kind FROM accounts ORDER BY username COLLATE NOCASE",
@@ -147,7 +148,7 @@ fn account_table(c: &Connection) -> Result<String> {
         );
     }
     html.push_str("</table></div>");
-    Ok(layout("Účty", "/accounts", &html))
+    Ok(layout("Účty", "/settings", &html))
 }
 
 pub(super) async fn accounts(State(st): State<Shared>) -> Response {
