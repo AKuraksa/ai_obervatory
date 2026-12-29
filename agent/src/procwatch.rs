@@ -17,8 +17,11 @@ use crate::rules::{dangerous_flags, redact_cmdline, tag_command};
 use crate::{etw, win};
 
 const MAX_CMDLINE: usize = 600;
-const MAX_INFO_ACTIVITY: usize = 300;
-const MAX_ACTIVITY: usize = 2000;
+/// Distinct commands kept per report window. Repeats of a kept command only
+/// raise its count. A risky command displaces an info one when the window is
+/// full, so risky ones are lost only past MAX_ACTIVITY distinct risky commands.
+pub const MAX_INFO_ACTIVITY: usize = 300;
+pub const MAX_ACTIVITY: usize = 2000;
 /// Keep ended processes this long so their children can still be attributed.
 const KEEP_DEAD_SECS: u64 = 120;
 
@@ -34,16 +37,33 @@ const NOISE: &[&str] = &[
     "rg.exe", "esbuild.exe", "fsnotifier.exe", "tsserver.exe", "winpty-agent.exe", "cygpath.exe",
 ];
 
+/// Commands left out of a report because of the limits; `risky` is the part
+/// rated above info and is included in `total`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub total: u64,
+    pub risky: u64,
+}
+
+impl Dropped {
+    fn count(&mut self, severity: Severity) {
+        self.total += 1;
+        if severity > Severity::Info {
+            self.risky += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Collected {
     usage: HashMap<(String, Option<String>), u64>,
     activity: HashMap<(String, Option<String>, String, String), Activity>,
     info_count: usize,
-    dropped: u64,
+    dropped: Dropped,
 }
 
 impl Collected {
-    pub fn drain(&mut self) -> (Vec<Usage>, Vec<Activity>, u64) {
+    pub fn drain(&mut self) -> (Vec<Usage>, Vec<Activity>, Dropped) {
         let usage = self.usage.drain().map(|((tool, user), seconds)| Usage { tool, user, seconds }).collect();
         let mut activity: Vec<Activity> = self.activity.drain().map(|(_, a)| a).collect();
         activity.sort_by_key(|a| a.ts);
@@ -53,8 +73,9 @@ impl Collected {
     }
 
     /// Put back data that could not be delivered.
-    pub fn restore(&mut self, usage: Vec<Usage>, activity: Vec<Activity>, dropped: u64) {
-        self.dropped += dropped;
+    pub fn restore(&mut self, usage: Vec<Usage>, activity: Vec<Activity>, dropped: Dropped) {
+        self.dropped.total += dropped.total;
+        self.dropped.risky += dropped.risky;
         for u in usage {
             *self.usage.entry((u.tool, u.user)).or_default() += u.seconds;
         }
@@ -69,11 +90,27 @@ impl Collected {
             existing.count += a.count;
             return;
         }
-        if self.activity.len() >= MAX_ACTIVITY || (a.severity == Severity::Info && self.info_count >= MAX_INFO_ACTIVITY) {
-            self.dropped += 1;
+        let info = a.severity == Severity::Info;
+        if info && self.info_count >= MAX_INFO_ACTIVITY {
+            self.dropped.count(a.severity);
             return;
         }
-        if a.severity == Severity::Info {
+        if self.activity.len() >= MAX_ACTIVITY {
+            let evict = if info { None } else {
+                self.activity.iter().find(|(_, x)| x.severity == Severity::Info).map(|(k, _)| k.clone())
+            };
+            match evict.and_then(|k| self.activity.remove(&k)) {
+                Some(old) => {
+                    self.info_count -= 1;
+                    self.dropped.count(old.severity);
+                }
+                None => {
+                    self.dropped.count(a.severity);
+                    return;
+                }
+            }
+        }
+        if info {
             self.info_count += 1;
         }
         self.activity.insert(key, a);
@@ -308,6 +345,59 @@ mod tests {
             tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now() });
         }
         Watcher { tree, users: HashMap::new(), users_at: None, events: None, _etw: None, first: false, verbose: false }
+    }
+
+    fn cmd(i: usize, severity: Severity) -> Activity {
+        Activity { agent: "codex-cli".into(), process: "x.exe".into(), cmdline: format!("x.exe {i}"), severity, count: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn info_over_its_limit_is_dropped_without_touching_risky() {
+        let mut c = Collected::default();
+        for i in 0..MAX_INFO_ACTIVITY + 25 {
+            c.add(cmd(i, Severity::Info));
+        }
+        c.add(cmd(0, Severity::Info)); // a repeat only raises the count
+        c.add(cmd(100_000, Severity::High));
+        let (_, kept, dropped) = c.drain();
+        assert_eq!(dropped, Dropped { total: 25, risky: 0 });
+        assert_eq!(kept.len(), MAX_INFO_ACTIVITY + 1);
+        assert!(kept.iter().any(|a| a.severity == Severity::High));
+    }
+
+    #[test]
+    fn risky_command_displaces_info_when_the_window_is_full() {
+        let mut c = Collected::default();
+        for i in 0..MAX_INFO_ACTIVITY {
+            c.add(cmd(i, Severity::Info));
+        }
+        let risky_room = MAX_ACTIVITY - MAX_INFO_ACTIVITY;
+        for i in 0..risky_room {
+            c.add(cmd(10_000 + i, Severity::Medium));
+        }
+        // Full: each new risky command pushes out one info command.
+        for i in 0..MAX_INFO_ACTIVITY {
+            c.add(cmd(20_000 + i, Severity::High));
+        }
+        assert_eq!(c.dropped, Dropped { total: MAX_INFO_ACTIVITY as u64, risky: 0 });
+        // No info left to displace: now a risky command is lost and counted as such.
+        c.add(cmd(30_000, Severity::High));
+        c.add(cmd(30_001, Severity::Info));
+        let (_, kept, dropped) = c.drain();
+        assert_eq!(kept.len(), MAX_ACTIVITY);
+        assert!(kept.iter().all(|a| a.severity > Severity::Info));
+        assert_eq!(dropped, Dropped { total: MAX_INFO_ACTIVITY as u64 + 2, risky: 1 });
+        // The window starts fresh after a drain.
+        c.add(cmd(0, Severity::Info));
+        assert_eq!(c.drain().2, Dropped::default());
+    }
+
+    #[test]
+    fn restore_keeps_both_counters() {
+        let mut c = Collected::default();
+        c.restore(vec![], vec![cmd(1, Severity::High)], Dropped { total: 9, risky: 2 });
+        let (_, kept, dropped) = c.drain();
+        assert_eq!((kept.len(), dropped), (1, Dropped { total: 9, risky: 2 }));
     }
 
     fn record(w: &mut Watcher, pid: u32, cmd: &str) -> Vec<Activity> {

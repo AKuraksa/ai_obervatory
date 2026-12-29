@@ -35,7 +35,10 @@ pub struct Pending {
     /// Unix seconds of the window the batch covers.
     pub since: i64,
     pub until: i64,
+    /// Commands left out because of the limits; `dropped_risky` is the part
+    /// rated above info. Absent in spools written before it existed.
     pub dropped: u64,
+    pub dropped_risky: u64,
     pub usage: Vec<Usage>,
     pub activity: Vec<Activity>,
     pub web: Vec<WebHit>,
@@ -102,6 +105,9 @@ pub fn trim(p: &mut Pending, max: usize) {
             kept.push(a);
         } else {
             p.dropped += 1;
+            if a.severity > proto::Severity::Info {
+                p.dropped_risky += 1;
+            }
         }
     }
     if base > max {
@@ -231,6 +237,7 @@ mod tests {
             since: 1_700_000_000,
             until: 1_700_000_900,
             dropped: 2,
+            dropped_risky: 0,
             usage: vec![Usage { tool: "claude-code".into(), user: Some("TEST\\alice".into()), seconds: 120 }],
             activity: vec![act(1_700_000_010, Severity::Medium, cmd)],
             web: vec![WebHit { domain: "claude.ai".into(), service: "Claude".into(), samples: 3 }],
@@ -305,8 +312,32 @@ mod tests {
         assert!(p.activity.iter().any(|a| a.severity == Severity::Medium));
         assert_eq!(p.activity.len() as u64 + p.dropped, total);
         assert!(p.dropped > 0);
+        assert_eq!(p.dropped_risky, 0, "only info activity had to go");
         assert!(p.activity.windows(2).all(|w| w[0].ts <= w[1].ts));
         assert_eq!(p.usage.len(), 1);
+    }
+
+    #[test]
+    fn trim_counts_risky_activity_it_drops() {
+        let mut p = batch("ping 127.0.0.1");
+        p.dropped = 0;
+        p.activity.clear();
+        let long = "x".repeat(500);
+        for i in 0..50 {
+            p.activity.push(act(2_000 + i, Severity::High, &format!("high {i} {long}")));
+        }
+        trim(&mut p, 8 * 1024);
+        assert!(p.dropped > 0);
+        assert_eq!(p.dropped_risky, p.dropped);
+    }
+
+    #[test]
+    fn spool_without_risky_counter_loads() {
+        let path = tmp("no-risky");
+        std::fs::write(&path, br#"{"format":2,"current":{"since":1,"until":2,"dropped":7}}"#).unwrap();
+        let s = load(&path);
+        assert_eq!((s.current.dropped, s.current.dropped_risky), (7, 0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
