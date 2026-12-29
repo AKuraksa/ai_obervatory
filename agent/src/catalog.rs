@@ -85,6 +85,12 @@ pub static TOOLS: &[Tool] = &[
     tool!("msty", "Msty", "local-llm", un: ["msty"], prof: ["AppData\\Local\\Programs\\Msty"], mach: [], appx: [], proc: ["msty.exe"], Watch::No),
     // Hosts that run AI extensions but are not AI tools themselves.
     tool!("vscode", "Visual Studio Code", "host", un: [], prof: [], mach: [], appx: [], proc: ["code.exe", "code - insiders.exe"], Watch::Risky),
+    // Agents an editor extension ships as its own executable, e.g.
+    // .vscode\extensions\openai.chatgpt-<version>-win32-x64\bin\windows-x86_64\codex.exe or
+    // .vscode\extensions\anthropic.claude-code-<version>-win32-x64\resources\native-binary\claude.exe.
+    // Found on disk through EXTENSIONS, in the process list by path (`extension_tool`).
+    tool!("ext-codex", "OpenAI Codex (rozšíření)", "ide-extension", un: [], prof: [], mach: [], appx: [], proc: [], Watch::All),
+    tool!("ext-claude-code", "Claude Code (rozšíření)", "ide-extension", un: [], prof: [], mach: [], appx: [], proc: [], Watch::All),
 ];
 
 pub fn tool(id: &str) -> Option<&'static Tool> {
@@ -177,8 +183,11 @@ pub fn classify_process(name: &str, path: &str, cmdline: &str) -> Option<&'stati
     // whatever its name. The Codex app (package OpenAI.Codex) ships its window
     // as chatgpt.exe and starts codex.exe from the same package; without this
     // one session showed up as both ChatGPT Desktop and Codex Desktop.
+    // Likewise an executable inside an editor extension belongs to the
+    // extension: the Codex extension's codex.exe is neither Codex Desktop nor
+    // the CLI.
     if needs_details(name) {
-        if let Some(id) = appx_tool(path) {
+        if let Some(id) = extension_tool(path).or_else(|| appx_tool(path)) {
             return Some(id);
         }
     }
@@ -229,6 +238,28 @@ pub fn appx_tool(path: &str) -> Option<&'static str> {
     TOOLS.iter().find(|t| t.appx.iter().any(|a| package.starts_with(a))).map(|t| t.id)
 }
 
+/// Extension of a lowercase folder name such as "openai.chatgpt-26.1215.61830-win32-x64":
+/// (tool id, name, version). The version must follow the prefix, so
+/// "github.copilot-chat-0.30.0" is Copilot Chat and not Copilot.
+pub fn extension_id(folder: &str) -> Option<(&'static str, &'static str, &str)> {
+    EXTENSIONS.iter().find_map(|(prefix, id, name)| {
+        let version = folder.strip_prefix(prefix)?.strip_prefix('-')?;
+        version.starts_with(|c: char| c.is_ascii_digit()).then(|| (*id, *name, version.split('-').next().unwrap_or(version)))
+    })
+}
+
+/// Agent tool of the editor extension folder in a lowercase image path, e.g.
+/// "c:\\users\\a\\.vscode\\extensions\\openai.chatgpt-26.1.0-win32-x64\\bin\\windows-x86_64\\codex.exe".
+/// Only extensions with an entry in TOOLS count: those run an agent of their own.
+pub fn extension_tool(path: &str) -> Option<&'static str> {
+    let (dir, rest) = path.split_once("\\extensions\\")?;
+    if !EXTENSION_DIRS.iter().any(|(rel, _)| dir.ends_with(rel.split('\\').next().unwrap_or(rel))) {
+        return None;
+    }
+    let (id, _, _) = extension_id(rest.split('\\').next()?)?;
+    tool(id).map(|t| t.id)
+}
+
 fn classify_script(cmdline: &str) -> Option<&'static str> {
     const SCRIPTS: &[(&str, &str)] = &[
         ("@anthropic-ai\\claude-code", "claude-code"),
@@ -273,6 +304,19 @@ mod tests {
         assert_eq!(classify_process("chatgpt.exe", "", ""), Some("chatgpt-desktop"));
         assert_eq!(classify_process("codex.exe", "", ""), Some("codex-cli"));
         assert_eq!(classify_process("codex.exe", "c:\\users\\a\\appdata\\roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe", ""), Some("codex-cli"));
+        // Agents shipped inside an editor extension are the extension (VM and dev station paths).
+        let ext = "c:\\users\\a\\.vscode\\extensions";
+        assert_eq!(classify_process("codex.exe", &format!("{ext}\\openai.chatgpt-26.1215.61830-win32-x64\\bin\\windows-x86_64\\codex.exe"), ""), Some("ext-codex"));
+        assert_eq!(classify_process("codex.exe", "c:\\users\\a\\.cursor\\extensions\\openai.chatgpt-0.4.0-universal\\bin\\windows-x86_64\\codex.exe", ""), Some("ext-codex"));
+        assert_eq!(classify_process("claude.exe", &format!("{ext}\\anthropic.claude-code-2.1.358-win32-x64\\resources\\native-binary\\claude.exe"), ""), Some("ext-claude-code"));
+        // An extension without an agent of its own does not claim a process,
+        // nor does a folder that only looks like one.
+        assert_eq!(extension_tool(&format!("{ext}\\github.copilot-chat-0.30.0\\node.exe")), None);
+        assert_eq!(classify_process("codex.exe", "d:\\extensions\\openai.chatgpt-1.0.0\\codex.exe", ""), Some("codex-cli"));
+        assert_eq!(extension_id("github.copilot-chat-0.30.0"), Some(("ext-copilot-chat", "GitHub Copilot Chat", "0.30.0")));
+        assert_eq!(extension_id("github.copilot-1.2.3"), Some(("ext-copilot", "GitHub Copilot", "1.2.3")));
+        assert_eq!(extension_id("openai.chatgpt-26.1215.61830-win32-x64"), Some(("ext-codex", "OpenAI Codex (rozšíření)", "26.1215.61830")));
+        assert_eq!(extension_id("openai.chatgpt-insiders"), None);
         // Node shipped inside the Codex package is part of the app.
         assert_eq!(classify_process("node.exe", &format!("{CODEX_APP}\\resources\\node.exe"), ""), Some("codex-desktop"));
         // Claude Desktop from its MSIX package, Claude Code from the profile.
