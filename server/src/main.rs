@@ -553,7 +553,7 @@ mod tests {
         assert!(detail.contains("=test&lt;/textarea&gt;") && detail.contains(&web::ts(123456)));
         assert!(web::export(&c,"findings").unwrap().contains("\"'=test"));
         let overview = web::overview(&c, &filtered(&c, "/"));
-        assert!(overview.contains("Vysoká rizika · stanic 0"));
+        assert!(overview.contains("Vysoká rizika na 0 stanicích"));
         let accepted = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
         assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
         assert!(!db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
@@ -565,7 +565,7 @@ mod tests {
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Přijatý</strong>"));
         assert!(db::change_finding(&c, 1, "new", "", 123461).unwrap());
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
-        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 1"));
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika na 1 stanici"));
         db::delete_host(&mut c, &r.hostname).unwrap();
         assert!(risks::detail(&c, 1).unwrap().is_none());
     }
@@ -588,7 +588,7 @@ mod tests {
         assert!(!db::change_finding(&c, 1, "accepted", "late", 123601).unwrap());
         db::ingest(&mut c, &r, "127.0.0.1", 123700).unwrap();
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
-        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 1"));
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika na 1 stanici"));
     }
 
     #[test]
@@ -646,7 +646,7 @@ mod tests {
             assert!(html.contains("Původní závažnost") && html.contains("vysoké"));
         }
         let overview = web::overview(&c,&filtered(&c,"/"));
-        assert!(overview.contains("Vysoká rizika · stanic 0") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
+        assert!(overview.contains("Vysoká rizika na 0 stanicích") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
         let report = report::page(&c,t+1).unwrap();
         assert!(report.contains("codex.yolo</code> <b>× 1") && !report.contains("=Policy"));
         assert!(report.contains("Informativní<strong>0 <small>nálezů</small>") && report.contains("Žádné nové aktivní"));
@@ -655,7 +655,7 @@ mod tests {
         db::ingest(&mut c,&legacy,"127.0.0.1",t+2).unwrap();
         let detail = risks::detail(&c,1).unwrap().unwrap();
         assert!(!detail.contains("Zmírněno politikou") && detail.contains("Přijmout riziko"));
-        assert!(web::overview(&c,&filtered(&c,"/")).contains("Vysoká rizika · stanic 1"));
+        assert!(web::overview(&c,&filtered(&c,"/")).contains("Vysoká rizika na 1 stanici"));
         assert_eq!(c.query_row("SELECT count(*) FROM findings WHERE hostname='LAB' AND mitigated_by='' AND raw_severity IS NULL",
             [], |r| r.get::<_,i64>(0)).unwrap(), 1);
     }
@@ -669,7 +669,7 @@ mod tests {
         let html = risks::detail(&c, 1).unwrap().unwrap();
         assert!(html.contains("Informace") && !html.contains("Přijmout riziko"));
         assert!(!db::change_finding(&c, 1, "accepted", "test", 2).unwrap());
-        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika · stanic 0"));
+        assert!(web::overview(&c, &filtered(&c, "/")).contains("Vysoká rizika na 0 stanicích"));
         r.findings[0].code = "<future>".into();
         r.findings[0].title = "<script>".into();
         db::ingest(&mut c, &r, "127.0.0.1", 3).unwrap();
@@ -815,6 +815,54 @@ mod tests {
         assert!(html.contains("×5"));
         assert!(web::activity(&c, &filtered(&c, "/activity?min=0")).contains("other-command"));
         assert!(!web::findings(&c, &filtered(&c, "/findings?min=2")).contains("/host/LAB-PC02"));
+    }
+
+    #[test]
+    fn overview_prioritizes_findings_and_preserves_filters_in_links() {
+        let c = fixture();
+        let html = web::overview(&c, &filtered(&c, "/"));
+        let (top, graphs) = html.split_once(r#"<details class="graphs">"#).unwrap();
+        assert!(top.contains(r#"<details class="overview-filters">"#));
+        assert!(top.contains("/finding/") && top.contains("/host/LAB-PC01"));
+        assert!(top.contains("nmap -sn") && !top.contains(r#"<div class="chart">"#));
+        assert!(graphs.contains("Vývoj adopce AI") && graphs.contains("Počet stanic"));
+        let filtered_html = web::overview(&c, &filtered(&c, "/?days=7&min=1&q=LAB&ou=Firma%2FIT"));
+        assert!(filtered_html.contains(r#"<details class="overview-filters" open>"#));
+        for href in [
+            "/findings?days=7&amp;tool=&amp;min=3&amp;q=LAB&amp;ou=Firma%2FIT&amp;state=new",
+            "/findings?days=7&amp;tool=&amp;min=0&amp;q=LAB&amp;ou=Firma%2FIT&amp;state=mitigated",
+            "/activity?days=7&amp;tool=&amp;min=1&amp;q=LAB&amp;ou=Firma%2FIT",
+        ] {
+            assert!(filtered_html.contains(href), "{href}");
+        }
+    }
+
+    #[test]
+    fn long_commands_have_an_escaped_expandable_preview() {
+        let c = fixture();
+        let cmd = format!("{}<test>", "ř".repeat(75));
+        c.execute("UPDATE activity SET cmdline=?1", [&cmd]).unwrap();
+        let overview = web::overview(&c, &filtered(&c, "/"));
+        assert!(overview.contains(&format!("<summary><code>{}…</code>", "ř".repeat(64))));
+        assert!(overview.contains(&web::esc(&cmd)) && !overview.contains("<test>"));
+        let full = web::activity(&c, &filtered(&c, "/activity"));
+        assert!(full.contains(&web::esc(&cmd)) && !full.contains("<summary><code>"));
+    }
+
+    #[test]
+    fn short_overview_pages_keep_all_commands_accessible() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<26)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            SELECT printf('LAB%02d',i),'alice',1000+i,'demo','test','demo','','',2,1 FROM n").unwrap();
+        let first = web::overview(&c, &filtered(&c, "/"));
+        assert_eq!(first.matches("/host/LAB").count(), 5);
+        assert!(first.contains("/host/LAB26") && !first.contains("/host/LAB21"));
+        assert!(first.contains("table=activity&amp;page=2#activity"));
+        let second = web::overview(&c, &filtered(&c, "/?table=activity&page=2"));
+        assert!(second.contains("/host/LAB21") && !second.contains("/host/LAB22"));
+        let full = web::activity(&c, &filtered(&c, "/activity"));
+        assert_eq!(full.matches("/host/LAB").count(), 25);
     }
 
     #[test]

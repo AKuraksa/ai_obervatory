@@ -133,11 +133,15 @@ pub fn adoption(c: &rusqlite::Connection, now: i64, tool: &str, ou: &str) -> Str
     if data.stations.is_empty() {
         return format!("<h2>{title}</h2><p>Čekáme na první denní souhrn.</p>");
     }
-    let chart = time_series(title, "Počet stanic a uživatelů", data.first,
-        &[("Stanice", &data.stations), ("Uživatelé", &data.users)]);
     let note = if data.estimated {
         " Část historie je odhad z dochovaného inventáře a doby běhu podle dnešní OU."
     } else { "" };
+    if data.stations.len() == 1 {
+        return format!("<h2>{title}</h2><p>{} · Stanice {} · Uživatelé {}. Graf se zobrazí po druhém denním souhrnu.{note}</p>",
+            data.first.format("%d.%m.%Y"), data.stations[0], data.users[0]);
+    }
+    let chart = time_series(title, "Počet stanic a uživatelů", data.first,
+        &[("Stanice", &data.stations), ("Uživatelé", &data.users)]);
     format!(r#"<h2>{title}</h2><div class="chart">{chart}</div><p class="muted">Denní souhrny za dostupné dny. Graf zohledňuje nástroj a OU stanice.{note}</p>"#)
 }
 
@@ -397,6 +401,19 @@ mod tests {
         assert!(s.contains("Obchod · A · 0") && s.contains("Obchod · B · 8"));
         assert!(s.contains("Vývoj · A · 2") && s.contains(">–</text>"));
         assert!(s.contains("#f2f4f7") && s.contains("#1e40af"));
+    }
+
+    #[test]
+    fn adoption_waits_for_two_daily_totals_before_drawing_a_trend() {
+        let mut c = crate::db::open(":memory:").unwrap();
+        let t = 1_800_000_000;
+        let report = proto::Report { hostname: "LAB01".into(), ..Default::default() };
+        crate::db::ingest(&mut c, &report, "127.0.0.1", t).unwrap();
+        crate::history::refresh(&mut c, t, 180).unwrap();
+        let one = adoption(&c, t, "", "");
+        assert!(one.contains("po druhém denním souhrnu") && !one.contains("<svg"));
+        crate::history::refresh(&mut c, t + 86400, 180).unwrap();
+        assert!(adoption(&c, t + 86400, "", "").contains("<polyline"));
     }
 
     #[test]

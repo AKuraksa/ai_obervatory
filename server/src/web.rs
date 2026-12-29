@@ -145,7 +145,9 @@ fn findings_table(c: &Connection, v: &View) -> String {
     let sql = "SELECT hostname,user,tool,CASE WHEN control OR mitigated_by!='' THEN 0 ELSE severity END,
         title,detail,source,first_seen,last_seen,finding_id,state,control,changed_at,mitigated_by,raw_severity,active FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    v.table(c, "findings", sql, columns, "4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
+    let compact = [("severity", "Riziko", "4"), ("title", "Nález", "5"), ("host", "Stanice", "1")];
+    let headers = if v.overview { &compact[..] } else { &columns[..] };
+    v.table(c, "findings", sql, headers, "4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
         let decision: String = r.get(10)?;
         let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
@@ -163,6 +165,13 @@ fn findings_table(c: &Connection, v: &View) -> String {
             r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?
         );
+        if v.overview {
+            let status = if policy.is_empty() { sev(s) } else { r#"<span class="b ok">zmírněno</span>"#.into() };
+            let _ = write!(body, r#"<tr><td>{status}</td><td><a href="/finding/{id}" title="{}">{}</a>
+                <small>{}</small></td><td>{}<small>{}</small></td></tr>"#,
+                esc(&detail), esc(&title), esc(tool_name(&tool)), host_link(&h), user_link(&u));
+            return Ok(());
+        }
         let _ = write!(
             body,
             "<tr><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/finding/{id}\">{}</a><div class=\"mono muted\">{}</div></td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
@@ -186,23 +195,37 @@ fn activity_table(c: &Connection, v: &View) -> String {
     let group = "GROUP BY hostname,user,agent,process,chain,cmdline,tags,severity";
     let mut sql = String::from("SELECT MAX(ts),hostname,user,agent,chain,cmdline,tags,severity,SUM(count) FROM activity");
     if v.first_activity_page() {
-        // The 26th group in a recent sample gives a lower bound including
+        // The first group beyond a full page gives a lower bound including
         // pagination lookahead. Include ties and fall back to all stations if
         // the sample is too small. Count the full history on those stations.
         let _ = write!(sql, " WHERE hostname IN (
             SELECT hostname FROM activity WHERE ts >= COALESCE((
                 SELECT MAX(ts) FROM (SELECT * FROM activity ORDER BY ts DESC LIMIT 128)
                 {group} ORDER BY 1 DESC LIMIT 1 OFFSET {}
-            ), ?1))", crate::filters::PAGE_SIZE);
+            ), ?1))", v.page_size());
     }
     let _ = write!(sql, " {group}");
-    v.table(c, "activity", &sql, columns, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
+    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2")];
+    let headers = if v.overview { &compact[..] } else { &columns[..] };
+    v.table(c, "activity", &sql, headers, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
         let (t, h, u, agent, chain, cmd, tg, s, n) = (
             r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?
         );
 
+        if v.overview {
+            let command = if cmd.is_empty() { &chain } else { &cmd };
+            let preview = match command.char_indices().nth(64) {
+                Some((cut, _)) => format!("<details><summary><code>{}…</code></summary><code>{}</code></details>",
+                    esc(&command[..cut]), esc(command)),
+                None => format!("<code>{}</code>", esc(command)),
+            };
+            let _ = write!(body, r#"<tr><td>{}</td><td>{preview} ×{n}
+                <small>{} · <time title="{}">{}</time></small></td><td>{}<small>{}</small></td></tr>"#,
+                sev(s), esc(tool_name(&agent)), ts(t), ago(t, v.now), host_link(&h), user_link(&u));
+            return Ok(());
+        }
         let _ = write!(
             body,
             "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><div class=\"muted\">{}</div><code>{}</code></td><td>{}</td><td class=\"num\">×{n}</td></tr>",
@@ -304,26 +327,36 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let mitigated = v.count(c, "SELECT COUNT(*) FROM finding_rows WHERE state='mitigated' AND control=0 AND last_seen>=?1");
     let cmds = v.count(c, "SELECT COALESCE(SUM(count),0) FROM activity WHERE severity=3");
 
-    let mut b = format!(r#"<div class="heading"><h1>Přehled používání AI</h1>{}</div>"#, agent_notice(c, v));
+    let mut b = format!(r#"<div class="overview"><div class="heading"><h1>Přehled</h1>{}</div>"#, agent_notice(c, v));
     b.push_str(&v.panel(c));
-    b.push_str("<div class=\"kpis\">");
+    b.push_str(r#"<div class="totals">"#);
     let pct = if hosts > 0 { ai_hosts * 100 / hosts } else { 0 };
-    for (v, l, cls) in [
-        (format!("{online} / {hosts}"), "Stanice hlásící za 24 h".to_string(), ""),
-        (format!("{ai_hosts}"), format!("Stanice s AI ({pct} %)"), ""),
-        (format!("{ai_users}"), "Uživatelé s AI nástrojem".to_string(), ""),
-        (format!("{high}"), format!("Vysoká rizika · stanic {high_hosts}"), if high > 0 { "high" } else { "" }),
-        (format!("{mitigated}"), "Rizika zmírněná firemní politikou".to_string(), ""),
-        (format!("{cmds}"), "Vysoce rizikové příkazy".to_string(), if cmds > 0 { "high" } else { "" }),
+    let high_filters = v.base(3);
+    let all = v.base(0);
+    let filters = v.current_filters();
+    let high_label = if high_hosts == 1 { "Vysoká rizika na 1 stanici".into() } else { format!("Vysoká rizika na {high_hosts} stanicích") };
+    for (value, label, url, alert) in [
+        (high, high_label, format!("/findings{high_filters}&amp;state=new"), high > 0),
+        (cmds, "Vysoce rizikové příkazy".into(), format!("/activity{high_filters}"), cmds > 0),
+        (mitigated, "Rizika zmírněná politikou".into(), format!("/findings{all}&amp;state=mitigated"), false),
     ] {
-        let _ = write!(b, "<div class=\"kpi {cls}\"><div class=\"v\">{v}</div><div class=\"l\">{}</div></div>", esc(&l));
+        let cls = if alert { "high" } else { "" };
+        let _ = write!(b, r#"<a class="{cls}" href="{url}"><div class="v">{value}</div><div class="l">{label}</div></a>"#);
     }
-    b.push_str("</div>");
+    let _ = write!(b, r#"<div><div class="v">{online} / {hosts}</div><div class="l">Stanice hlásící za 24 h</div></div>
+        <div><div class="v">{ai_hosts}</div><div class="l">Stanice s AI ({pct} %)</div></div>
+        <div><div class="v">{ai_users}</div><div class="l">Uživatelé s AI</div></div></div>"#);
 
-    b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
+    let _ = write!(b, r#"<div class="grid2 attention"><div><div class="heading"><h2>Riziková nastavení</h2>
+        <a href="/findings{filters}">Všechna rizika →</a></div>"#);
+    b.push_str(&findings_table(c, v));
+    let _ = write!(b, r#"</div><div><div class="heading"><h2>Poslední příkazy</h2>
+        <a href="/activity{filters}">Všechny příkazy →</a></div>"#);
+    b.push_str(&activity_table(c, v));
+    b.push_str("</div></div>");
 
     // Tools by reach and time.
-    b.push_str("<div class=\"grid2\"><div><h2>Nejrozšířenější nástroje</h2>");
+    b.push_str("<div class=\"grid2\"><div><h2>AI nástroje</h2>");
     let mut reach = Vec::new();
     let columns = &[
         ("name", "Nástroj", "2"),
@@ -344,10 +377,6 @@ pub fn overview(c: &Connection, v: &View) -> String {
         reach.push((name, h as u64));
         Ok(())
     });
-    if !reach.is_empty() {
-        let chart = bar_chart("Nejrozšířenější nástroje", "Nástroj", "Počet stanic", &reach, Orientation::Horizontal);
-        let _ = write!(b, "<div class=\"chart\">{chart}</div>");
-    }
     b.push_str(&tools);
     b.push_str("</div><div><h2>Webové AI služby (DNS)</h2>");
     let columns = &[
@@ -365,15 +394,21 @@ pub fn overview(c: &Connection, v: &View) -> String {
         services.push((svc, h as u64));
         Ok(())
     });
-    if !services.is_empty() {
-        let chart = bar_chart("Webové AI služby", "Služba", "Počet stanic", &services, Orientation::Horizontal);
-        let _ = write!(b, "<div class=\"chart\">{chart}</div>");
-    }
     b.push_str(&dns);
-    b.push_str("</div></div><h2>Rizikové nastavení</h2>");
-    b.push_str(&findings_table(c, v));
-    b.push_str("<h2>Příkazy spuštěné AI agenty</h2>");
-    b.push_str(&activity_table(c, v));
+    b.push_str(r#"</div></div><details class="graphs"><summary>Grafy a vývoj za 90 dní</summary>
+        <p class="muted">Sloupce porovnávají položky na aktuální stránce tabulek.</p><div class="grid2">"#);
+    for (title, label, series) in [
+        ("Nejrozšířenější nástroje", "Nástroj", &reach),
+        ("Webové AI služby", "Služba", &services),
+    ] {
+        if !series.is_empty() {
+            let chart = bar_chart(title, label, "Počet stanic", series, Orientation::Horizontal);
+            let _ = write!(b, r#"<div><h2>{title}</h2><div class="chart">{chart}</div></div>"#);
+        }
+    }
+    b.push_str("</div>");
+    b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
+    b.push_str("</details></div>");
     layout("Přehled", "/", &b)
 }
 
