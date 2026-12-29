@@ -156,11 +156,7 @@ async fn offline_directory_does_not_prevent_local_login() {
 
 #[test]
 fn version_15_upgrade_preserves_local_password_and_session() {
-    let mut c = Connection::open_in_memory().unwrap();
-    for sql in &crate::db::MIGRATIONS[..15] {
-        c.execute_batch(sql).unwrap();
-    }
-    c.execute_batch("PRAGMA user_version=15").unwrap();
+    let mut c = crate::test_support::schema(15);
     let p = Password::new("migration-password").unwrap();
     c.execute(
         "INSERT INTO accounts(username,role,salt,iterations,password_hash) VALUES('local','admin',?1,?2,?3)",

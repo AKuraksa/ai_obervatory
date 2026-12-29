@@ -342,10 +342,7 @@ mod tests {
     #[test]
     fn migration_keeps_legacy_reports_and_is_idempotent() {
         for version in [0, 1, 2] {
-            let mut c = Connection::open_in_memory().unwrap();
-            c.execute_batch(db::SCHEMA).unwrap();
-            c.pragma_update(None, "user_version", version).unwrap();
-            if version == 2 { c.execute_batch(db::MIGRATIONS[1]).unwrap(); }
+            let mut c = crate::test_support::schema(version);
             c.execute("INSERT INTO hosts(hostname, first_seen, last_seen) VALUES ('LAB',1,?1)", [DAY+1]).unwrap();
             assert_eq!(db::migrate(&mut c).unwrap(), db::MIGRATIONS.len() as i64);
             assert_eq!(c.query_row("SELECT computer_dn||computer_ou FROM hosts", [], |r| r.get::<_, String>(0)).unwrap(), "");
@@ -360,60 +357,27 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_requires_login_and_accepts_a_browser_file_upload() {
-        use std::io::{Read, Write};
-        use std::sync::Arc;
-        use base64::Engine;
+        use crate::test_support::{expect, listen, scripts, AUTH};
 
-        let (db, reader) = crate::connections(":memory:").unwrap();
-        let state = Arc::new(crate::AppState {
-            require_station_key: false,
-            tls_install: None,
-            notifications: Default::default(),
-            auth: crate::auth::Config::scripts(&db),
-            db,
-            reader,
-            token: "test-token-1234567890".into(),
-            settings: crate::settings::Live::testing(&[]),
-            agent_dir: Default::default(),
-        });
-        let app = crate::dashboard(state.clone()).with_state(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let result = tokio::task::spawn_blocking(move || {
-            let request = |route: &str, auth: bool, csv: &str| {
-                let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-                let auth = if auth {
-                    let token = base64::engine::general_purpose::STANDARD.encode("admin:test");
-                    format!("Authorization: Basic {token}\r\n")
-                } else { String::new() };
-                let body = if route.starts_with("GET ") {
-                    String::new()
-                } else {
-                    format!("--test\r\nContent-Disposition: form-data; name=\"csv\"; filename=\"ad.csv\"\r\n\
-                        Content-Type: text/csv\r\n\r\n{csv}\r\n--test--\r\n")
-                };
-                let len = body.len();
-                let message = format!("{route} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\
-                    Content-Type: multipart/form-data; boundary=test\r\nContent-Length: {len}\r\n\r\n{body}");
-                stream.write_all(message.as_bytes()).unwrap();
-                let mut response = String::new();
-                stream.read_to_string(&mut response).unwrap();
-                response
+        let base = listen(&scripts(":memory:")).await;
+        tokio::task::spawn_blocking(move || {
+            let client = crate::test_support::http_client();
+            let page = format!("{base}/coverage");
+            let get = || expect(client.get(&page).set("Authorization", AUTH).call(), 200).into_string().unwrap();
+            let upload = |authorized: bool, csv: &str, status| {
+                let mut req = client.post(&format!("{page}/import"))
+                    .set("Content-Type", "multipart/form-data; boundary=test");
+                if authorized { req = req.set("Authorization", AUTH); }
+                let body = format!("--test\r\nContent-Disposition: form-data; name=\"csv\"; filename=\"ad.csv\"\r\n\
+                    Content-Type: text/csv\r\n\r\n{csv}\r\n--test--\r\n");
+                expect(req.send_string(&body), status);
             };
-            let upload = "POST /coverage/import";
-            let page = "GET /coverage";
-            assert!(request(page, false, "").starts_with("HTTP/1.1 303"));
-            assert!(request(upload, false, "Name\nDENIED").starts_with("HTTP/1.1 401"));
-            assert!(!request(page, true, "").contains("DENIED"));
-            let ok = request(upload, true, "\u{feff}Name;LastLogonDate\r\nlab-http;2026");
-            assert!(ok.starts_with("HTTP/1.1 303"));
-            assert!(request(upload, true, "wrong\nbad").starts_with("HTTP/1.1 400"));
-            let html = request(page, true, "");
-            assert!(html.starts_with("HTTP/1.1 200") && html.contains("LAB-HTTP"));
-        }).await;
-        server.abort();
-        result.unwrap();
+            expect(client.get(&page).call(), 303);
+            upload(false, "Name\nDENIED", 401);
+            assert!(!get().contains("DENIED"));
+            upload(true, "\u{feff}Name;LastLogonDate\r\nlab-http;2026", 303);
+            upload(true, "wrong\nbad", 400);
+            assert!(get().contains("LAB-HTTP"));
+        }).await.unwrap();
     }
 }

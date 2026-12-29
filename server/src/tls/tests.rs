@@ -62,7 +62,7 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
     }
     fs::write(dir.join("ao-agent.exe"),[]).unwrap();
     fs::write(dir.join("ao-agent.version"),"test").unwrap();
-    let mut st = crate::downloads::state(&dir,":memory:");
+    let mut st = crate::test_support::state(&dir,":memory:");
     let auth = crate::auth::Config::scripts(&st.db);
     Arc::get_mut(&mut st).unwrap().auth = auth;
     Arc::get_mut(&mut st).unwrap().tls_install = Some((secure.clone(),fingerprint.clone()));
