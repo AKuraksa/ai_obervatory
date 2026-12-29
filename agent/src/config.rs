@@ -19,6 +19,31 @@ pub struct Config {
     /// The station key from its protected registry key; `None` when missing
     /// or not readable (not running as SYSTEM or administrator).
     pub station_key: Option<StationKey>,
+    /// ServerUrl from the registry: the only server the station key is sent to.
+    /// `--server` or AO_SERVER pointing elsewhere (a lab server) gets no key.
+    pub key_server: String,
+}
+
+/// Marker for a ServerCertSha256 value that exists but is not text; `check` refuses it.
+const PIN_UNREADABLE: &str = "(hodnota není typu REG_SZ)";
+
+/// The pin as stored. A value of another type (e.g. REG_BINARY from Group Policy
+/// Preferences) must not silently turn pinning off, so it becomes an invalid pin.
+fn read_pin(k: &RegKey) -> String {
+    match k.get_value::<String, _>(PIN_VALUE) {
+        // A value that is not a fingerprint is kept as is: sending then fails
+        // with a clear error instead of silently going without pinning.
+        Ok(pin) => normalize_pin(&pin).unwrap_or_else(|| pin.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => PIN_UNREADABLE.into(),
+    }
+}
+
+/// Same server for the purpose of sending the station key: case, surrounding
+/// spaces and a trailing slash do not matter.
+pub fn same_server(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    !a.trim().is_empty() && norm(a) == norm(b)
 }
 
 /// Normalise a certificate fingerprint as printed by PowerShell
@@ -38,11 +63,9 @@ impl Config {
             if let Ok(n) = k.get_value::<u32, _>("IntervalMinutes") {
                 c.interval_min = n as u64;
             }
-            // A value that is not a fingerprint is kept as is: sending then fails
-            // with a clear error instead of silently going without pinning.
-            let pin: String = k.get_value(PIN_VALUE).unwrap_or_default();
-            c.pin = normalize_pin(&pin).unwrap_or_else(|| pin.trim().to_string());
+            c.pin = read_pin(&k);
         }
+        c.key_server = c.server.clone();
         if let Ok(v) = std::env::var("AO_SERVER") {
             c.server = v;
         }
@@ -104,7 +127,8 @@ impl Config {
         }
         if !self.pin.is_empty() {
             if normalize_pin(&self.pin).is_none() {
-                return Err(format!("{PIN_VALUE} v registru není SHA-256 otisk (64 hex znaků)"));
+                let what = if self.pin == PIN_UNREADABLE { "není typu REG_SZ" } else { "není SHA-256 otisk (64 hex znaků)" };
+                return Err(format!("{PIN_VALUE} v registru {what}; spojení se nenaváže, dokud se hodnota neopraví nebo neodstraní (install --pin / --no-pin)"));
             }
             if s.starts_with("http://") {
                 return Err(format!("je nastaven otisk certifikátu ({PIN_VALUE}), ale adresa serveru je http://; použijte https://"));
@@ -130,6 +154,39 @@ mod tests {
         for bad in ["", "abc", &FP[..60], &format!("{FP}00"), &FP.replace('a', "x")] {
             assert_eq!(normalize_pin(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pin_of_another_type_fails_closed() {
+        use winreg::enums::{HKEY_CURRENT_USER, REG_BINARY};
+        use winreg::RegValue;
+        let path = format!("Software\\AIObservatoryTest\\pin-{}", std::process::id());
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let (k, _) = root.create_subkey(&path).unwrap();
+        assert_eq!(read_pin(&k), "", "no value: no pinning");
+        k.set_value(PIN_VALUE, &FP.to_uppercase()).unwrap();
+        assert_eq!(read_pin(&k), FP);
+        // Group Policy Preferences can store the fingerprint as REG_BINARY: refuse, never fall back to public CAs.
+        k.set_raw_value(PIN_VALUE, &RegValue { vtype: REG_BINARY, bytes: FP.as_bytes().to_vec().into() }).unwrap();
+        let pin = read_pin(&k);
+        assert!(!pin.is_empty());
+        let c = Config { server: "https://ao.firma.local".into(), pin, ..Default::default() };
+        assert!(c.check().unwrap_err().contains("není typu REG_SZ"));
+        assert_ne!(crate::net::mode(&c), crate::net::Mode::PublicCa);
+        k.set_raw_value(PIN_VALUE, &RegValue { vtype: winreg::enums::REG_DWORD, bytes: vec![1u8, 0, 0, 0].into() }).unwrap();
+        assert!(Config { server: "https://x".into(), pin: read_pin(&k), ..Default::default() }.check().is_err());
+        drop(k);
+        root.delete_subkey_all(&path).unwrap();
+        let _ = root.delete_subkey("Software\\AIObservatoryTest");
+    }
+
+    #[test]
+    fn key_goes_only_to_the_registered_server() {
+        assert!(same_server("https://ao.firma.local:8443", "https://AO.firma.local:8443/"));
+        assert!(same_server(" http://ao:8080 ", "http://ao:8080"));
+        assert!(!same_server("http://lab:8080", "http://ao:8080"));
+        assert!(!same_server("https://ao:8443", "http://ao:8443"));
+        assert!(!same_server("", ""), "no ServerUrl in the registry: no key");
     }
 
     #[test]

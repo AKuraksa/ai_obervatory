@@ -134,12 +134,15 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 
 ### Zabezpečení spojení (TLS a klíč stanice)
 
-**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server si má při prvním hlášení stanice uložit otisk klíče a další hlášení téže stanice s jiným klíčem odmítnout, dokud správce vazbu nezruší. Tuto část server zatím nemá, hlavičku dnes ignoruje. Starší agent bez klíče bude server dál přijímat a označí ho „bez klíče“.
+**Klíč stanice.** Při instalaci (nebo když chybí) agent vygeneruje náhodný 256bitový klíč a uloží ho do `HKLM\SOFTWARE\AIObservatory\Station` (hodnota `Key`). Podklíč má vlastní oprávnění jen pro SYSTEM a Administrators, běžný uživatel ho nepřečte (na rozdíl od `Token`). Klíč odchází s každým hlášením v hlavičce `X-AO-Station-Key`. Agent ho nikdy nevypisuje do logu ani do `status`, ukazuje jen otisk, např. `klíč stanice:  nastaven, otisk 3f2a 9c1b 77d0 e412`. Server si má při prvním hlášení stanice uložit otisk klíče (vazba) a další hlášení téže stanice s jiným klíčem nebo bez klíče odmítnout, dokud správce vazbu nezruší. Tuto část server v tomto vydání zatím nemá, hlavičku ignoruje.
+
+- **Starší agent bez klíče** se bude přijímat jen u stanice, která vazbu ještě nemá, a na nástěnce dostane štítek „bez klíče“. U stanice s vazbou se hlášení bez klíče odmítne, jinak by šlo ochranu obejít pouhým vynecháním hlavičky. Návrat ke starší verzi agenta (např. starší `ao-agent.exe` ve sdílené složce GPO) proto u svázaných stanic vyžaduje zrušit vazbu na serveru.
 
 - **Opakovaná instalace** (GPO skript při každém startu, hodinová úloha, `ao-agent install` přes starou verzi) klíč nemění.
 - **Odinstalace** (`ao-agent uninstall` i s `--purge`, `Uninstall-AOAgent.ps1`) klíč smaže. Po nové instalaci má stanice nový klíč, proto je potřeba na serveru zrušit její starou vazbu, jinak server hlášení odmítne. Totéž platí po reinstalaci Windows nebo obnovení stanice z image.
 - Neplatnou hodnotu `Key` (ruční úprava) agent nahradí novým klíčem. I pak je potřeba vazbu zrušit.
 - `ao-agent send` spuštěný bez práv správce klíč nepřečte a hlášení odejde jako od agenta bez klíče.
+- Klíč odchází jen na server uvedený v `ServerUrl` v registru. Při `ao-agent send --server …` nebo proměnné `AO_SERVER` s jinou adresou (např. zkušební server) se klíč neposílá a `send` to vypíše.
 
 **TLS s ověřením otisku.** Pro `https://` adresu uložte SHA-256 otisk certifikátu serveru do `ServerCertSha256`. Agent pak věří **jen tomuto certifikátu**. Certifikační autority, jméno serveru ani doba platnosti nehrají roli, stačí tedy certifikát podepsaný sám sebou. Spojení s jiným certifikátem agent odmítne ještě před odesláním tokenu a `status` ukáže `OTISK NESOUHLASÍ` i s otiskem, který server předložil. Při výměně certifikátu na serveru proto nejdřív rozešlete nový otisk.
 
@@ -154,7 +157,8 @@ Agent hlásí každých 15 minut, poprvé přibližně 20–120 sekund po startu
 
 - Bez otisku se chování nemění. `http://` funguje jako dřív, `status` u něj ukáže `šifrování: NEŠIFROVANÉ SPOJENÍ` a ve výsledku upozornění „nešifrované spojení“ (výsledek zůstává v pořádku).
 - `https://` bez otisku ověřuje certifikát podle veřejných certifikačních autorit přibalených v agentovi. Firemní CA ani úložiště certifikátů Windows se nepoužívají, pro interní server proto otisk nastavte.
-- Otisk spolu s adresou `http://` agent odmítne jako chybu nastavení, aby se ověření potichu nevypnulo. `--no-pin` otisk odstraní.
+- Otisk spolu s adresou `http://` agent odmítne jako chybu nastavení, aby se ověření potichu nevypnulo. Totéž platí pro neplatný otisk a pro `ServerCertSha256` jiného typu než REG_SZ (např. REG_BINARY z předvoleb GPO): agent nic neodešle a `status` ukáže chybu nastavení. `--no-pin` otisk odstraní.
+- Výměnu klíčů v TLS zatím agent nedělá post-kvantově (knihovna *ring* to neumí). Zaznamenaný provoz by tedy v budoucnu mohl rozšifrovat kvantový počítač. U dat agenta (inventář a nastavení, token a klíč lze vyměnit) to považujeme za malé riziko.
 
 ## Aktualizace (bez přeinstalace)
 
@@ -231,9 +235,9 @@ V kořeni najdete `proto/` (formát hlášení), `agent/` (Windows), `server/` (
 
 | Co | Stav |
 |---|---|
-| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 179 testů prošlo (89 agent, 7 protokol, 83 server) |
-| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. Vazbu klíče na serveru zatím server nemá |
-| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Proti skutečnému serveru **zatím neověřeno** (server HTTPS zatím nemá) |
+| Jednotkové testy (pravidla, parsování konfigurací, maskování tajemství, OU, DNS, ukládání, filtry a vykreslení na serveru, migrace databáze, ochrana CSV, kompatibilita protokolu) | 182 testů prošlo (92 agent, 7 protokol, 83 server) |
+| Klíč stanice: vytvoření, oprávnění jen pro SYSTEM a Administrators, zachování při opakované instalaci, smazání při odinstalaci, hlavička v hlášení jen pro server z `ServerUrl`, žádný klíč v logu, `status.json` ani spoolu | ověřeno testy na dočasném klíči v HKCU (bez práv správce) a serveru na 127.0.0.1. V HKLM pod SYSTEM a přes GPO **zatím neověřeno**. Vazbu klíče na serveru zatím server nemá |
+| TLS s ověřením otisku: správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, `http://` jako dřív, otisk jiného typu než REG_SZ ověření nevypne | ověřeno testy s TLS serverem na 127.0.0.1 a testovacími certifikáty. Proti skutečnému serveru **zatím neověřeno** (server HTTPS zatím nemá) |
 | Upozornění, denní souhrn, fronta po restartu a výpadek příjemce | ověřeno na syntetických datech přes 127.0.0.1, všech pět formátů, souběh kanálů, sloučení 30 stanic, pořadí při výpadku, HTTP 429 a vypršení po 24 h se simulovaným časem. Skutečné cloudové služby a nové nastavení služby na Debianu zatím neověřeny |
 | Okamžité hlášení změn nastavení (syntetické složky, server na 127.0.0.1) | ověřeno testy: hlášení do 5 s, zapnutí a vypnutí, bouře změn, nesouvisející změna, nový profil, zastavení pod 5 s. Ve VM pod SYSTEM **zatím neověřeno** |
 | Instalace serveru na Debianu a aktualizace přes `bash build.sh update` (včetně sestavení agenta pro Windows) | ověřeno ve VM |

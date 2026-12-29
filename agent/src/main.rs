@@ -132,7 +132,8 @@ pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
     let client = net::Client::new(cfg, Duration::from_secs(10), Duration::from_secs(30))?;
     let mut req = client.agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token));
     // Without a key (older install, or `send` run without admin rights) the server sees an agent "bez klíče".
-    if let Some(k) = &cfg.station_key {
+    // The key goes only to ServerUrl from the registry, never to a server named by --server or AO_SERVER.
+    if let Some(k) = station_key_for(cfg) {
         req = req.set(proto::station::HEADER, k.wire());
     }
     match req.send_json(report) {
@@ -143,6 +144,11 @@ pub fn send(cfg: &Config, report: &Report) -> Result<(), String> {
         }
         Err(e) => Err(net::scrub(&client.explain(&url, &e), cfg)),
     }
+}
+
+/// The station key, if this report goes to the server it belongs to.
+fn station_key_for(cfg: &Config) -> Option<&stationkey::StationKey> {
+    cfg.station_key.as_ref().filter(|_| config::same_server(&cfg.server, &cfg.key_server))
 }
 
 /// Make sure the station has its key; logs only the fingerprint.
@@ -886,7 +892,12 @@ fn main() {
             // As administrator the key is created if missing; without admin rights the report goes without it.
             if cfg.station_key.is_none() && win::is_elevated_or_system() {
                 ensure_station_key();
-                cfg.station_key = Config::load().station_key;
+                let fresh = Config::load();
+                cfg.station_key = fresh.station_key;
+                cfg.key_server = fresh.key_server;
+            }
+            if cfg.station_key.is_some() && station_key_for(&cfg).is_none() {
+                println!("Klíč stanice se neposílá: {} není ServerUrl z registru ({}).", cfg.server, if cfg.key_server.is_empty() { "nenastaven" } else { &cfg.key_server });
             }
             let mut web = HashMap::new();
             dns::sample(&mut web);
@@ -1281,7 +1292,8 @@ mod loop_tests {
     }
 
     fn keyed(port: u16, key: &stationkey::StationKey) -> Config {
-        Config { server: format!("http://127.0.0.1:{port}"), token: "test-token-1234567890".into(), interval_min: 15, station_key: Some(key.clone()), ..Default::default() }
+        let server = format!("http://127.0.0.1:{port}");
+        Config { key_server: server.clone(), server, token: "test-token-1234567890".into(), interval_min: 15, station_key: Some(key.clone()), ..Default::default() }
     }
 
     #[test]
@@ -1305,6 +1317,25 @@ mod loop_tests {
         send(&cfg, &Report::default()).unwrap();
         let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!req.to_ascii_lowercase().contains("x-ao-station-key"), "{req}");
+    }
+
+    #[test]
+    fn station_key_is_not_sent_to_another_server() {
+        // `send --server http://lab:8080` or AO_SERVER: the lab server gets the token it was given, not the key.
+        let key = stationkey::StationKey::from_bytes([0x77; 32]);
+        let (lab, rx) = echo_server(200);
+        let mut cfg = keyed(lab, &key);
+        cfg.key_server = "http://ao.firma.local:8080".into();
+        assert!(station_key_for(&cfg).is_none());
+        send(&cfg, &Report::default()).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!req.to_ascii_lowercase().contains("x-ao-station-key") && !req.contains(key.wire()), "{req}");
+        // The same server written differently still gets it.
+        cfg.key_server = format!("HTTP://127.0.0.1:{lab}/");
+        assert!(station_key_for(&cfg).is_some());
+        // No ServerUrl in the registry: nothing to compare with, no key.
+        cfg.key_server.clear();
+        assert!(station_key_for(&cfg).is_none());
     }
 
     #[test]
@@ -1384,6 +1415,7 @@ mod loop_tests {
         let key = stationkey::StationKey::from_bytes([0x11; 32]);
         let mut cfg = keyed(port, &key);
         cfg.server = format!("https://127.0.0.1:{port}");
+        cfg.key_server = cfg.server.clone();
         cfg.pin = net::tests::fp(net::tests::CERT_A);
         let e = send(&cfg, &Report::default()).unwrap_err();
         assert!(e.starts_with(net::PIN_MISMATCH), "{e}");
