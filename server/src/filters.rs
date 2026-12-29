@@ -27,21 +27,27 @@ installs AS (
       AND (?5='' OR instr(lower(i.hostname),lower(?5)) OR instr(lower(user),lower(?5)))
 ),
 finding_rows AS (
-    SELECT f.*,s.id AS finding_id,s.changed_at,code IN (SELECT value FROM json_each(?14)) AS control,
-           CASE WHEN active=1 AND mitigated_by!='' THEN 'mitigated' ELSE s.state END AS state
+    SELECT f.*,s.id AS finding_id,p.opened_at,p.closed_at,p.level,
+           code IN (SELECT value FROM json_each(?14)) AS control,
+           CASE WHEN p.closed_at IS NOT NULL AND (?13 NOT IN ('accepted','resolved') OR s.state!='accepted') THEN 'resolved'
+                WHEN active=1 AND mitigated_by!='' THEN 'mitigated' ELSE s.state END AS state
     FROM main.findings f JOIN finding_states s USING(hostname,user,code,detail)
-    WHERE (?12='' OR hostname IN ou_hosts) AND (?3='' OR tool=?3)
+    JOIN finding_periods p ON p.decision=s.id AND (?13='short' OR p.id=(
+        SELECT MAX(id) FROM finding_periods WHERE decision=s.id
+    ))
+    WHERE (?12='' OR hostname IN ou_hosts) AND (?3='' OR f.tool=?3)
       AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
-      AND (active=1 OR (?13 IN ('resolved','accepted') AND s.state=?13 AND f.rowid=(
-          SELECT rowid FROM main.findings x WHERE x.hostname=s.hostname AND x.user=s.user
-            AND x.code=s.code AND x.detail=s.detail ORDER BY active DESC,last_seen DESC,tool LIMIT 1
-      )))
+      AND ((p.closed_at IS NULL AND active=1) OR (p.closed_at IS NOT NULL AND f.tool=p.tool))
 ),
 findings AS (
     SELECT * FROM finding_rows
-    WHERE (?13='all' OR state=?13 OR (?13='open' AND state IN ('new','mitigated')))
-      AND (CASE WHEN state='resolved' THEN changed_at ELSE last_seen END)>=?1
-      AND (CASE WHEN control THEN 0 WHEN mitigated_by!='' THEN COALESCE(raw_severity,severity) ELSE severity END)>=?4
+    WHERE (?13='all' OR state=?13 OR (?13='active' AND closed_at IS NULL)
+        OR (?13='open' AND state IN ('new','mitigated'))
+        OR (?13='short' AND closed_at-opened_at<86400 AND level>0 AND NOT control))
+      AND CASE WHEN closed_at IS NULL THEN last_seen>=?1
+               ELSE closed_at>=CASE WHEN ?1=0 THEN ?9-30*86400 ELSE ?1 END END
+      AND (CASE WHEN control THEN 0 WHEN ?13='short' THEN level
+                WHEN mitigated_by!='' THEN COALESCE(raw_severity,severity) ELSE severity END)>=?4
 ),
 mcp AS (
     SELECT m.*, m.rowid AS seq FROM main.mcp m JOIN main.hosts h USING(hostname)
@@ -122,9 +128,10 @@ impl View {
             tool: if known { tool.into() } else { String::new() },
             controls: crate::db::controls(),
             state: match (path, get("state")) {
-                ("/findings", state @ ("new" | "mitigated" | "accepted" | "resolved" | "all")) => state,
-                ("/findings" | "/", _) => "open",
-                _ => "all",
+                ("/findings" | "/host" | "/user", state @ ("new" | "mitigated" | "accepted" | "resolved" | "active" | "short" | "open")) => state,
+                ("/findings" | "/host" | "/user", _) => "all",
+                ("/", _) => "open",
+                _ => "active",
             }.into(),
             min: if matches!(path, "/web"|"/mcp") { 0 } else {
                 number("min").filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
@@ -168,6 +175,15 @@ impl View {
         sql
     }
 
+    pub fn short_risks(&self, c: &Connection) -> (i64, String) {
+        let q = Query::from([
+            ("state".into(), "short".into()), ("days".into(), "7".into()), ("min".into(), "1".into()),
+            ("ou".into(), self.ou.clone()), ("q".into(), self.text.clone()), ("tool".into(), self.tool.clone()),
+        ]);
+        let view = Self::new(c, &q, "/findings", self.now);
+        (view.count(c, "SELECT COUNT(*) FROM findings"), view.base(1))
+    }
+
     pub fn first_activity_page(&self) -> bool {
         let active = self.table.is_empty() || self.table == "activity";
         (!active || (self.page == 1 && self.sort.is_empty()))
@@ -182,7 +198,7 @@ impl View {
     fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
-        if self.path == "/findings" { let _ = write!(s, "&amp;state={}", self.state); }
+        if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
         if self.other_agent {
             s.push_str("&amp;agent=other");
         }
@@ -218,9 +234,9 @@ impl View {
             }
             s.push_str("</select></label>");
         }
-        if self.path == "/findings" {
+        if matches!(self.path.as_str(), "/findings" | "/host" | "/user") {
             s.push_str(r#"<label>Stav nálezu<select name="state">"#);
-            for (key, name) in [("open","Nové a zmírněné"),("new","Nové"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("all","Všechny hlášené")] {
+            for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("short","Krátkodobé")] {
                 option(&mut s, key, name, self.state == key);
             }
             s.push_str("</select></label>");
@@ -237,7 +253,7 @@ impl View {
             let _ = write!(s, r#"<a href="{}">{label}</a>"#, self.base(min));
         }
         s.push_str("</form>");
-        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost se vztahuje na rizika a příkazy.</details>"#);
+        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U vyřešených nálezů rozhoduje čas zmizení. Bez omezení období ukazujeme zmizení za 30 dní. U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost se vztahuje na rizika a příkazy.</details>"#);
         s
     }
 
@@ -305,7 +321,7 @@ const TOOLS: &str = "WITH RECURSIVE agents(name) AS (
     SELECT MIN(agent) FROM activity
     UNION ALL SELECT (SELECT MIN(agent) FROM activity WHERE agent>name) FROM agents WHERE name IS NOT NULL
 )
-SELECT tool FROM installs UNION SELECT tool FROM findings WHERE active=1
+SELECT tool FROM installs UNION SELECT tool FROM findings
     UNION SELECT name FROM agents WHERE name IS NOT NULL UNION SELECT client FROM mcp
     UNION SELECT DISTINCT tool FROM daily_summary
     UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web";

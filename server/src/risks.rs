@@ -6,12 +6,25 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::web::{esc, layout, sev, ts};
 
 pub fn status(state: &str, control: bool) -> &'static str {
+    if state == "resolved" { return "Vyřešeno"; }
     if control { return "Informace"; }
     match state {
         "mitigated" => "Zmírněno politikou",
         "accepted" => "Přijatý",
-        "resolved" => "Vyřešený",
         _ => "Nový",
+    }
+}
+
+pub fn duration(seconds: i64) -> String {
+    match seconds {
+        ..60 => "méně než minutu".into(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86400 => format!("{} h", seconds / 3600),
+        _ => {
+            let days = seconds / 86400;
+            let unit = match days { 1 => "den", 2..=4 => "dny", _ => "dní" };
+            format!("{days} {unit}")
+        }
     }
 }
 

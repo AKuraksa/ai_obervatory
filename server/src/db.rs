@@ -150,6 +150,24 @@ pub const MIGRATIONS: &[&str] = &[
      ) WITHOUT ROWID;",
     "ALTER TABLE findings ADD COLUMN mitigated_by TEXT NOT NULL DEFAULT '';
      ALTER TABLE findings ADD COLUMN raw_severity INTEGER;",
+    // Preserve each occurrence even if the same decision key returns later.
+    "CREATE TABLE finding_periods (
+        id INTEGER PRIMARY KEY, decision INTEGER NOT NULL REFERENCES finding_states(id) ON DELETE CASCADE,
+        opened_at INTEGER NOT NULL, closed_at INTEGER, tool TEXT NOT NULL, level INTEGER NOT NULL
+     );
+     CREATE UNIQUE INDEX current_period ON finding_periods(decision) WHERE closed_at IS NULL;
+     CREATE INDEX latest_period ON finding_periods(decision,id DESC);
+     CREATE INDEX closed_periods ON finding_periods(closed_at);
+     INSERT INTO finding_periods(decision,opened_at,closed_at,tool,level)
+        SELECT s.id, CASE WHEN s.state='new' THEN s.changed_at ELSE (
+            SELECT MIN(first_seen) FROM findings x WHERE x.hostname=s.hostname AND x.user=s.user
+                AND x.code=s.code AND x.detail=s.detail) END,
+            CASE WHEN s.state='resolved' THEN s.changed_at WHEN f.active=0 THEN f.last_seen END,
+            f.tool, CASE WHEN mitigated_by='' THEN severity ELSE 0 END
+        FROM finding_states s JOIN findings f ON f.rowid=(
+            SELECT rowid FROM findings x WHERE x.hostname=s.hostname AND x.user=s.user
+                AND x.code=s.code AND x.detail=s.detail ORDER BY active DESC,last_seen DESC,tool LIMIT 1
+        );",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -265,17 +283,31 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
              ON CONFLICT(hostname,user,code,detail) DO UPDATE SET state='new',note='',changed_at=excluded.changed_at
              WHERE finding_states.state='resolved'"
         )?;
+        let mut period = tx.prepare(
+            "INSERT INTO finding_periods(decision,opened_at,tool,level)
+             SELECT id,?5,?6,?7 FROM finding_states WHERE hostname=?1 AND user=?2 AND code=?3 AND detail=?4
+             ON CONFLICT(decision) WHERE closed_at IS NULL DO UPDATE SET tool=excluded.tool,level=excluded.level
+             WHERE tool!=excluded.tool OR level!=excluded.level"
+        )?;
         for f in &r.findings {
             state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
+            period.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now,
+                f.tool, if f.is_mitigated() { 0 } else { f.severity.rank() }])?;
             st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
                 f.mitigated_by, f.raw_severity.map(proto::Severity::rank)])?;
         }
     }
     // A decision is shared across tool names. Resolve once the entire key disappears.
-    tx.execute("UPDATE finding_states AS s SET state='resolved',changed_at=?2
-        WHERE s.hostname=?1 AND s.state='new' AND NOT EXISTS (
-            SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
-            AND f.code=s.code AND f.detail=s.detail AND f.active=1
+    tx.execute("UPDATE finding_periods SET closed_at=MAX(opened_at,?2)
+        WHERE closed_at IS NULL AND decision IN (
+            SELECT id FROM finding_states s WHERE s.hostname=?1 AND NOT EXISTS (
+                SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
+                AND f.code=s.code AND f.detail=s.detail AND f.active=1
+            )
+        )", params![host, now])?;
+    tx.execute("UPDATE finding_states SET state='resolved',changed_at=?2
+        WHERE hostname=?1 AND state='new' AND NOT EXISTS (
+            SELECT 1 FROM finding_periods WHERE decision=finding_states.id AND closed_at IS NULL
         )", params![host, now])?;
 
     // Reports without an id come from older agents and are always counted.
@@ -360,7 +392,11 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
-    conn.execute("DELETE FROM findings WHERE active = 0 AND last_seen < ?1", [cutoff])?;
+    conn.execute("DELETE FROM finding_periods WHERE closed_at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM findings AS f WHERE active=0 AND last_seen < ?1 AND NOT EXISTS (
+        SELECT 1 FROM finding_states s JOIN finding_periods p ON p.decision=s.id
+        WHERE s.hostname=f.hostname AND s.user=f.user AND s.code=f.code AND s.detail=f.detail AND p.tool=f.tool
+    )", [cutoff])?;
     conn.execute("DELETE FROM finding_states AS s WHERE NOT EXISTS (
         SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user AND f.code=s.code AND f.detail=s.detail
     )", [])?;

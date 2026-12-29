@@ -53,7 +53,7 @@ fn mitigations(c: &Connection, b: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn risks(c: &Connection, b: &mut String) -> Result<()> {
+fn risks(c: &Connection, now: i64, b: &mut String) -> Result<()> {
     let mut st = c.prepare("SELECT severity,COUNT(*) FROM findings JOIN finding_states USING(hostname,user,code,detail)
         WHERE active=1 AND mitigated_by='' AND state='new' AND code NOT IN (SELECT value FROM json_each(?1)) GROUP BY severity")?;
     let mut counts = [0;4];
@@ -68,6 +68,10 @@ fn risks(c: &Connection, b: &mut String) -> Result<()> {
         let _ = write!(b, "<div>{label}<strong>{n} <small>{unit}</small></strong></div>");
     }
     b.push_str("</div><p>Počítáme jen nové aktivní nálezy. Přijatá, vyřešená a zmírněná rizika ani žádoucí nastavení do počtů nezahrnujeme.</p>");
+    let short: i64 = c.query_row("SELECT COUNT(*) FROM finding_periods p JOIN finding_states s ON s.id=p.decision
+        WHERE closed_at>=?1 AND closed_at-opened_at<86400 AND level=3 AND code NOT IN (SELECT value FROM json_each(?2))",
+        rusqlite::params![now-30*86400, db::controls()], |r| r.get(0))?;
+    let _ = write!(b, "<p>Počet krátkodobých vysokých rizik, která za posledních 30 dní zmizela do 24 hodin od otevření, je <b>{short}</b>.</p>");
     mitigations(c, b)?;
     b.push_str("<h2>Co řešit nejdřív</h2><p class=\"muted\">Nejčastější nálezy podle počtu zasažených stanic. Při shodě rozhoduje nejvyšší závažnost.</p>");
     let mut st = c.prepare("SELECT code,COUNT(DISTINCT hostname) FROM findings JOIN finding_states USING(hostname,user,code,detail)
@@ -116,7 +120,7 @@ pub fn page(c: &Connection, now: i64) -> Result<String> {
     b.push_str(&charts::adoption(c, now, "", ""));
     let _ = write!(b, r#"</section><section><div class="folio">AI Observatory · {} <span>02 / Rizika</span></div>
         <h1>Počet nálezů podle závažnosti</h1>"#, date);
-    risks(c, &mut b)?;
+    risks(c, now, &mut b)?;
     b.push_str("</section></div>");
     Ok(layout("Report pro vedení", "/report", &b))
 }

@@ -142,18 +142,24 @@ fn findings_table(c: &Connection, v: &View) -> String {
         ("source", "Soubor", "7"),
         ("first", "Poprvé", "8"),
     ];
-    let sql = "SELECT hostname,user,tool,CASE WHEN control OR mitigated_by!='' THEN 0 ELSE severity END,
-        title,detail,source,first_seen,last_seen,finding_id,state,control,changed_at,mitigated_by,raw_severity,active FROM findings
+    let sql = "SELECT hostname,user,tool,CASE WHEN control THEN 0 WHEN closed_at IS NOT NULL THEN level WHEN mitigated_by!='' THEN 0 ELSE severity END,
+        title,detail,source,first_seen,last_seen,finding_id,state,control,closed_at,mitigated_by,raw_severity,opened_at FROM findings
         WHERE (?6='' OR hostname=?6) AND (?7='' OR user=?7) AND (?8='' OR tool=?8)";
-    v.table(c, "findings", sql, columns, "4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
+    v.table(c, "findings", sql, columns, "closed_at IS NOT NULL,closed_at DESC,4 DESC,last_seen DESC,1,2,3,code,6", "Žádné nálezy.", |r, body| {
         let id: i64 = r.get(9)?;
         let decision: String = r.get(10)?;
         let mut state = crate::risks::status(&decision, r.get(11)?).to_string();
-        if decision == "resolved" {
-            let _ = write!(state, "<div>Zmizel {}</div>", ts(r.get(12)?));
-        } else if !r.get::<_, bool>(15)? {
-            state.push_str("<div>Už není hlášen</div>");
-        }
+        let closed: Option<i64> = r.get(12)?;
+        let class = if let Some(end) = closed {
+            let seconds = end - r.get::<_, i64>(15)?;
+            if decision == "accepted" { state.push_str("<div>Už není hlášen</div>"); }
+            let _ = write!(state, "<div>zmizelo {}</div><div>trvalo {}</div>",
+                ts(end), crate::risks::duration(seconds));
+            if seconds < 86400 && r.get::<_, i64>(3)? > 0 {
+                state.push_str(r#"<span class="tag">krátkodobé</span>"#);
+            }
+            r#" class="resolved""#
+        } else { "" };
         let policy: String = r.get(13)?;
         if !policy.is_empty() {
             state.push_str(&crate::risks::policy(&policy, r.get(14)?));
@@ -165,7 +171,7 @@ fn findings_table(c: &Connection, v: &View) -> String {
         );
         let _ = write!(
             body,
-            "<tr><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/finding/{id}\">{}</a><div class=\"mono muted\">{}</div></td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
+            "<tr{class}><td>{}</td><td>{state}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/finding/{id}\">{}</a><div class=\"mono muted\">{}</div></td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
             sev(s), host_link(&h), user_link(&u), esc(tool_name(&tool)), esc(&title), esc(&detail), esc(&source), ts(first)
         );
         Ok(())
@@ -320,6 +326,8 @@ pub fn overview(c: &Connection, v: &View) -> String {
     }
     b.push_str("</div>");
 
+    let (short, link) = v.short_risks(c);
+    let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong></p>"#);
     b.push_str(&crate::charts::adoption(c, v.now, &v.tool, &v.ou));
 
     // Tools by reach and time.
@@ -695,7 +703,11 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
         "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname, user, name",
-        "findings" => "SELECT hostname, user, tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity FROM findings JOIN finding_states USING(hostname,user,code,detail) ORDER BY severity DESC, hostname",
+        "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
+            datetime(p.closed_at,'unixepoch','localtime') AS zmizelo,p.closed_at-p.opened_at AS 'trvání v sekundách'
+            FROM findings f JOIN finding_states s USING(hostname,user,code,detail)
+            JOIN finding_periods p ON p.id=(SELECT MAX(id) FROM finding_periods WHERE decision=s.id)
+            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname",
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname",

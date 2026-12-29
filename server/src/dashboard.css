@@ -95,6 +95,9 @@ tr:hover td {background:#f4faf9}
 code,.mono {font:13px/1.5 ui-monospace,Consolas,monospace; overflow-wrap:anywhere}
 .b,.tag {display:inline-block; padding:2px 8px; border-radius:6px; font-size:12px; font-weight:600; background:#edf2f6; color:#46596b}
 .b {white-space:nowrap}
+#findings .resolved {background:#f4f6f7; color:#576571}
+#findings .resolved a {color:inherit; text-decoration:underline}
+#findings .resolved .b {background:#e2e7ea; color:#465561}
 .tag {margin:1px 3px 1px 0}
 .b.medium {color:#844100; background:#fff0d6}
 .b.high {color:#992439; background:#ffe7eb}

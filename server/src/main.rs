@@ -558,9 +558,9 @@ mod tests {
         assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
         assert!(!db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
         db::ingest(&mut c, &sample(false), "127.0.0.1", 123459).unwrap();
-        let missing = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
+        let missing = web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"accepted".into())]), "/findings", 123460));
         assert!(missing.contains("/finding/1") && missing.contains("Už není hlášen"));
-        assert!(!web::findings(&c, &filtered(&c, "/findings?state=resolved")).contains("/finding/1"));
+        assert!(!web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"resolved".into())]), "/findings", 123460)).contains("/finding/1"));
         db::ingest(&mut c, &r, "127.0.0.1", 123460).unwrap();
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Přijatý</strong>"));
         assert!(db::change_finding(&c, 1, "new", "", 123461).unwrap());
@@ -582,9 +582,9 @@ mod tests {
         for at in [123456,123600] {
             db::ingest(&mut c, &sample(false), "127.0.0.1", at).unwrap();
         }
-        let html = web::findings(&c, &filtered(&c, "/findings?state=resolved"));
+        let html = web::findings(&c, &View::new(&c, &filters::Query::from([("state".into(),"resolved".into())]), "/findings", 123600));
         assert_eq!(html.matches("/finding/1").count(), 1);
-        assert!(html.contains(&format!("Zmizel {}", web::ts(123456))));
+        assert!(html.contains(&format!("zmizelo {}", web::ts(123456))));
         assert!(!db::change_finding(&c, 1, "accepted", "late", 123601).unwrap());
         db::ingest(&mut c, &r, "127.0.0.1", 123700).unwrap();
         assert!(risks::detail(&c, 1).unwrap().unwrap().contains("<strong>Nový</strong>"));
@@ -691,6 +691,66 @@ mod tests {
             VALUES ('LAB','one','x','A',3,'X',10,20),('LAB','two','x','A',3,'X',5,20),('LAB','two','x','B',3,'X',5,20)").unwrap();
         db::migrate(&mut c).unwrap();
         assert_eq!(c.query_row("SELECT count(*) FROM finding_states WHERE changed_at=5 AND state='new'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn resolution_windows_order_and_reopened_duration() {
+        let mut c = db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        for (host, age, duration) in [("OLD",31*86400,60),("LONG",2*86400,86400),("RECENT",10,720),("LIVE",0,0)] {
+            let mut r = sample(true);
+            r.hostname = host.into();
+            db::ingest(&mut c, &r, "127.0.0.1", now-age-duration).unwrap();
+            if age != 0 {
+                r.findings.clear();
+                db::ingest(&mut c, &r, "127.0.0.1", now-age).unwrap();
+            }
+        }
+        let list = |url| web::findings(&c, &filtered(&c,url));
+        let html = list("/findings");
+        assert!(html.find("/host/LIVE").unwrap() < html.find("/host/RECENT").unwrap());
+        assert!(html.find("/host/RECENT").unwrap() < html.find("/host/LONG").unwrap());
+        assert!(!html.contains("/host/OLD") && html.contains("trvalo 12 min") && html.contains("trvalo 1 den"));
+        assert_eq!(html.matches(">krátkodobé<").count(), 1);
+        assert!(list("/findings?days=90").contains("/host/OLD"));
+        assert!(!list("/findings?state=active").contains("trvalo"));
+        assert!(list("/findings?days=1").contains("Vyřešeno"));
+        assert!(!list("/findings?days=1").contains("/host/LONG"));
+        let mut host = filtered(&c, "/host");
+        host.host = "RECENT".into();
+        assert!(web::host(&c,&host).unwrap().contains("trvalo 12 min"));
+        assert!(web::user(&c,&filtered(&c,"/user?name=LAB%5Calice")).contains("trvalo 12 min"));
+        let mut r = sample(true);
+        r.hostname = "RECENT".into();
+        db::ingest(&mut c,&r,"127.0.0.1",now-5).unwrap();
+        r.findings.clear();
+        db::ingest(&mut c,&r,"127.0.0.1",now).unwrap();
+        let html = web::findings(&c,&filtered(&c,"/findings"));
+        assert!(html.contains("trvalo méně než minutu") && !html.contains("trvalo 12 min"));
+        let overview = web::overview(&c,&filtered(&c,"/"));
+        assert!(overview.contains("Vysoká rizika · stanic 1"));
+        assert!(overview.contains("state=short") && overview.contains("(7 dní)</a> · <strong>2</strong>"));
+        assert_eq!(web::findings(&c,&filtered(&c,"/findings?state=short&days=7")).matches("trvalo").count(),2);
+        assert!(report::page(&c,now).unwrap().contains("otevření, je <b>2</b>"));
+        let csv = web::export(&c,"findings").unwrap();
+        assert!(csv.contains("\"zmizelo\";\"trvání v sekundách\"") && csv.contains(";\"5\"\r\n"));
+        assert_eq!(risks::duration(3*3600), "3 h");
+        assert_eq!(risks::duration(2*86400), "2 dny");
+    }
+
+    #[test]
+    fn version_six_backfills_open_and_closed_periods() {
+        let mut c = Connection::open_in_memory().unwrap();
+        for sql in &db::MIGRATIONS[..6] { c.execute_batch(sql).unwrap(); }
+        c.execute_batch("PRAGMA user_version=6;
+            INSERT INTO findings(hostname,tool,code,detail,severity,title,first_seen,last_seen,active)
+            VALUES ('LAB','t','x','A',3,'X',10,20,0),('LAB','t','y','A',3,'Y',10,50,1);
+            INSERT INTO finding_states(hostname,user,code,detail,state,changed_at)
+            VALUES ('LAB','','x','A','resolved',30),('LAB','','y','A','new',40)").unwrap();
+        assert!(db::migrate(&mut c).unwrap() >= 7);
+        let count = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=10 AND closed_at=30"),1);
+        assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=40 AND closed_at IS NULL"),1);
     }
 
     fn filtered(c: &Connection, url: &str) -> View {
