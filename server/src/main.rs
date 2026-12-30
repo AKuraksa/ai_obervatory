@@ -151,12 +151,13 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     if !valid_hostname(&report.hostname) {
         return ack(StatusCode::BAD_REQUEST, false, "neplatný hostname");
     }
+    let admin_list_reported = admin::inventory_reported(&report, &body);
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
         let config = st.notifications.get();
         let context = db::Reception { ip: &ip, now: now(), https, config: config.as_deref(),
-            key, required: st.require_station_key };
+            key, admin_list_reported, required: st.require_station_key };
         db::receive(&mut conn, &report, context).map(|result| (report, result))
     })
     .await;
@@ -513,11 +514,13 @@ async fn main() {
                 let today = db::day_of(at);
                 let changed = today != day;
                 match tokio::task::spawn_blocking(move || {
+                    let tx = c.transaction()?;
                     if changed {
-                        let tx = c.transaction()?;
                         admin::refresh(&tx, at, config.as_deref())?;
-                        tx.commit()?;
+                    } else {
+                        admin::expire(&tx, at)?;
                     }
+                    tx.commit()?;
                     availability::check(&mut c, at, config.as_deref())
                 }).await {
                     Ok(Ok(())) => day = today,
@@ -716,6 +719,11 @@ mod tests {
         r.local_admins.clear();
         db::ingest(&mut c,&r,"127.0.0.1",1_800_000_001).unwrap();
         assert!(!web::host(&c,&v).unwrap().contains("&lt;group&gt;"));
+        r.hostname="YES".into();
+        r.sessions.clear();
+        db::ingest(&mut c,&r,"127.0.0.1",1_800_000_002).unwrap();
+        assert!(web::hosts(&c,&filtered(&c,"/hosts?admin=yes")).contains(">YES</a>"));
+        assert!(web::users(&c,&filtered(&c,"/users?admin=yes")).contains(r">LAB\YES</a>"));
     }
 
     #[test]

@@ -118,7 +118,7 @@ async fn key_report(st: &crate::Shared, host: &str, at: i64, byte: Option<u8>) -
     let wire = byte.map(|b| station::encode_key(&[b;station::KEY_BYTES]));
     let config = st.notifications.get();
     let context = db::Reception { ip:"127.0.0.1", now:at, https:true, config:config.as_deref(),
-        key:station::presented(wire.as_deref()), required:false };
+        key:station::presented(wire.as_deref()), required:false, admin_list_reported:true };
     db::receive(&mut *st.db.lock().await,&report,context).unwrap()
 }
 
@@ -217,7 +217,7 @@ fn station_binding_rolls_back_with_snapshot_after_migration() {
         CREATE TRIGGER reject_snapshot BEFORE INSERT ON findings BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
     db::migrate(&mut c).unwrap();
     let context = db::Reception { ip:"127.0.0.1", now:T0, https:true, config:None,
-        key:station::presented(Some(&"ff".repeat(32))), required:false };
+        key:station::presented(Some(&"ff".repeat(32))), required:false, admin_list_reported:true };
     assert!(db::receive(&mut c,&report("LAB"),context).is_err());
     assert_eq!(stored(&c).0,None);
 }

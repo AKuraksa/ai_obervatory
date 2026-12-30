@@ -80,9 +80,12 @@ admin_ai AS (
                   AND i.category NOT IN ('model','host'))
 ),
 session_rights AS (
-    SELECT h.hostname,j.value->>'user' AS user,j.value->>'local_admin' AS is_admin
+    SELECT h.hostname,j.value->>'user' AS user,NULLIF(j.value->>'local_admin',1) AS is_admin
     FROM main.hosts h,json_each(h.sessions) j
     WHERE (?12='' OR h.hostname IN ou_hosts) AND h.last_seen>=?1
+    UNION ALL
+    SELECT hostname,user,1 FROM main.findings
+    WHERE active=1 AND code='user.local-admin' AND (?12='' OR hostname IN ou_hosts) AND last_seen>=?1
 ),
 matches AS (
     SELECT hostname,user,'' AS tool FROM session_rights WHERE ?3='' AND ?4=0

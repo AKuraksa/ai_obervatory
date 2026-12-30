@@ -309,6 +309,20 @@ pub const MIGRATIONS: &[&str] = &[
         day TEXT NOT NULL, user TEXT NOT NULL, service TEXT NOT NULL,
         PRIMARY KEY(hostname,day,user,service)
      ) WITHOUT ROWID;",
+    // Preserve structured evidence independently of the volatile session list.
+    // Seed only the new column for active decisions from schema 23.
+    "ALTER TABLE findings ADD COLUMN admin_via TEXT NOT NULL DEFAULT '[]';
+     UPDATE findings AS f SET admin_via=(
+        SELECT json_group_array(member) FROM (
+            SELECT path.value AS member
+            FROM hosts h,json_each(h.sessions) s,json_each(s.value->'admin_via') path
+            WHERE h.hostname=f.hostname AND s.value->>'user'=f.user AND s.value->>'local_admin'=1
+            UNION
+            SELECT f.user FROM hosts h,json_each(h.local_admins) m
+            WHERE h.hostname=f.hostname AND m.value=f.user COLLATE NOCASE
+        )
+     ) WHERE active=1 AND code='user.local-admin';
+     CREATE INDEX admin_expiry ON findings(last_seen) WHERE code='user.local-admin' AND active=1;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -398,7 +412,7 @@ pub fn ingest(conn: &mut Connection, r: &Report, ip: &str, now: i64) -> rusqlite
 #[cfg(test)]
 pub fn ingest_with_notifications(conn: &mut Connection, r: &Report, ip: &str, now: i64,
     https: bool, config: Option<&crate::notify::Config>) -> rusqlite::Result<bool> {
-    let context = Reception { ip, now, https, config, key: Presented::Missing, required: false };
+    let context = Reception { ip, now, https, config, admin_list_reported: true, key: Presented::Missing, required: false };
     match receive(conn, r, context)? {
         Outcome::Accepted(fresh) => Ok(fresh),
         _ => panic!("unexpected key refusal in legacy fixture"),
@@ -412,12 +426,13 @@ pub struct Reception<'a> {
     pub config: Option<&'a crate::notify::Config>,
     pub key: Presented,
     pub required: bool,
+    pub admin_list_reported: bool,
 }
 
 pub enum Outcome { Accepted(bool), Refused, Required, Malformed }
 
 pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rusqlite::Result<Outcome> {
-    let Reception { ip, now, https, config, key, required } = context;
+    let Reception { ip, now, https, config, key, required, admin_list_reported } = context;
     let host = r.hostname.to_ascii_uppercase();
     // Serialize the first binding with the entire snapshot, even across connections.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -447,9 +462,10 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
         tx.execute("UPDATE hosts SET station_fingerprint=?2,bound_at=?3 WHERE hostname=?1",
             params![host,fp,now])?;
     }
+    crate::admin::expire(&tx, now)?;
     // A farewell has no new scan. It can still carry a final batch of events.
     if !proto::state::is_final(&r.state) {
-        snapshot(&tx, &host, r, now, config, &mut alert)?;
+        snapshot(&tx, &host, r, admin_list_reported, now, config, &mut alert)?;
     }
     let fresh = r.report_id.is_empty()
         || tx.execute(
@@ -467,7 +483,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
     Ok(Outcome::Accepted(fresh))
 }
 
-fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
+fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, admin_list_reported: bool, now: i64,
     config: Option<&crate::notify::Config>, alert: &mut crate::notify::Alert) -> rusqlite::Result<()> {
     tx.execute("UPDATE hosts SET domain=?2,os=?3,agent_version=?4,sessions=?5,profiles=?6,errors=?7,
         computer_dn=?8,computer_ou=?9,local_admins=?10 WHERE hostname=?1",
@@ -506,15 +522,16 @@ fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
         }
     }
 
-    let admins = crate::admin::snapshot(tx, host, &r.sessions, now, config, alert)?;
+    let admins = crate::admin::snapshot(tx, host, r, admin_list_reported, now, config, alert)?;
     // Replace the active set atomically, even for reports in the same second.
     tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [host])?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity, admin_violation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11, ?12)
+            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity, admin_violation, admin_via)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11, ?12, ?13)
              ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1,
-                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity, admin_violation=excluded.admin_violation",
+                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity, admin_violation=excluded.admin_violation,
+                admin_via=excluded.admin_via",
         )?;
         let mut state = tx.prepare(
             "INSERT INTO finding_states(hostname,user,code,detail,changed_at) VALUES (?,?,?,?,?)
@@ -527,30 +544,20 @@ fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
              ON CONFLICT(decision) WHERE closed_at IS NULL DO UPDATE SET tool=excluded.tool,level=excluded.level
              WHERE tool!=excluded.tool OR level!=excluded.level"
         )?;
-        let agent = r.findings.iter().filter(|f| f.code != crate::admin::CODE).map(|f| (f, false));
-        for (f, violation) in agent.chain(admins.iter().map(|(f, violation)| (f, *violation))) {
+        let agent = r.findings.iter().filter(|f| f.code != crate::admin::CODE).map(|f| (f, false, now, None));
+        let assessed = admins.iter().map(|a| (&a.finding, a.violation, a.seen, Some(&a.via)));
+        for (f, violation, seen, via) in agent.chain(assessed) {
             let opened = state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
             if opened == 1 && f.code != crate::admin::CODE {
                 if let Some(config) = config { alert.record(config, f); }
             }
             period.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now,
                 f.tool, if f.is_mitigated() { 0 } else { f.severity.rank() }])?;
-            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
-                f.mitigated_by, f.raw_severity.map(proto::Severity::rank), violation])?;
+            st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, seen,
+                f.mitigated_by, f.raw_severity.map(proto::Severity::rank), violation, via.map(json).as_deref().unwrap_or("[]")])?;
         }
     }
-    // A decision is shared across tool names. Resolve once the entire key disappears.
-    tx.execute("UPDATE finding_periods SET closed_at=MAX(opened_at,?2)
-        WHERE closed_at IS NULL AND decision IN (
-            SELECT id FROM finding_states s WHERE s.hostname=?1 AND NOT EXISTS (
-                SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
-                AND f.code=s.code AND f.detail=s.detail AND f.active=1
-            )
-        )", params![host, now])?;
-    tx.execute("UPDATE finding_states SET state='resolved',changed_at=?2
-        WHERE hostname=?1 AND state='new' AND NOT EXISTS (
-            SELECT 1 FROM finding_periods WHERE decision=finding_states.id AND closed_at IS NULL
-        )", params![host, now])?;
+    resolve_missing(tx, host, now)?;
 
     tx.execute("DELETE FROM mcp WHERE hostname=?1", [host])?;
     {
@@ -576,6 +583,22 @@ fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
         }
     }
 
+    Ok(())
+}
+
+pub(super) fn resolve_missing(tx: &Connection, host: &str, now: i64) -> rusqlite::Result<()> {
+    // A decision is shared across tool names. Resolve once the entire key disappears.
+    tx.execute("UPDATE finding_periods SET closed_at=MAX(opened_at,?2)
+        WHERE closed_at IS NULL AND decision IN (
+            SELECT id FROM finding_states s WHERE s.hostname=?1 AND NOT EXISTS (
+                SELECT 1 FROM findings f WHERE f.hostname=s.hostname AND f.user=s.user
+                AND f.code=s.code AND f.detail=s.detail AND f.active=1
+            )
+        )", params![host, now])?;
+    tx.execute("UPDATE finding_states SET state='resolved',changed_at=?2
+        WHERE hostname=?1 AND state='new' AND NOT EXISTS (
+            SELECT 1 FROM finding_periods WHERE decision=finding_states.id AND closed_at IS NULL
+        )", params![host, now])?;
     Ok(())
 }
 
@@ -631,6 +654,9 @@ fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> r
 }
 
 pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    crate::admin::expire(&tx, now)?;
+    tx.commit()?;
     let cutoff = now - retention_days * 86400;
     let cutoff_day = day_of(cutoff);
     conn.execute("DELETE FROM audit_log WHERE at < ?1", [cutoff])?;

@@ -170,6 +170,7 @@ async fn admin_policy_refreshes_existing_rows_and_preserves_decisions() {
     with_server(&[], |client| {
         assert!(client.page("admin").contains("Admin práva"));
         let mut report: proto::Report = serde_json::from_str(r#"{"hostname":"LAB",
+            "local_admins":["FIRMA\\IT","FIRMA\\Správci"],
             "sessions":[{"user":"FIRMA\\Eva","local_admin":true,"admin_via":["FIRMA\\IT","FIRMA\\Správci"]}],
             "findings":[{"code":"user.local-admin","severity":"info"},{"code":"agent.elevated","severity":"high"},
                 {"code":"uac.disabled","severity":"high"},{"code":"uac.no-prompt","severity":"high"},
@@ -192,6 +193,8 @@ async fn admin_policy_refreshes_existing_rows_and_preserves_decisions() {
         assert_eq!(save("deny",r"FIRMA\IT | test | 2027-02-29"),400);
         assert_eq!(level(),0);
         assert_eq!(client.sql::<i64>("SELECT COUNT(*) FROM findings WHERE severity=3"),4);
+        let sessions=std::mem::take(&mut report.sessions);
+        ingest(&report);
         assert_eq!(save("deny",&format!("FIRMA\\IT | dnes | {}",crate::db::day_of(now()))),303);
         assert_eq!(level(),0);
         crate::admin::refresh(&client.st.db.blocking_lock(),now()+86400*2,None).unwrap();
@@ -200,16 +203,22 @@ async fn admin_policy_refreshes_existing_rows_and_preserves_decisions() {
         let filtered = client.send("GET","/findings?state=violation",Some(&admin()),"",None).body;
         assert!(filtered.contains("porušení firemní politiky") && !filtered.contains("Chyba dotazu."));
         assert_eq!(save("default",""),303);
+        report.sessions=sessions;
         report.sessions[0].admin_via.clear();
         ingest(&report);
         assert_eq!(client.sql::<i64>("SELECT id FROM finding_states WHERE state='accepted' AND note='test'"),id);
         assert_eq!(client.sql::<i64>("SELECT COUNT(*) FROM findings WHERE code='user.local-admin'"),1);
         assert!(client.audit().contains("settings.change") && client.audit().contains("AO_ADMIN_POLICY"));
         assert!(crate::db::change_finding(&client.st.db.blocking_lock(),id,"new","",now()).unwrap());
-        report.sessions.clear();
+        report.sessions[0].local_admin=Some(false);
         ingest(&report);
         assert_eq!(save("allow",""),303);
         assert_eq!(client.sql::<i64>("SELECT id FROM finding_states WHERE state='resolved'"),id);
+        // Missing decision rows must not roll back an unrelated settings change.
+        report.sessions[0].local_admin=Some(true);
+        ingest(&report);
+        client.st.db.blocking_lock().execute("DELETE FROM finding_states WHERE id=?1",[id]).unwrap();
+        assert_eq!(save("deny",""),303);
     }).await;
 }
 

@@ -138,7 +138,9 @@ V **Nastavení → Admin práva** zvolte, jak server posoudí přihlášeného m
 
 Výjimky zapisujte po jedné na řádek, například `FIRMA\IT | Správa stanic | 2027-12-31`. Poznámku i datum lze vynechat. Rozhoduje jméno účtu nebo skupiny, přes kterou má uživatel právo, bez ohledu na velikost písmen. Výjimka platí včetně posledního dne podle času serveru. Ve všech režimech sníží nález `user.local-admin` na informaci. Změny se projeví po uložení, vypršení při první minutové kontrole nového dne nebo při startu. Zůstane uložený stav i poznámka správce. Povýšené procesy a nastavení UAC se hodnotí samostatně. V `server.env` mají přednost `AO_ADMIN_POLICY` (`allow`, `default`, `deny`) a `AO_ADMIN_EXCEPTIONS`.
 
-Sloupec **Admin** ve Stanicích a Uživatelích vychází z posledních hlášených relací. Stačí jedna relace s právy správce. Pokud chybí údaje o právech, filtr zobrazí **Nezjištěno**. Přehled počítá účty se zjištěnými právy a AI nástrojem nainstalovaným pro daný účet na stejné stanici. V detailu stanice je i seznam členů místní skupiny Administrators. Politika ovlivňuje pouze nástěnku a upozornění. Oprávnění ve Windows nemění.
+Po odhlášení nebo vypnutí stanice zůstává nález aktivní. Další přihlášení stejného správce na téže stanici nevyvolá nové upozornění. Server nález ukončí, když uživatel přestane mít práva správce, z úplného seznamu Administrators zmizí poslední známé přímé nebo skupinové členství nebo se uživatel 30 dní neobjeví v relacích stanice. Chybějící či neúplný seznam členů sám o sobě nález neukončí. Změny výjimek a politiky platí i během odhlášení. Pokud nově vznikne vysoké riziko nebo porušení politiky, server na ně upozorní jednou.
+
+Sloupec **Admin** ve Stanicích a Uživatelích zohledňuje i aktivní nálezy odhlášených správců. Pokud chybí údaje o právech, filtr zobrazí **Nezjištěno**. Přehled počítá účty se zjištěnými právy a AI nástrojem nainstalovaným pro daný účet na stejné stanici. V detailu stanice je i seznam členů místní skupiny Administrators. Politika ovlivňuje pouze nástěnku a upozornění. Oprávnění ve Windows nemění.
 
 ### HTTPS
 
@@ -468,7 +470,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 292 testů prošlo (136 agent, 12 protokol, 138 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 297 testů prošlo (136 agent, 12 protokol, 143 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -504,7 +506,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Podpis a `-RequireSignature` / `-SignerThumbprint` | podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. `signtool`, `osslsigncode`, časové razítko a certifikát důvěryhodné CA neověřeny |
 | SBOM | všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem |
 | SHA-256 programu v `ao-agent status`, hlášení a nástěnce | Ruční `status` na vývojové stanici. Testy výpočtu v agentovi, migrace, detailu stanice a filtru přes HTTP včetně výměny souboru se stejnou verzí. Ve VM neověřeno. |
-| Admin práva na serveru | Migrace nad existující databází, neznámé relace, všechny tři režimy, výjimky a jejich vypršení, stav nálezu a lokální webhook. Ve VM neověřeno. |
+| Admin práva na serveru | Migrace nad existující databází, neznámé relace, všechny tři režimy, výjimky a jejich vypršení, odhlášení a opětovné přihlášení, odebrání členství, 30 dní bez relace a lokální webhook. Ve VM neověřeno. |
 | SHA-256 programu v `ao-agent status` a v hlášení | test a ruční `status` na vývojové stanici. Hlášení: test pole v protokolu a výpočtu v agentovi, ve VM neověřeno |
 | Práva správce v agentovi | rozhodnutí podle syntetických tokenů (i deny-only s UAC) a členů skupiny, limit 200, nálezy UAC, správce domény podle RID 512/518/519 (i z jiné domény, ne na řadiči), štítek *elevated*, staré JSON. Ruční `scan` na vývojové stanici (správce přes doménovou skupinu, s UAC). Token relace pod SYSTEM, povýšený proces a vypnuté UAC ve VM neověřeny |
 | Reprodukovatelné sestavení ve Windows | dvě sestavení jednoho commitu v různých složkách dala shodných všech 7 souborů. Na jiném počítači a pod jiným účtem neověřeno |

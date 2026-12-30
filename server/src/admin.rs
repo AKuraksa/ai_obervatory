@@ -4,8 +4,8 @@ use crate::{
     db,
     notify::{Alert, Config},
 };
-use proto::{Finding, Session, Severity};
-use rusqlite::{params, Connection, Result};
+use proto::{Finding, Severity};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CODE: &str = "user.local-admin";
@@ -71,55 +71,93 @@ impl Policy {
         Ok(Self::parse(&mode, &list, at).unwrap_or_default())
     }
 
-    fn findings(&self, sessions: &[Session]) -> Vec<(Finding, bool)> {
-        let mut members = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for s in sessions
-            .iter()
-            .filter(|s| s.local_admin == Some(true) && !s.user.is_empty())
-        {
-            members
-                .entry(&s.user)
-                .or_default()
-                .extend(s.admin_via.iter().map(String::as_str));
+    fn classify(&self, user: &str, via: &BTreeSet<String>) -> (Finding, bool) {
+        let exception = std::iter::once(user)
+            .chain(via.iter().map(String::as_str))
+            .find_map(|s| self.exceptions.get(&s.to_lowercase()));
+        let title = match (exception, self.forbidden) {
+            (Some(_), _) => "Místní správce · výjimka",
+            (_, true) => VIOLATION,
+            _ => "Místní správce",
+        };
+        let mut source = "Místní skupina Administrators".to_string();
+        if !via.is_empty() {
+            source.push_str(" přes ");
+            source.push_str(
+                &via.iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
         }
-        members
-            .into_iter()
-            .map(|(user, via)| {
-                let exception = std::iter::once(user)
-                    .chain(via.iter().copied())
-                    .find_map(|s| self.exceptions.get(&s.to_lowercase()));
-                let title = match (exception, self.forbidden) {
-                    (Some(_), _) => "Místní správce · výjimka",
-                    (_, true) => VIOLATION,
-                    _ => "Místní správce",
-                };
-                let mut source = "Místní skupina Administrators".to_string();
-                if !via.is_empty() {
-                    source.push_str(&format!(
-                        " přes {}",
-                        via.into_iter().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                let violation = self.forbidden && exception.is_none();
-                let finding = Finding {
-                    tool: "windows".into(),
-                    user: Some(user.into()),
-                    code: CODE.into(),
-                    title: title.into(),
-                    source,
-                    severity: if self.allowed || exception.is_some() {
-                        Severity::Info
-                    } else {
-                        Severity::High
-                    },
-                    mitigated_by: exception.cloned().unwrap_or_default(),
-                    raw_severity: exception.map(|_| Severity::High),
-                    ..Default::default()
-                };
-                (finding, violation)
-            })
-            .collect()
+        let violation = self.forbidden && exception.is_none();
+        let finding = Finding {
+            tool: "windows".into(),
+            user: Some(user.into()),
+            code: CODE.into(),
+            title: title.into(),
+            source,
+            severity: if self.allowed || exception.is_some() {
+                Severity::Info
+            } else {
+                Severity::High
+            },
+            mitigated_by: exception.cloned().unwrap_or_default(),
+            raw_severity: exception.map(|_| Severity::High),
+            ..Default::default()
+        };
+        (finding, violation)
     }
+}
+
+const LIFETIME: i64 = 30 * 86400;
+
+// Report defaults a missing list to []. An older agent cannot confirm removal.
+// Inspect only the field's presence when the default would be ambiguous.
+pub fn inventory_reported(report: &proto::Report, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        local_admins: Option<serde::de::IgnoredAny>,
+    }
+    !report.local_admins.is_empty()
+        || serde_json::from_slice::<Inventory>(body)
+            .is_ok_and(|fields| fields.local_admins.is_some())
+}
+
+pub struct Assessment {
+    pub finding: Finding,
+    pub violation: bool,
+    pub seen: i64,
+    pub via: BTreeSet<String>,
+}
+
+struct Grant {
+    user: String,
+    via: BTreeSet<String>,
+    seen: i64,
+    previous: Option<(i64, bool)>,
+}
+
+// The last positive observation survives logout. Only the original account
+// spelling is persisted, so a change in casing does not split a decision.
+fn active(c: &Connection, host: &str) -> Result<BTreeMap<String, Grant>> {
+    let mut stmt = c.prepare(
+        "SELECT user,admin_via,last_seen,severity,admin_violation FROM findings
+         WHERE hostname=?1 AND code='user.local-admin' AND active=1 AND tool='windows' AND detail=''",
+    )?;
+    let rows = stmt.query_map([host], |row| {
+        let user: String = row.get(0)?;
+        Ok((
+            user.to_lowercase(),
+            Grant {
+                user,
+                via: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+                seen: row.get(2)?,
+                previous: Some((row.get(3)?, row.get(4)?)),
+            },
+        ))
+    })?;
+    rows.collect()
 }
 
 // Notify on a transition, including default-high to forbidden-high, once per account.
@@ -146,61 +184,162 @@ fn transition(
 pub fn snapshot(
     c: &Connection,
     host: &str,
-    sessions: &[Session],
+    report: &proto::Report,
+    inventory_reported: bool,
     at: i64,
     config: Option<&Config>,
     alert: &mut Alert,
-) -> Result<Vec<(Finding, bool)>> {
-    if !sessions.iter().any(|s| s.local_admin == Some(true)) {
+) -> Result<Vec<Assessment>> {
+    let mut grants = active(c, host)?;
+    let mut positive = BTreeMap::<String, (&str, BTreeSet<String>)>::new();
+    for s in &report.sessions {
+        if s.user.is_empty() {
+            continue;
+        }
+        let key = s.user.to_lowercase();
+        match s.local_admin {
+            Some(true) => {
+                positive
+                    .entry(key)
+                    .or_insert_with(|| (&s.user, BTreeSet::new()))
+                    .1
+                    .extend(s.admin_via.iter().cloned());
+            }
+            Some(false) => (),
+            None => {
+                if let Some(grant) = grants.get_mut(&key) {
+                    grant.seen = at;
+                }
+            }
+        }
+    }
+    // A user can have multiple concurrent sessions with different tokens.
+    for s in &report.sessions {
+        if s.local_admin == Some(false) && !positive.contains_key(&s.user.to_lowercase()) {
+            grants.remove(&s.user.to_lowercase());
+        }
+    }
+    if grants.is_empty() && positive.is_empty() {
         return Ok(Vec::new());
     }
-    let findings = Policy::load(c, at)?.findings(sessions);
-    let mut stmt = c.prepare(
-        "SELECT user,severity,admin_violation FROM findings
-        WHERE hostname=?1 AND code='user.local-admin' AND active=1",
-    )?;
-    let old = stmt
-        .query_map([host], |r| {
-            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
-        })?
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    for (f, violation) in &findings {
+
+    let complete = inventory_reported
+        && report.local_admins.len() <= proto::MAX_LOCAL_ADMINS
+        && !report.errors.iter().any(|e| e.contains("Administrators"));
+    let members: BTreeSet<_> = report
+        .local_admins
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    for (key, (user, via)) in positive {
+        // Old tokens may still contain the admin SID after the last known
+        // membership was removed. Do not reopen them on the next scan.
+        if complete
+            && via.is_empty()
+            && !members.contains(&key)
+            && !grants.contains_key(&key)
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM findings WHERE hostname=?1 AND user=?2 COLLATE NOCASE
+                AND code='user.local-admin' AND admin_via!='[]')",
+                params![host, user],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
+        let grant = grants.entry(key).or_insert_with(|| Grant {
+            user: user.into(),
+            via: BTreeSet::new(),
+            seen: at,
+            previous: None,
+        });
+        grant.seen = at;
+        // An unsuccessful lookup is not proof of losing a group exception.
+        if !via.is_empty() {
+            grant.via = via;
+        }
+    }
+    let policy = Policy::load(c, at)?;
+    let mut out = Vec::new();
+    for (key, mut grant) in grants {
+        if members.contains(&key) {
+            grant.via.insert(grant.user.clone());
+        }
+        if complete && !grant.via.is_empty() {
+            grant
+                .via
+                .retain(|name| members.contains(&name.to_lowercase()));
+            if grant.via.is_empty() {
+                continue;
+            }
+        }
+        let (finding, violation) = policy.classify(&grant.user, &grant.via);
         transition(
             c,
             config,
             host,
-            (f, *violation),
-            old.get(f.user.as_deref().unwrap()).copied(),
+            (&finding, violation),
+            grant.previous,
             at,
             alert,
         )?;
+        out.push(Assessment {
+            finding,
+            violation,
+            seen: grant.seen,
+            via: grant.via,
+        });
     }
-    Ok(findings)
+    Ok(out)
 }
 
-/// Reclassify only active server findings. Preserve observation times, the
-/// initial period severity, and every user decision (including resolved).
+/// A station can be switched off for the entire interval. Close periods even
+/// without a new report and before alerting on any change of policy.
+pub fn expire(c: &Connection, at: i64) -> Result<()> {
+    let mut stmt = c.prepare(
+        "UPDATE findings SET active=0 WHERE active=1
+        AND code='user.local-admin' AND last_seen<=?1 RETURNING hostname",
+    )?;
+    let hosts = stmt
+        .query_map([at.saturating_sub(LIFETIME)], |r| r.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>>>()?;
+    for host in hosts {
+        db::resolve_missing(c, &host, at)?;
+    }
+    Ok(())
+}
+
+/// Use the stored paths, not the current session list. A missing decision
+/// does not invalidate the other decisions or roll back the settings form.
 pub fn refresh(c: &Connection, at: i64, config: Option<&Config>) -> Result<()> {
+    expire(c, at)?;
     let policy = Policy::load(c, at)?;
     let mut hosts = c.prepare(
-        "SELECT hostname,sessions FROM hosts WHERE hostname IN
-        (SELECT hostname FROM findings WHERE code='user.local-admin' AND active=1)",
+        "SELECT DISTINCT hostname FROM findings WHERE code='user.local-admin' AND active=1",
     )?;
-    for row in hosts.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (host, json) = row?;
-        let sessions: Vec<Session> = serde_json::from_str(&json).unwrap_or_default();
+    let hosts = hosts
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>>>()?;
+    let mut decision = c.prepare(
+        "SELECT id FROM finding_states WHERE hostname=?1 AND user=?2
+        AND code='user.local-admin' AND detail=''",
+    )?;
+    for host in hosts {
         let mut alert = Alert::default();
-        for (f, forbidden) in policy.findings(&sessions) {
-            let (id,level,violation)=c.query_row("SELECT s.id,f.severity,f.admin_violation FROM findings f
-                JOIN finding_states s USING(hostname,user,code,detail)
-                WHERE f.hostname=?1 AND f.user=?2 AND f.code='user.local-admin' AND f.active=1 AND f.detail=''",
-                params![host,f.user],|r|Ok((r.get::<_,i64>(0)?,r.get(1)?,r.get(2)?)))?;
+        for grant in active(c, &host)?.into_values() {
+            let Some(id) = decision
+                .query_row(params![host, grant.user], |r| r.get::<_, i64>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let (f, forbidden) = policy.classify(&grant.user, &grant.via);
             transition(
                 c,
                 config,
                 &host,
                 (&f, forbidden),
-                Some((level, violation)),
+                grant.previous,
                 at,
                 &mut alert,
             )?;
@@ -217,4 +356,143 @@ pub fn refresh(c: &Connection, at: i64, config: Option<&Config>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::Report;
+    const START: i64 = 1_800_000_000;
+
+    fn count(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn admin_expires_after_thirty_days_even_when_offline() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut report: Report = serde_json::from_str(
+            r#"{"hostname":"PC","local_admins":["LAB\\Eva"],
+            "sessions":[{"user":"LAB\\Eva","local_admin":true}],
+            "findings":[{"code":"agent.elevated","severity":"high"}]}"#,
+        )
+        .unwrap();
+        db::ingest(&mut c, &report, "127.0.0.1", START).unwrap();
+        report.sessions.clear();
+        report.findings.clear();
+        db::ingest(&mut c, &report, "127.0.0.1", START + LIFETIME - 1).unwrap();
+        assert_eq!(
+            count(
+                &c,
+                "SELECT active FROM findings WHERE code='agent.elevated'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT active FROM findings WHERE code='user.local-admin'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT last_seen FROM findings WHERE code='user.local-admin'"
+            ),
+            START
+        );
+        db::cleanup(&c, START + LIFETIME, 90).unwrap();
+        assert_eq!(count(&c, "SELECT SUM(active) FROM findings"), 0);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM finding_periods WHERE closed_at IS NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM finding_states WHERE state='resolved'"
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn admin_revocation_uses_complete_lists_and_ignores_stale_tokens() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut report: Report = serde_json::from_str(
+            r#"{"hostname":"PC","local_admins":["lab\\eva","LAB\\IT"],
+            "sessions":[{"user":"LAB\\Eva","local_admin":true},
+                {"user":"LAB\\Jan","local_admin":true,"admin_via":["LAB\\IT"]}]}"#,
+        )
+        .unwrap();
+        db::ingest(&mut c, &report, "127.0.0.1", START).unwrap();
+        let active = "SELECT SUM(active) FROM findings";
+        let sessions = std::mem::take(&mut report.sessions);
+        report.local_admins.clear();
+        for error in [
+            "členy místní skupiny Administrators nejde přečíst",
+            "seznam členů skupiny Administrators zkrácen",
+        ] {
+            report.errors = vec![error.into()];
+            db::ingest(&mut c, &report, "127.0.0.1", START + 1).unwrap();
+            assert_eq!(count(&c, active), 2);
+        }
+        report.errors.clear();
+        report.local_admins.push(r"lab\IT".into());
+        db::ingest(&mut c, &report, "127.0.0.1", START + 2).unwrap();
+        assert_eq!(count(&c, active), 1);
+        assert_eq!(
+            count(&c, r"SELECT active FROM findings WHERE user='LAB\Eva'"),
+            0
+        );
+        report.sessions = sessions;
+        report.sessions[1].local_admin = None;
+        report.sessions[1].admin_via.clear();
+        db::ingest(&mut c, &report, "127.0.0.1", START + 3).unwrap();
+        assert_eq!(count(&c, active), 1);
+        report.sessions.clear();
+        report.local_admins.clear();
+        db::ingest(&mut c, &report, "127.0.0.1", START + 4).unwrap();
+        assert_eq!(count(&c, active), 0);
+    }
+
+    #[test]
+    fn admin_migration_keeps_group_exceptions_after_logout() {
+        let mut c = crate::test_support::schema(23);
+        c.execute_batch(
+            r#"INSERT INTO hosts(hostname,first_seen,last_seen,sessions) VALUES ('PC',1,1,
+            '[{"user":"LAB\\Eva","local_admin":true,"admin_via":["LAB\\IT"]}]');
+            INSERT INTO findings(hostname,user,tool,code,detail,severity,title,first_seen,last_seen)
+            VALUES ('PC','LAB\Eva','windows','user.local-admin','',3,'test',1,1);
+            INSERT INTO finding_states(hostname,user,code,detail,state,note,changed_at)
+            VALUES ('PC','LAB\Eva','user.local-admin','','accepted','test',1);
+            INSERT INTO finding_periods(decision,opened_at,tool,level) VALUES (1,1,'windows',3);
+            INSERT INTO settings VALUES ('AO_ADMIN_EXCEPTIONS','lab\it',1,'admin');"#,
+        )
+        .unwrap();
+        db::migrate(&mut c).unwrap();
+        let logout: Report =
+            serde_json::from_str(r#"{"hostname":"PC","local_admins":["LAB\\IT"]}"#).unwrap();
+        db::ingest(&mut c, &logout, "127.0.0.1", 2).unwrap();
+        refresh(&c, 3, None).unwrap();
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM findings WHERE active=1 AND severity=0 AND mitigated_by!=''"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT COUNT(*) FROM finding_states WHERE state='accepted' AND note='test'"
+            ),
+            1
+        );
+        assert_eq!(count(&c,"SELECT COUNT(*) FROM finding_periods WHERE opened_at=1 AND closed_at IS NULL AND level=0"),1);
+    }
 }

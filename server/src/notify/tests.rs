@@ -387,6 +387,66 @@ async fn web_upload_only_notifies_once_per_service_account_station_and_day() {
 }
 
 #[tokio::test]
+async fn admin_logout_and_reboot_do_not_open_a_new_period_or_notify_again() {
+    const LOGIN: &str = r#"{"hostname":"PC","local_admins":["LAB\\IT"],
+        "sessions":[{"user":"LAB\\Eva","local_admin":true,"admin_via":["LAB\\IT"]}],
+        "installs":[{"tool":"demo","name":"Demo","user":"LAB\\Eva"}]}"#;
+    const LOGOUT: &str = r#"{"hostname":"PC","local_admins":["lab\\it"],
+        "installs":[{"tool":"demo","name":"Demo","user":"LAB\\Eva"}]}"#;
+    for mode in ["default","deny"] {
+        let st=state(Some(configured(&[("AO_WEBHOOK_URL","http://127.0.0.1:8081/test"),("AO_NOTIFY_BATCH","30")])));
+        st.db.lock().await.execute("INSERT INTO settings VALUES ('AO_ADMIN_POLICY',?1,1,'admin')",[mode]).unwrap();
+        receive(&st,LOGIN).await;
+        assert_eq!(queued(&st).await,1);
+        receive(&st,LOGOUT).await;
+        {
+            let c=st.db.lock().await;
+            let v=crate::filters::View::new(&c,&Default::default(),"/",crate::now());
+            assert!(crate::web::overview(&c,&v).contains("Admini s AI: 1"));
+        }
+        for report in [r#"{"hostname":"PC","state":"stop"}"#,
+            r#"{"hostname":"PC","state":"shutdown"}"#,
+            r#"{"hostname":"PC","state":"start","local_admins":["LAB\\IT"]}"#,
+            r#"{"hostname":"PC","sessions":[]}"#, LOGIN] {
+            receive(&st,report).await;
+        }
+        let c=st.db.lock().await;
+        for sql in [
+            "SELECT COUNT(*) FROM findings WHERE code='user.local-admin' AND active=1",
+            "SELECT COUNT(*) FROM finding_periods",
+            "SELECT COUNT(*) FROM notification_events WHERE hostname='PC'",
+        ] {
+            assert_eq!(c.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap(),1,"{mode}: {sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_group_exception_changes_once_while_logged_out() {
+    let st=state(Some(configured(&[("AO_WEBHOOK_URL","http://127.0.0.1:8081/test")])));
+    st.db.lock().await.execute_batch(r"INSERT INTO settings VALUES ('AO_ADMIN_POLICY','deny',1,'admin'),
+        ('AO_ADMIN_EXCEPTIONS','LAB\IT',1,'admin')").unwrap();
+    receive(&st,r#"{"hostname":"PC","local_admins":["LAB\\IT","LAB\\Ops"],
+        "sessions":[{"user":"LAB\\Eva","local_admin":true,"admin_via":["LAB\\IT","LAB\\Ops"]}]}"#).await;
+    receive(&st,r#"{"hostname":"PC","sessions":[]}"#).await;
+    assert_eq!(queued(&st).await,0);
+    for _ in 0..2 {
+        receive(&st,r#"{"hostname":"PC","local_admins":["lab\\ops"]}"#).await;
+    }
+    assert_eq!(queued(&st).await,1);
+    let config=st.notifications.get();
+    let c=st.db.lock().await;
+    c.execute(r"UPDATE settings SET value='LAB\Ops' WHERE key='AO_ADMIN_EXCEPTIONS'",[]).unwrap();
+    crate::admin::refresh(&c,crate::now(),config.as_deref()).unwrap();
+    assert_eq!(c.query_row("SELECT admin_violation FROM findings",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    c.execute("DELETE FROM settings WHERE key='AO_ADMIN_EXCEPTIONS'",[]).unwrap();
+    for _ in 0..2 {
+        crate::admin::refresh(&c,crate::now(),config.as_deref()).unwrap();
+    }
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+}
+
+#[tokio::test]
 async fn forbidden_admin_overtakes_open_batch_once() {
     let (url,mut messages)=receiver(false).await;
     let st=state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","30")])));
