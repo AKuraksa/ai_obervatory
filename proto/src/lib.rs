@@ -124,10 +124,42 @@ pub struct Report {
     /// at most `MAX_LOCAL_ADMINS`. Empty when the group could not be read and
     /// from older agents.
     pub local_admins: Vec<String>,
+    /// Traffic of browsers with catalog AI services in this event batch (WP-31),
+    /// per (browser, domain, user). Part of the batch with `report_id`, like
+    /// `usage`. Empty without kernel network events and from older agents.
+    pub web_use: Vec<WebUse>,
 }
 
 /// Upper bound of `Report.local_admins` (and of `Session.admin_via`).
 pub const MAX_LOCAL_ADMINS: usize = 200;
+
+/// How much a browser talked to an AI web service (WP-31). Metadata only: no
+/// URL, path, page title or content; the domain is a catalog domain.
+///
+/// Bytes are counted for connections to IP addresses the station got from a
+/// DNS answer for that domain in the last ~10 minutes (shared CDN addresses
+/// are attributed only then). TCP and UDP (QUIC), payload sizes as the kernel
+/// reports them.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebUse {
+    /// Display name from `BROWSERS`, e.g. "Chrome".
+    pub browser: String,
+    /// Catalog domain, e.g. "chatgpt.com".
+    pub domain: String,
+    /// Service name of the domain, e.g. "ChatGPT".
+    pub service: String,
+    /// Account the browser process runs as, None when unknown.
+    pub user: Option<String>,
+    /// Minutes in this batch with more than `WEB_ACTIVE_BYTES` of traffic, so
+    /// a tab left open in the background (keepalives) does not count.
+    pub active_minutes: u32,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+/// Traffic within one minute (sent plus received) that makes it an active minute.
+pub const WEB_ACTIVE_BYTES: u64 = 4096;
 
 /// Values of `Report.state` (WP-25).
 ///
@@ -446,6 +478,26 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
     ("ext-codex", "OpenAI Codex (rozšíření)"),
     ("ext-claude-code", "Claude Code (rozšíření)"),
     ("windows", "Windows"),
+    // Browsers, for findings about the browser itself (WP-31).
+    ("chrome", "Google Chrome"),
+    ("edge", "Microsoft Edge"),
+    ("brave", "Brave"),
+    ("firefox", "Firefox"),
+    // AI browser extensions (Install.category "browser-extension").
+    ("bext-grammarly", "Grammarly (rozšíření prohlížeče)"),
+    ("bext-deepl", "DeepL (rozšíření prohlížeče)"),
+    ("bext-languagetool", "LanguageTool (rozšíření prohlížeče)"),
+    // AI web sites installed as apps (Install.category "web-app").
+    ("webapp-chatgpt", "ChatGPT (webová aplikace)"),
+    ("webapp-claude", "Claude (webová aplikace)"),
+    ("webapp-gemini", "Gemini (webová aplikace)"),
+    ("webapp-copilot", "Microsoft Copilot (webová aplikace)"),
+    ("webapp-m365-copilot", "Microsoft 365 Copilot (webová aplikace)"),
+    ("webapp-perplexity", "Perplexity (webová aplikace)"),
+    ("webapp-notebooklm", "NotebookLM (webová aplikace)"),
+    ("webapp-deepseek", "DeepSeek (webová aplikace)"),
+    ("webapp-grok", "Grok (webová aplikace)"),
+    ("webapp-mistral", "Mistral Le Chat (webová aplikace)"),
 ];
 
 pub fn tool_name(id: &str) -> &str {
@@ -601,6 +653,39 @@ mod tests {
         // No new severity level: the findings WP-30 adds use the existing ones.
         assert_eq!(Severity::from_rank(Severity::High.rank() + 1), Severity::High);
         assert_eq!(tool_name("windows"), "Windows");
+    }
+
+    #[test]
+    fn web_use_is_optional_and_round_trips() {
+        let old: Report = serde_json::from_str(r#"{"protocol":1,"hostname":"LAB01","web":[{"domain":"claude.ai"}]}"#).unwrap();
+        assert!(old.web_use.is_empty());
+        let u = WebUse {
+            browser: "Chrome".into(),
+            domain: "chatgpt.com".into(),
+            service: "ChatGPT".into(),
+            user: Some("FIRMA\\jan".into()),
+            active_minutes: 12,
+            bytes_sent: 5_000_000,
+            bytes_received: 80_000_000,
+        };
+        let r = Report { hostname: "LAB01".into(), report_id: "ab".into(), web_use: vec![u.clone()], ..Default::default() };
+        let back: Report = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.web_use, vec![u]);
+        let partial: WebUse = serde_json::from_str(r#"{"domain":"claude.ai","bytes_sent":1}"#).unwrap();
+        assert_eq!((partial.user, partial.active_minutes, partial.bytes_received), (None, 0, 0));
+        // A server from before WP-31 reads the rest of the report.
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        #[allow(dead_code)]
+        struct OlderReport {
+            hostname: String,
+            web: Vec<WebHit>,
+        }
+        let older: OlderReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(older.hostname, "LAB01");
+        for id in ["chrome", "edge", "brave", "firefox", "bext-grammarly", "webapp-chatgpt"] {
+            assert_ne!(tool_name(id), id, "{id}");
+        }
     }
 
     #[test]

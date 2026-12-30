@@ -127,6 +127,50 @@ pub static EXTENSION_DIRS: &[(&str, &str)] = &[
     (".antigravity\\extensions", "Antigravity"),
 ];
 
+/// An AI browser extension by its store id.
+pub struct BrowserExtension {
+    /// Tool id in `proto::TOOL_NAMES`.
+    pub tool: &'static str,
+    pub name: &'static str,
+    /// Chrome Web Store / Edge Add-ons id (the folder name under `Extensions`).
+    /// An id is derived from the extension's signing key, so it is the same
+    /// extension in every Chromium browser.
+    pub chromium: &'static [&'static str],
+    /// Firefox add-on id (`addons[].id` in `extensions.json`).
+    pub firefox: &'static [&'static str],
+}
+
+/// Only ids checked in the store go here; an id that could not be checked is
+/// left out (owner's decision 2026-12-30). Checked 2026-12-30:
+/// - Grammarly: microsoftedge.microsoft.com/addons/detail/grammarly/cnlefmmeadmemmdciolhbnfeacpdfbkd,
+///   addons.mozilla.org/firefox/addon/grammarly-1/ (guid 87677a2c52b84ad3a151a4a72f5bd3c4@jetpack).
+/// - DeepL: addons.mozilla.org/firefox/addon/deepl-translate/ (guid firefox-extension@deepl.com).
+/// - LanguageTool: addons.mozilla.org/firefox/addon/languagetool/ (guid languagetool-webextension@languagetool.org).
+///
+/// Chrome Web Store ids could not be checked (the store answered automated
+/// requests with a consent page), so none is listed.
+pub static BROWSER_EXTENSIONS: &[BrowserExtension] = &[
+    BrowserExtension { tool: "bext-grammarly", name: "Grammarly", chromium: &["cnlefmmeadmemmdciolhbnfeacpdfbkd"], firefox: &["87677a2c52b84ad3a151a4a72f5bd3c4@jetpack"] },
+    BrowserExtension { tool: "bext-deepl", name: "DeepL", chromium: &[], firefox: &["firefox-extension@deepl.com"] },
+    BrowserExtension { tool: "bext-languagetool", name: "LanguageTool", chromium: &[], firefox: &["languagetool-webextension@languagetool.org"] },
+];
+
+/// AI web sites installed as apps (PWA) from a Chromium browser, recognised by
+/// the uninstall entry's DisplayName, which is the app's name from its web
+/// manifest: (tool id, lowercase name prefixes). The entry has no start URL.
+pub static WEB_APPS: &[(&str, &[&str])] = &[
+    ("webapp-chatgpt", &["chatgpt"]),
+    ("webapp-claude", &["claude"]),
+    ("webapp-gemini", &["gemini", "google gemini"]),
+    ("webapp-m365-copilot", &["microsoft 365 copilot", "m365 copilot"]),
+    ("webapp-copilot", &["microsoft copilot", "copilot"]),
+    ("webapp-perplexity", &["perplexity"]),
+    ("webapp-notebooklm", &["notebooklm"]),
+    ("webapp-deepseek", &["deepseek"]),
+    ("webapp-grok", &["grok"]),
+    ("webapp-mistral", &["le chat", "mistral ai"]),
+];
+
 /// AI web services recognised in the DNS cache: (domain suffix, service name).
 pub static DOMAINS: &[(&str, &str)] = &[
     ("chatgpt.com", "ChatGPT"),

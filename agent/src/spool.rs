@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use proto::{Activity, Usage, WebHit};
+use proto::{Activity, Usage, WebHit, WebUse};
 use serde::{Deserialize, Serialize};
 
 /// Upper bound for the spool file.
@@ -42,11 +42,13 @@ pub struct Pending {
     pub usage: Vec<Usage>,
     pub activity: Vec<Activity>,
     pub web: Vec<WebHit>,
+    /// Browser traffic with AI services (WP-31). Absent in older spools.
+    pub web_use: Vec<WebUse>,
 }
 
 impl Pending {
     pub fn is_empty(&self) -> bool {
-        self.dropped == 0 && self.usage.is_empty() && self.activity.is_empty() && self.web.is_empty()
+        self.dropped == 0 && self.usage.is_empty() && self.activity.is_empty() && self.web.is_empty() && self.web_use.is_empty()
     }
 }
 
@@ -112,9 +114,10 @@ pub fn trim(p: &mut Pending, max: usize) {
     }
     if base > max {
         // Never happens with the agent's own limits; keep the file bounded anyway.
-        p.dropped += (p.usage.len() + p.web.len()) as u64;
+        p.dropped += (p.usage.len() + p.web.len() + p.web_use.len()) as u64;
         p.usage.clear();
         p.web.clear();
+        p.web_use.clear();
     }
     kept.sort_by_key(|a| a.ts);
     p.activity = kept;
@@ -241,6 +244,7 @@ mod tests {
             usage: vec![Usage { tool: "claude-code".into(), user: Some("TEST\\alice".into()), seconds: 120 }],
             activity: vec![act(1_700_000_010, Severity::Medium, cmd)],
             web: vec![WebHit { domain: "claude.ai".into(), service: "Claude".into(), samples: 3, browsers: ["Firefox".into()].into() }],
+            web_use: vec![WebUse { browser: "Firefox".into(), domain: "claude.ai".into(), service: "Claude".into(), user: Some("TEST\\alice".into()), active_minutes: 4, bytes_sent: 9_000, bytes_received: 70_000 }],
         }
     }
 
@@ -265,6 +269,7 @@ mod tests {
         assert_eq!(back.current.usage[0].seconds, 120);
         assert_eq!(back.current.web[0].samples, 3);
         assert!(back.current.web[0].browsers.contains("Firefox"));
+        assert_eq!((back.current.web_use[0].active_minutes, back.current.web_use[0].bytes_received), (4, 70_000));
         assert!(!path.with_extension("json.tmp").exists());
         // An unsent batch without an id gets one.
         let mut s = sample();

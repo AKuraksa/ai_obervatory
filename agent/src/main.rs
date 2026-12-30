@@ -12,6 +12,7 @@ mod catalog;
 mod config;
 mod configs;
 mod dns;
+mod doh;
 mod etw;
 mod inventory;
 #[macro_use]
@@ -26,6 +27,9 @@ mod spool;
 mod stationkey;
 mod status;
 mod watch;
+mod webapp;
+mod webext;
+mod webuse;
 mod win;
 
 use std::collections::HashMap;
@@ -81,12 +85,16 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     let profiles = win::profiles();
     phases.mark("profily");
     let mut findings = Vec::new();
-    let installs = inventory::scan(&profiles, &mut findings);
+    let mut installs = inventory::scan(&profiles, &mut findings);
     phases.mark("instalace");
     let cfg = configs::scan(&profiles);
     phases.mark("konfigurace");
     findings.extend(cfg.findings);
     findings.extend(browser::scan(&profiles));
+    findings.extend(doh::scan(&profiles));
+    let (extensions, extension_findings) = webext::scan(&profiles);
+    installs.extend(extensions);
+    findings.extend(extension_findings);
     phases.mark("prohlížeče");
     let mut errors = cfg.errors;
     errors.extend(dropped_notes(dropped));
@@ -131,6 +139,8 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         boot_time: win::boot_time(),
         agent_sha256: agent_sha256().to_string(),
         local_admins: rights.local_admins,
+        // Browser traffic belongs to the event batch; `full_report` adds it.
+        web_use: Vec::new(),
     }
 }
 
@@ -379,7 +389,9 @@ fn dropped_notes(d: Dropped) -> Vec<String> {
 }
 
 fn full_report(p: &Pending, period: u64) -> Report {
-    build_report(p.usage.clone(), p.activity.clone(), p.web.clone(), period, Dropped { total: p.dropped, risky: p.dropped_risky })
+    let mut r = build_report(p.usage.clone(), p.activity.clone(), p.web.clone(), period, Dropped { total: p.dropped, risky: p.dropped_risky });
+    r.web_use = p.web_use.clone();
+    r
 }
 
 struct Delivered {
@@ -431,6 +443,7 @@ fn final_report(inventory: &Report, p: &Pending, state: &'static str, cfg: &Conf
     r.usage = p.usage.clone();
     r.activity = p.activity.clone();
     r.web = p.web.clone();
+    r.web_use = p.web_use.clone();
     r.errors.extend(dropped_notes(Dropped { total: p.dropped, risky: p.dropped_risky }));
     r
 }
@@ -452,6 +465,7 @@ fn start_scan(cfg: Config, batch: &Pending, build: BuildFn, kind: Kind, known: O
             usage: Vec::new(),
             activity: Vec::new(),
             web: Vec::new(),
+            web_use: Vec::new(),
             errors: report.errors.iter().filter(|e| !notes.contains(e)).cloned().collect(),
             ..report.clone()
         };
@@ -493,7 +507,7 @@ impl State {
         let (usage, activity, dropped) = lock(&self.collected).map(|mut c| c.drain()).unwrap_or_default();
         let until = now();
         let since = std::mem::replace(&mut self.since, until);
-        Pending { id: String::new(), since, until, dropped: dropped.total, dropped_risky: dropped.risky, usage, activity, web: self.web.drain().map(|(_, w)| w).collect() }
+        Pending { id: String::new(), since, until, dropped: dropped.total, dropped_risky: dropped.risky, usage, activity, web: self.web.drain().map(|(_, w)| w).collect(), web_use: webuse::take() }
     }
 
     /// Put back current events (never a batch that already went out).
@@ -507,6 +521,7 @@ impl State {
                 e.browsers.append(&mut w.browsers);
             }).or_insert(w);
         }
+        webuse::give_back(p.web_use);
         if let Some(mut c) = lock(&self.collected) {
             c.restore(p.usage, p.activity, Dropped { total: p.dropped, risky: p.dropped_risky });
         }
@@ -600,6 +615,9 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                 (true, false) => status::COLLECTOR_ETW,
                 _ => status::COLLECTOR_SNAPSHOT,
             });
+            if w.measures_web_use() {
+                log!("měřím provoz prohlížečů s AI službami (síťové ETW)");
+            }
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let dt = last.elapsed().as_secs().clamp(1, 10);
@@ -1090,6 +1108,10 @@ fn scan_text(r: &Report) -> String {
     }
     let _ = writeln!(o, "  MCP servery:  {}", r.mcp_servers.len());
     let _ = writeln!(o, "  weby AI:      {}", r.web.len());
+    for u in &r.web_use {
+        let who = u.user.as_deref().unwrap_or("neznámý uživatel");
+        let _ = writeln!(o, "    {} v {} ({who}): {} min, odesláno {} B, přijato {} B", u.service, u.browser, u.active_minutes, u.bytes_sent, u.bytes_received);
+    }
     for e in &r.errors {
         let _ = writeln!(o, "  pozor: {e}");
     }
@@ -1202,10 +1224,22 @@ fn main() {
                     _ => "snímkování, bez práv správce",
                 }
             );
+            println!(
+                "Provoz prohlížečů s AI službami: {}",
+                if w.measures_web_use() { "měřím (vypíšu jednou za minutu)" } else { "neměřím, síťové události ETW nejsou k dispozici" }
+            );
             w.verbose = true;
             let mut c = Collected::default();
+            let mut last = Instant::now();
             loop {
                 w.tick(&mut c, 2);
+                if last.elapsed() >= Duration::from_secs(60) {
+                    last = Instant::now();
+                    for u in webuse::take() {
+                        let who = u.user.as_deref().unwrap_or("-");
+                        println!("[web] {} {} {who}: {} min, odesláno {} B, přijato {} B", u.browser, u.domain, u.active_minutes, u.bytes_sent, u.bytes_received);
+                    }
+                }
                 std::thread::sleep(TICK);
             }
         }
@@ -1404,6 +1438,7 @@ mod loop_tests {
             usage: p.usage.clone(),
             activity: p.activity.clone(),
             web: p.web.clone(),
+            web_use: p.web_use.clone(),
             ..Default::default()
         }
     }

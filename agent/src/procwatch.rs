@@ -144,6 +144,8 @@ pub struct Watcher {
     /// Catalog domains asked for by a process (DNS-Client ETW).
     dns_events: Option<Receiver<etw::DnsQuery>>,
     _dns: Option<etw::DnsTrace>,
+    /// Kernel network events for browser traffic with AI services (WP-31).
+    _net: Option<etw::NetTrace>,
     first: bool,
     /// Print every recorded event to stdout (console mode).
     pub verbose: bool,
@@ -190,6 +192,18 @@ impl Watcher {
             }
         };
         crate::dns::set_attributed(dns.is_some());
+        // Addresses come from DNS answers, so without DNS events there is nothing to match.
+        let net = if dns.is_some() {
+            match etw::start_net() {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    crate::log!("síťové události ETW nedostupné ({e}), provoz prohlížečů s AI neměřím, weby AI jen z DNS");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Watcher {
             tree: HashMap::new(),
             users: HashMap::new(),
@@ -198,6 +212,7 @@ impl Watcher {
             _etw: etw,
             dns_events,
             _dns: dns,
+            _net: net,
             first: true,
             verbose: false,
             elevation: crate::admin::process_elevated,
@@ -208,6 +223,27 @@ impl Watcher {
     /// are probed only when one of their commands is recorded.
     fn probe(&self, pid: u32, tool: Option<&'static str>, session: Option<u32>) -> Option<bool> {
         (tool.is_some() && session.is_some_and(|s| s != 0)).then(|| (self.elevation)(pid)).flatten()
+    }
+
+    /// True while browser traffic with AI services is measured.
+    pub fn measures_web_use(&self) -> bool {
+        self._net.is_some()
+    }
+
+    /// The browser a process is, by its executable name (also when an AI tool started it).
+    fn browser_of(&self, pid: u32) -> Option<(&'static str, Option<u32>)> {
+        let n = self.tree.get(&pid)?;
+        proto::BROWSERS.iter().find(|(exe, _)| *exe == n.name).map(|(_, b)| (*b, n.session))
+    }
+
+    /// Network bytes since the last tick go to their browser and user; traffic
+    /// of other processes (AI apps, the system) is not web use and is dropped.
+    fn attribute_traffic(&mut self, cells: Vec<((u32, &'static str, i64), (u64, u64))>, meter: &mut crate::webuse::Meter) {
+        for ((pid, domain, minute), (sent, received)) in cells {
+            let Some((browser, session)) = self.browser_of(pid) else { continue };
+            let user = self.user_of_session(session);
+            meter.add(browser, domain, user, minute, sent, received);
+        }
     }
 
     pub fn uses_etw(&self) -> bool {
@@ -299,6 +335,10 @@ impl Watcher {
             for q in queries {
                 crate::dns::note_query(q.domain, self.dns_source(q.pid, tick_start));
             }
+        }
+        if self._net.is_some() {
+            let cells = crate::webuse::take_raw();
+            crate::webuse::with_meter(|m| self.attribute_traffic(cells, m));
         }
 
         // 3. Attribute new processes.
@@ -464,6 +504,7 @@ mod tests {
             _etw: None,
             dns_events: None,
             _dns: None,
+            _net: None,
             first: false,
             verbose: false,
             elevation: |_| None,
@@ -654,5 +695,35 @@ mod tests {
         for &(exe, name) in proto::BROWSERS {
             assert_eq!(watcher(&[(10, 0, exe, None)]).dns_source(10, tick), Source::Browser(name));
         }
+    }
+
+    #[test]
+    fn traffic_counts_only_for_browsers_and_goes_to_their_user() {
+        let mut w = watcher(&[
+            (1, 0, "chatgpt.exe", Some("chatgpt-desktop")),
+            (2, 0, "chrome.exe", None),
+            (3, 1, "msedge.exe", None),
+            (4, 0, "svchost.exe", None),
+        ]);
+        w.tree.get_mut(&2).unwrap().session = Some(3);
+        w.tree.get_mut(&3).unwrap().session = Some(4);
+        w.users = HashMap::from([(3, Some("FIRMA\\jan".to_string())), (4, Some("FIRMA\\eva".to_string()))]);
+        w.users_at = Some(Instant::now());
+        let cells = vec![
+            ((1, "chatgpt.com", 10), (50_000, 50_000)),
+            ((2, "chatgpt.com", 10), (6_000, 90_000)),
+            ((2, "chatgpt.com", 11), (100, 100)),
+            ((3, "claude.ai", 10), (1, 2)),
+            ((4, "claude.ai", 10), (9_000, 9_000)),
+            ((99, "claude.ai", 10), (9_000, 9_000)),
+        ];
+        let mut meter = crate::webuse::Meter::default();
+        w.attribute_traffic(cells, &mut meter);
+        let out = meter.take(100);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!((out[0].browser.as_str(), out[0].domain.as_str(), out[0].user.as_deref()), ("Chrome", "chatgpt.com", Some("FIRMA\\jan")));
+        assert_eq!((out[0].active_minutes, out[0].bytes_sent, out[0].bytes_received), (1, 6_100, 90_100));
+        // A browser that an AI app started still counts as the browser.
+        assert_eq!((out[1].browser.as_str(), out[1].user.as_deref(), out[1].active_minutes), ("Edge", Some("FIRMA\\eva"), 0));
     }
 }

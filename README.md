@@ -37,6 +37,10 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 | **Změny nastavení hned** | upozornění Windows na změnu souborů s nastavením a firemních politik (HKLM). Po ~2 s klidu agent znovu naskenuje a při změně nálezů nebo MCP serverů pošle hlášení hned, nejvýš jedno mimořádné za 30 s | zapnutý `bypassPermissions` je na nástěnce do pár sekund, jeho vypnutí také |
 | Webové AI | DNS dotazy známých prohlížečů a mezipaměť DNS stanice (vzorek každých 5 min) | chatgpt.com v Chrome, claude.ai v Edge… |
 | AI v prohlížečích | politiky vestavěných funkcí: Copilot v Edge, Gemini v Chrome, Leo v Brave, chatbot ve Firefoxu | „Gemini v Chrome vypnut politikou počítače“ |
+| Provoz prohlížečů s webovými AI | síťové události ETW jádra (TCP i UDP/QUIC) procesů prohlížečů. Adresa se počítá, jen když přišla z odpovědi DNS na doménu z katalogu za posledních 10 minut. Minuta je aktivní nad 4 KB provozu, karta otevřená na pozadí se nepočítá. Jen počty bajtů a minut. Nástěnka je zatím nezobrazuje | Chrome, chatgpt.com, `FIRMA\novak`: 12 aktivních minut, odesláno 5 MB, přijato 80 MB |
+| AI rozšíření prohlížečů | názvy složek rozšíření v profilech Chrome, Edge a Brave, ID doplňků z `extensions.json` Firefoxu, politiky `ExtensionInstallForcelist`, `ExtensionInstallBlocklist` a `ExtensionInstallAllowlist`. Hlásí jen rozšíření z katalogu (zatím Grammarly, DeepL a LanguageTool, jen s ID ověřenými v obchodě) | „Grammarly (rozšíření Edge)“, verze, přístup ke všem stránkám |
+| AI weby nainstalované jako aplikace | záznamy odinstalace s `--uninstall-app-id` (Chrome, Edge, Brave) | „ChatGPT (webová aplikace, Chrome)“ |
+| DNS přes HTTPS | politiky `DnsOverHttpsMode` (Chrome, Edge, Brave) a `DNSOverHTTPS` (Firefox) | „Edge používá DNS přes HTTPS: data o webových AI mohou chybět“ |
 | Stav stanice | start a zastavení agenta, vypnutí a probuzení Windows | „Vypnuto od 18:02“, „Agent zastaven“ |
 | Kdo | přihlášení uživatelé (relace), vlastník profilu | `FIRMA\novak` na `PC-UCETNI-03` |
 | Oddělení (OU) | stav skupinových politik v registru stanice, bez dotazů do AD | stanice `Firma/Praha/IT`, uživatel `Firma/Účetnictví` |
@@ -50,6 +54,8 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **VS Code / Cursor / Windsurf:** `chat.tools.autoApprove`, automaticky schválené příkazy terminálu (včetně zástupného `/.*/`), YOLO režim Cursoru.
 - **MCP servery:** štítky *shell, network-scan, remote, filesystem(-broad), database, directory, infra, email, browser* a automatické schvalování nástrojů (Cline, Roo…).
 - **Ollama** otevřená do sítě (`OLLAMA_HOST=0.0.0.0`).
+- **AI rozšíření prohlížeče s přístupem ke všem stránkám** (`<all_urls>`). Rozšíření blokované politikou je zmírněné.
+- **DNS přes HTTPS zapnuté v prohlížeči** politikou: data o webových AI pak mohou chybět.
 - **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
 - **Práva správce:** AI nástroj běžící povýšeně (příkazy takového agenta mají štítek *elevated*), vypnuté UAC (`EnableLUA=0`), povýšení bez dotazu (`ConsentPromptBehaviorAdmin=0`), přihlášený správce domény (Domain, Schema nebo Enterprise Admins v tokenu relace, i odpojené; na řadiči domény se nehlásí). Že je uživatel správce, agent jen hlásí, nález a jeho závažnost určuje server.
 - **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované příkazy PowerShellu, stahování.
@@ -58,7 +64,8 @@ U editorů (VS Code, Cursor) se ukládají jen rizikové příkazy, protože jej
 
 ### Co agent neposílá
 
-- Obsah promptů a odpovědí, soubory, historii prohlížeče, adresy stránek, schránku ani snímky obrazovky.
+- Obsah promptů a odpovědí, soubory, historii prohlížeče, adresy stránek, titulky oken, schránku ani snímky obrazovky.
+- Domény a adresy IP mimo katalog AI služeb. Rozšíření a webové aplikace mimo katalog.
 - Hodnoty proměnných prostředí.
 - Tokeny a hesla v argumentech MCP serverů a v zachycených příkazových řádcích. Agent je nahradí `***`: přepínače jako `--token`, dvojice `API_KEY=…`, hlavičku `Authorization: Bearer …`, dlouhé klíče a přihlašovací údaje v URL.
 
@@ -404,8 +411,9 @@ Certifikátu musí stanice důvěřovat (veřejná nebo firemní CA, případně
 - **Detekuje, neblokuje.** K blokování slouží firemní politiky nástrojů (např. `C:\Program Files\ClaudeCode\managed-settings.json` pro Claude Code, agent ukazuje, kde je nasazená), AppLocker a firewall.
 - **Webové AI** pokrývají jen domény z [katalogu agenta](agent/src/catalog.rs). Dotaz DNS může vzniknout na pozadí a nedokládá návštěvu, přihlášení ani použití AI. Prohlížeč agent pod SYSTEM pozná podle procesu, který se ptal (ETW DNS-Client), ze [seznamu prohlížečů](proto/src/lib.rs): Edge, Chrome, Firefox, Brave, Opera, Vivaldi, Arc, Chromium, Waterfox, LibreWolf, Zen, Comet, DuckDuckGo a Internet Explorer. Prohlížeče se stejným názvem procesu nerozliší.
 - **Neurčeno** znamená, že pro stanici, doménu a den chybí přiřazení k prohlížeči: starší hlášení, samotný vzorek mezipaměti, dotaz přes službu Windows nebo od krátce běžícího procesu. Bez přiřazení i bez vzorku se služba nemusí objevit vůbec. Stanice může mít u jedné služby více řádků podle prohlížeče. Domény, na které se ptaly jen AI aplikace (např. Codex volá chatgpt.com), mezi webové AI nepatří.
-- **DNS přes HTTPS (DoH).** Když prohlížeč vyřídí dotaz sám, Windows ho nezaznamená. Režim lze řídit politikami [Chrome](https://chromeenterprise.google/policies/dns-over-https-mode/), [Edge](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/dnsoverhttpsmode) a [Firefoxu](https://mozilla.github.io/enterprise-admin-reference/reference/policies/dnsoverhttps/). Agent nastavení DNS nemění.
+- **DNS přes HTTPS (DoH).** Když prohlížeč vyřídí dotaz sám, Windows ho nezaznamená. Agent hlásí, jak je DoH nastavené politikou. Nastavení uživatele nečte. Režim lze řídit politikami [Chrome](https://chromeenterprise.google/policies/dns-over-https-mode/), [Edge](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/dnsoverhttpsmode) a [Firefoxu](https://mozilla.github.io/enterprise-admin-reference/reference/policies/dnsoverhttps/). Agent nastavení DNS nemění.
 - **Firefox.** Agent odhaduje stav podle [pravidel Mozilly](https://github.com/mozilla-firefox/firefox/blob/release/toolkit/components/enterprisepolicies/WindowsGPOParser.sys.mjs): celá politika počítače má přednost před uživatelskou, `AIControls` přebíjí starší `GenerativeAI`, `SidebarChatbot` přebíjí `Default` a `Chatbot` přebíjí `Enabled`. Neuzamčenou volbu může uživatel změnit. U starších verzí ověřte výsledek v `about:policies`.
+- **Provoz s webovými AI** se počítá jen pro adresy z odpovědí DNS na domény z katalogu. Když služba sdílí adresu CDN s jiným webem, započítá se do 10 minut od dotazu i provoz toho webu. Bez odpovědi DNS se provoz nezapočítá (DoH, adresa uložená v prohlížeči před startem agenta). Nahrání souboru na jinou doménu služby, která není v katalogu (např. úložiště souborů), se také nezapočítá.
 - **Bez práv SYSTEM/admin** (např. ruční `scan`) vidí agent jen profil aktuálního uživatele a místo ETW používá snímky procesů po 2 s, které nezachytí velmi krátké příkazy.
 - **Okamžité hlášení změn** sleduje složky s nastavením v profilech a firemní politiky v `C:\Program Files`, `C:\ProgramData` a `HKLM\SOFTWARE\Policies`. Nastavení kratší než ~2 s se může minout a mezistavy při rychlých změnách se nemusí odeslat. Nastavení v projektových složkách, politiky HKCU a síťové disky se kontrolují jen při pravidelném skenu.
 - **Stav stanice** závisí na tom, co Windows službě oznámí. Při vypnutí s rychlým spuštěním (výchozí „Vypnout“ ve Windows 10/11) se služby uspí. Agent pak nemusí poslat `shutdown` a po zapnutí pošle spíš `resume` než `start`. Výpadek proudu ani tvrdé vypnutí VM agent oznámit nemůže, server je pozná jen podle chybějících hlášení.
@@ -483,6 +491,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Stav a dostupnost stanic | `start`, `stop`, `shutdown`, `resume`, prodleva upozornění, hromadný restart 300 stanic. Skutečné vypnutí, spánek a obnova snapshotu neověřeny |
 | Upozornění | všech pět formátů, slučování, pořadí, výpadky a vypršení. Slack, Discord, Teams a obecný webhook proti skutečné službě neověřeny |
 | Webové AI podle prohlížeče, politiky Brave a Firefoxu | přiřazení dotazů, souběh prohlížečů, migrace, CSV, pravidla přednosti politik. Ve VM zbývá ověřit, že ETW přiřadí dotaz procesu prohlížeče, a shodu s `brave://policy` a `about:policies` |
+| Provoz prohlížečů, AI rozšíření, webové aplikace, DoH | aktivní minuty a práh pro kartu na pozadí, minuta rozdělená mezi dvě dávky, spool, adresy jen z čerstvých odpovědí DNS, rozložení dat síťové události, práce na paket (~0,1 µs v release), shody jen s katalogem, politiky rozšíření a DoH. Ruční `scan` na vývojové stanici: tři nálezy DoH bez politiky, žádné rozšíření z katalogu (žádné tam není). Skutečné síťové ETW, QUIC, DoH, zátěž CPU a RAM ve VM neověřeny |
 | Rozšíření editorů (Codex, Claude Code) | rozlišení podle cesty na vzorcích z vývojové stanice |
 | Výkon nástěnky | 300 stanic a 360 000 příkazů na syntetických datech |
 | Podpis a `-RequireSignature` / `-SignerThumbprint` | podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. `signtool`, `osslsigncode`, časové razítko a certifikát důvěryhodné CA neověřeny |

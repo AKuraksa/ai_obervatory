@@ -209,6 +209,19 @@ fn firefox(machine: &Values, user: Option<(&str, &Values)>) -> Vec<Finding> {
     s.out
 }
 
+/// Whether a browser ("Chrome", "Edge", "Brave", "Firefox") is installed for
+/// the machine or in one of the profiles.
+pub fn installed(browser: &str, profiles: &[Profile]) -> bool {
+    let (exes, user_exe): (&[&str], &str) = match browser {
+        "Edge" => (EDGE_EXE, r"AppData\Local\Microsoft\Edge\Application\msedge.exe"),
+        "Chrome" => (CHROME_EXE, CHROME_USER_EXE),
+        "Brave" => (BRAVE_EXE, r"AppData\Local\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        "Firefox" => (FIREFOX_EXE, r"AppData\Local\Mozilla Firefox\firefox.exe"),
+        _ => return false,
+    };
+    exes.iter().any(|p| Path::new(p).is_file()) || profiles.iter().any(|p| p.dir.join(user_exe).is_file()) // watch: not a setting
+}
+
 type Evaluate = fn(&Values, Option<(&str, &Values)>) -> Vec<Finding>;
 
 /// Findings for one browser: the machine state when the browser is installed

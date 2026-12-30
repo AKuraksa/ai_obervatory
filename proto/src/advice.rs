@@ -494,6 +494,53 @@ reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiActOnWebSettings /t REG_
         "Ověřte uzamčení a použitou politiku na stránce about:policies.",
         "",
     ),
+    // ------------------------------------------------------------ Browsers: AI extensions and DoH (WP-31)
+    risk(
+        "browser.ai-extension-all-sites",
+        "AI rozšíření čte všechny stránky",
+        "Rozšíření s oprávněním ke všem stránkám (`<all_urls>`) vidí obsah každé otevřené stránky, včetně interních systémů, pošty a formulářů, a text, který do nich uživatel píše. \
+         AI rozšíření ho kvůli své funkci posílá ke zpracování do cloudu svého výrobce. Jde o samostatný kanál úniku dat, který neprochází přes schválené AI služby ani přes jejich smlouvy.",
+        "Povolte jen schválená rozšíření politikou prohlížeče: `ExtensionInstallBlocklist` s hodnotou `*` a schválená ID v `ExtensionInstallAllowlist` (Chrome, Edge, Brave; GPO šablony prohlížeče, větev Rozšíření). \
+         Potřebné rozšíření lze vynutit přes `ExtensionInstallForcelist` a omezit mu weby politikou `ExtensionSettings` (`runtime_blocked_hosts`). \
+         Ve Firefoxu použijte politiku `ExtensionSettings` (`installation_mode: blocked`).",
+        "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\ExtensionInstallBlocklist\" /v 1 /t REG_SZ /d * /f\n\
+reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\ExtensionInstallAllowlist\" /v 1 /t REG_SZ /d <ID schváleného rozšíření> /f",
+    ),
+    risk(
+        "browser.doh-on",
+        "DNS přes HTTPS v prohlížeči",
+        "Prohlížeč překládá názvy sám přes HTTPS a obchází překladač Windows. DNS cache ani události DNS klienta pak jeho dotazy nevidí, \
+         takže data o používání webových AI služeb v tomto prohlížeči mohou chybět, stejně jako objem dat, který jim prohlížeč posílá. \
+         Obchází se tím i firemní DNS filtrování.",
+        "Pokud DoH nepotřebujete, vypněte ho politikou: v Chrome, Edge a Brave `DnsOverHttpsMode` = `off`, ve Firefoxu `DNSOverHTTPS` s `Enabled` = 0 a `Locked` = 1. \
+         Chcete-li DoH zachovat, směrujte ho na firemní DNS server, který dotazy na AI služby zaznamená.",
+        "reg add \"HKLM\\SOFTWARE\\Policies\\Google\\Chrome\" /v DnsOverHttpsMode /t REG_SZ /d off /f\n\
+reg add \"HKLM\\SOFTWARE\\Policies\\Mozilla\\Firefox\\DNSOverHTTPS\" /v Enabled /t REG_DWORD /d 0 /f\n\
+reg add \"HKLM\\SOFTWARE\\Policies\\Mozilla\\Firefox\\DNSOverHTTPS\" /v Locked /t REG_DWORD /d 1 /f",
+    ),
+    risk(
+        "browser.doh-auto",
+        "DNS přes HTTPS v automatickém režimu",
+        "V režimu `automatic` prohlížeč použije DNS přes HTTPS, když poskytovatel DNS serveru stanice DoH podporuje (např. veřejné DNS). \
+         Pak data o webových AI mohou chybět. S firemním DNS serverem zůstává běžný DNS.",
+        "Pro jistotu nastavte politiku `DnsOverHttpsMode` na `off`.",
+        "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\" /v DnsOverHttpsMode /t REG_SZ /d off /f",
+    ),
+    risk(
+        "browser.doh-unmanaged",
+        "DNS přes HTTPS neřízeno politikou",
+        "Politika DoH v prohlížeči není nastavená, takže si ho uživatel může zapnout v nastavení prohlížeče. Pak data o webových AI mohou chybět. \
+         Nastavení uživatele agent nečte.",
+        "Nastavte DoH politikou: v Chrome, Edge a Brave `DnsOverHttpsMode`, ve Firefoxu `DNSOverHTTPS` (`Enabled`, `Locked`).",
+        "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\" /v DnsOverHttpsMode /t REG_SZ /d off /f",
+    ),
+    control(
+        "browser.doh-off",
+        "DNS přes HTTPS vypnuto politikou",
+        "Prohlížeč používá překladač Windows, takže agent vidí jeho dotazy na AI služby i provoz s nimi.",
+        "Ve Firefoxu nastavte také `Locked` = 1, jinak může uživatel DoH zapnout.",
+        "",
+    ),
     // ------------------------------------------------------------ Gemini CLI
     risk(
         "gemini.yolo",

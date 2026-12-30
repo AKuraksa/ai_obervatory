@@ -9,6 +9,7 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, K
 use winreg::RegKey;
 
 use crate::catalog::{EXTENSION_DIRS, TOOLS};
+use crate::webapp;
 use crate::win::Profile;
 
 const UNINSTALL: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -21,6 +22,8 @@ fn prefix_match(display: &str, pattern: &str) -> bool {
 struct Entry {
     name: String,
     version: Option<String>,
+    /// UninstallString, kept only to tell apps installed from a browser (PWA).
+    uninstall: String,
 }
 
 fn uninstall_entries(root: &RegKey, path: &str, flags: u32) -> Vec<Entry> {
@@ -31,7 +34,8 @@ fn uninstall_entries(root: &RegKey, path: &str, flags: u32) -> Vec<Entry> {
             let k = key.open_subkey(&sub).ok()?;
             let name: String = k.get_value("DisplayName").ok()?;
             let version: Option<String> = k.get_value("DisplayVersion").ok();
-            Some(Entry { name, version })
+            let uninstall: String = k.get_value("UninstallString").unwrap_or_default();
+            Some(Entry { name, version, uninstall })
         })
         .collect()
 }
@@ -107,7 +111,7 @@ pub fn scan(profiles: &[Profile], findings: &mut Vec<Finding>) -> Vec<Install> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let mut machine = uninstall_entries(&hklm, UNINSTALL, KEY_WOW64_64KEY);
     machine.extend(uninstall_entries(&hklm, UNINSTALL, KEY_WOW64_32KEY));
-    for e in &machine {
+    for e in machine.iter().filter(|e| webapp::app_id(&e.uninstall).is_none()) {
         for t in TOOLS.iter().filter(|t| t.uninstall.iter().any(|p| prefix_match(&e.name, p))) {
             push_unique(&mut out, &mut seen, Install {
                 tool: t.id.into(),
@@ -146,6 +150,11 @@ pub fn scan(profiles: &[Profile], findings: &mut Vec<Finding>) -> Vec<Install> {
         // Per-user uninstall entries, available while the hive is loaded.
         if !prof.sid.is_empty() {
             for e in uninstall_entries(&hku, &format!("{}\\{UNINSTALL}", prof.sid), 0) {
+                // A web site installed as an app is not the desktop app of the same name.
+                if webapp::app_id(&e.uninstall).is_some() {
+                    out.extend(webapp::install(&e.name, &e.uninstall, user.clone()));
+                    continue;
+                }
                 for t in TOOLS.iter().filter(|t| t.uninstall.iter().any(|p| prefix_match(&e.name, p))) {
                     push_unique(&mut out, &mut seen, Install {
                         tool: t.id.into(),
