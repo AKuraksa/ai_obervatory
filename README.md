@@ -14,6 +14,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - [Server](#server)
 - [Agent](#agent)
 - [Aktualizace](#aktualizace)
+- [Záloha a obnova](#záloha-a-obnova)
 - [Nástěnka](#nástěnka)
 - [Ověření binárek (otisky, SBOM, podpis)](#ověření-binárek-otisky-sbom-podpis)
 - [Omezení, o kterých je dobré vědět](#omezení-o-kterých-je-dobré-vědět)
@@ -319,13 +320,47 @@ Data, hesla, token, certifikát i port zůstávají. Na serveru stačí
 cd ~/ai_obervatory && git pull && bash build.sh update
 ```
 
-Skript sestaví server i agenta pro Windows, vymění binárky a restartuje službu. Databáze se při startu sama převede na nové schéma. Starší server novější databázi odmítne otevřít, aby ji nepoškodil.
+Skript sestaví server i agenta pro Windows. Při aktualizaci instalátor ještě před výměnou serveru zazálohuje běžící databázi pod účtem služby. Při chybě zálohy se aktualizace zastaví. Po výměně binárek se služba restartuje a při startu převede databázi na nové schéma. Před aktualizací si uschovejte také dosavadní binárku `/usr/local/bin/ao-server` a odpovídající konfiguraci.
 
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` z **Stanice → Stáhnout agenta** do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí, bez restartu a odinstalace.
 - **Jednotlivá stanice:** spusťte nový `.\ao-agent.exe install` jako správce. Služba se zastaví, program se vymění a služba se znovu spustí. Konfigurace zůstane.
 - **Pořadí:** nejdřív server, pak agenti. Starší server nová pole hlášení ignoruje.
 
 Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých změn s příponou `-dirty`. Najdete ji u každé stanice, v patičce nástěnky, v `ao-agent status` a na `/health`. Odkaz **Jiná verze agenta** na Přehledu a ve Stanicích ukáže počítače, které za 30 dní ohlásily jinou verzi.
+
+## Záloha a obnova
+
+**Ruční záloha za provozu** pro výchozí cestu na Debianu
+
+```bash
+sudo -u ai-observatory /usr/local/bin/ao-server backup \
+  "/var/lib/ai-observatory/manual-$(date -u +%Y%m%dT%H%M%SZ).bak"
+```
+
+Příkaz čte zdroj z `AO_DB` (výchozí `/var/lib/ai-observatory/ao.db`). U jiné cesty použijte `sudo -u ai-observatory env AO_DB=/cesta/data.db /usr/local/bin/ao-server backup /cesta/kopie.bak`. Cílová složka musí být zapisovatelná pro službu a podporovat pevné odkazy. Cílový soubor nesmí existovat. SQLite zahrne i potvrzené změny z WAL. Samostatnou kopii server před zveřejněním pod cílovým názvem ověří pomocí `quick_check`. Vlastní ji účet, pod kterým příkaz běžel, na Debianu s právy `0600`.
+
+**Automatické zálohy** vznikají při aktualizaci vedle databáze pod názvem `ao.db.<číslo schématu před migrací>.<datum a čas UTC>.bak`. Při vlastní cestě se použije název souboru z `AO_DB` v `server.env`. Instalátor uchová tři poslední automatické zálohy napříč verzemi schématu. Pro ruční kopie volte jiné názvy. Záloha může obsahovat přihlašovací údaje integrací. Uchovávejte chráněnou kopii také mimo server spolu s `/etc/ai-observatory/server.env`, certifikátem, soukromým klíčem a odpovídající verzí serveru.
+
+**Obnova** vrátí data ke chvíli pořízení snímku. Pozdější hlášení, změny vazeb i účtů v něm chybějí. Nejdřív ověřte kopii v izolovaném prostředí. Následující příklad spusťte jako správce v Bashi, upravte cesty a před spuštěním služby obnovte odpovídající konfiguraci a dvojici certifikátu a klíče, pokud se změnily.
+
+```bash
+set -e
+db=/var/lib/ai-observatory/ao.db
+backup=/bezpecna-zaloha/snapshot.bak
+test -s "$backup"
+systemctl stop ai-observatory
+saved=$(mktemp -d "$(dirname "$db")/pred-obnovou.XXXXXXXX")
+for file in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+    if test -e "$file"; then mv -- "$file" "$saved/"; fi
+done
+install -o ai-observatory -g ai-observatory -m 600 "$backup" "$db"
+# Při návratu ke starší verzi zde vyměňte i server podle pokynů níže.
+systemctl start ai-observatory
+systemctl is-active ai-observatory
+journalctl -u ai-observatory -n 20 --no-pager
+```
+
+**Návrat ke starší verzi** vyžaduje starší server i jeho zálohu **před migrací**. Novější schéma starší server odmítne. V postupu výše vyberte odpovídající snímek a ještě před `systemctl start` spusťte `install -m 755 /bezpecna-zaloha/ao-server /usr/local/bin/ao-server`. Poté ověřte verzi na `/health`, přihlášení, historii, vazby stanic a příjem hlášení. Odložené soubory v `$saved` ponechte spolu do dokončení kontroly.
 
 ## Nástěnka
 
@@ -337,7 +372,7 @@ Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých zm�
 
 ### Přehled
 
-- **Souhrnné počty** a pod nimi riziková nastavení a poslední příkazy s názvy stanic. Kliknutím na počet otevřete odpovídající seznam. Vysoká rizika se počítají jen u nových aktivních nálezů. Zmírněná firemní politikou jsou zvlášť.
+- **Souhrnné počty** a pod nimi riziková nastavení a poslední příkazy s názvy stanic. Vysoká aktivní rizika jsou rozdělená na nová, přijatá a zmírněná politikou podle původní závažnosti. Stanice s více nálezy se do počtu zasažených stanic započte jednou. Odkazy otevřou odpovídající seznamy.
 - **Online X / Y**: stanice s hlášením mladším než dva intervaly plus 5 minut (bez známého intervalu 35 minut). Hlášení o vypnutí nebo zastavení platí do dalšího hlášení. Po limitu bez rozloučení je stanice **Nedostupná**. Kliknutím na **Online**, **Vypnuto**, **Agent zastaven** nebo **Nedostupná** otevřete seznam stanic v tomto stavu.
 - **Krátkodobá rizika**: nálezy kratší než 24 hodin ukončené za posledních 7 dní (např. zapnutý a hned vypnutý `bypassPermissions`).
 - **AI v prohlížečích** má dvě části:
@@ -348,11 +383,13 @@ Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých zm�
 ### Další stránky
 
 - **Stanice**: stav (Online, Vypnuto, Agent zastaven, Nedostupná) a od kdy platí, OU, verze agenta, štítky „bez klíče“ a „nešifrováno“, počet AI nástrojů. Detail stanice ukazuje inventář, nálezy, MCP servery, dobu běhu, webové AI s prohlížečem, čas startu Windows, historii stavů za 7 dní a vazbu klíče. Dole je **Smazat data stanice…** (nevratné, agent při dalším hlášení založí nový záznam). Ve Stanicích je i stažení agenta a skriptů.
-- **Pokrytí** ukazuje stanice bez hlášení déle než 24 hodin nebo 7 dní. Uvádí i prohlížeče, kde není vypnuté DNS přes HTTPS (DoH) a mohou chybět údaje o webových AI. Po nahrání exportu počítačů z AD (CSV, příkaz je na stránce) ukáže procento pokrytí a počítače bez agenta.
+- **Pokrytí** ukazuje stanice bez hlášení déle než 24 hodin nebo 7 dní. Uvádí i prohlížeče, kde není vypnuté DNS přes HTTPS (DoH) a mohou chybět údaje o webových AI. Po importu CSV z AD porovnává dva podíly ze stejného seznamu ve vybrané OU. Evidované pokrytí zahrnuje stanice s alespoň jedním hlášením, čerstvé jen ty s kontaktem za posledních 24 hodin. Stanice mimo import se do podílů nezapočítají.
 - **Rizika**: nález otevřete kliknutím na název. Detail vysvětlí riziko a postup nápravy s ukázkou. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Nález, který v hlášení chybí, server označí jako vyřešený, při návratu ho znovu otevře. Přijetí platí i po dočasném zmizení. Vyřešené nálezy jsou šedě za aktivními, volba **Jen aktivní** je skryje. Žádoucí nastavení najdete volbou **Vše včetně info**.
 - **Příkazy agentů**: ve výchozím stavu střední a vyšší závažnost, opakované příkazy sloučené s počtem, dlouhý příkaz lze rozbalit.
 - **Katalog rizik**: vysvětlení všech nálezů a štítků příkazů a MCP.
 - **Webové AI** ukazují aktivní minuty, odeslané a přijaté MB podle služby, prohlížeče a uživatele. Největší odesílatelé jsou nahoře. Při souběhu se minuty jednotlivých domén a prohlížečů sčítají. Denní přehled je i v detailu uživatele a stanice. Den určuje čas hlášení převedený na místní čas serveru. Pokud čas chybí nebo se odchyluje o víc než sedm dní, použije se den přijetí. Export `web_use.csv` uvádí přesné počty bajtů a minut za den, stanici, účet, prohlížeč a doménu. Původní `web.csv` zachovává vzorky DNS se sloupcem `browsers`.
+
+**CSV** zahrnuje všechny stránky výběru. Odkazy přenášejí hledání, období, OU, nástroj a příslušné filtry závažnosti a stavu. Příkazy se exportují po jednotlivých uložených záznamech. Přímá adresa bez filtrů, například `/export/activity.csv`, stáhne úplná data včetně informačních záznamů. Název souboru i audit rozlišují úplný export (`all`) a výběr. `days-0` znamená celé období, `min-2` závažnost od střední. Místo hledaného textu se ukládá krátký otisk `q-`, aby se do názvu ani auditu nedostaly části příkazů.
 
 Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (měřeno na syntetických datech). Formuláře odmítají požadavky z cizího původu podle hlaviček `Sec-Fetch-Site` a `Origin`.
 
@@ -470,7 +507,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 299 testů prošlo (136 agent, 12 protokol, 145 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 305 testů prošlo (136 agent, 12 protokol, 151 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -490,6 +527,8 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 
 | Co | Co testy pokrývají |
 |---|---|
+| Záloha a obnova | Kopie při zápisu do WAL, oprávnění na Windows, rotace podle data, start serveru nad obnoveným souborem, přihlášení a příjem hlášení na 127.0.0.1. Automatická záloha přes systemd a návrat ke starší verzi na Debianu čekají na ověření. |
+| CSV, Přehled a Pokrytí | Odkazy a rozsah devíti exportů na syntetických datech, stažení čtenářem a audit, vysoká rizika podle stavu a počty stanic, posledních 24 hodin včetně hranice a omezení na import AD a OU. |
 | HTTPS na serveru | certifikát z OpenSSL, shoda otisku, chyby klíče a certifikátu, souběh s HTTP. Nová instalace s HTTPS na Debianu zatím neověřena |
 | TLS s otiskem v agentovi | správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, otisk jiného typu než REG_SZ ověření nevypne |
 | Klíč stanice | vytvoření, oprávnění, zachování při reinstalaci, smazání při odinstalaci, žádný klíč v logu ani spoolu (na dočasném klíči v HKCU). Server: první vazba, odmítnutí, hodinové souhrny, rušení vazby, povinný klíč |

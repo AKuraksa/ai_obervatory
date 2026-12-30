@@ -154,15 +154,17 @@ pub fn replace(tx: &rusqlite::Transaction, computers: Inventory) -> rusqlite::Re
 
 struct Coverage {
     total: i64,
+    fresh: i64,
     missing: Vec<(String, String, String)>,
     stale: Vec<(String, i64, String)>,
 }
 
 fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
     let mut total = 0;
+    let mut fresh = 0;
     let mut missing = Vec::new();
     let mut st = c.prepare(
-        "SELECT a.hostname, a.distinguished_name, a.last_logon_date, h.computer_ou FROM ad_computers a
+        "SELECT a.hostname, a.distinguished_name, a.last_logon_date, h.computer_ou, h.last_seen FROM ad_computers a
          LEFT JOIN hosts h ON a.hostname=h.hostname COLLATE NOCASE WHERE a.active=1 ORDER BY a.hostname COLLATE station"
     )?;
     let mut rows = st.query([])?;
@@ -174,6 +176,9 @@ fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
             if path != ou && !path.starts_with(&format!("{ou}/")) { continue; }
         }
         total += 1;
+        if row.get::<_, Option<i64>>(4)?.is_some_and(|last| (now-DAY..=now).contains(&last)) {
+            fresh += 1;
+        }
         if reported.is_none() { missing.push((row.get(0)?, dn, row.get(2)?)); }
     }
     let mut st = c.prepare(
@@ -181,7 +186,7 @@ fn read(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<Coverage> {
          AND (?2='' OR computer_ou=?2 OR instr(computer_ou, ?2 || '/')=1) ORDER BY last_seen, hostname COLLATE station"
     )?;
     let stale = st.query_map(rusqlite::params![now - DAY, ou], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    Ok(Coverage { total, missing, stale })
+    Ok(Coverage { total, fresh, missing, stale })
 }
 
 /// Counts for the daily digest.
@@ -196,11 +201,11 @@ pub fn summary(c: &Connection, now: i64) -> rusqlite::Result<Summary> {
 }
 
 pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
-    let Coverage { total, missing, stale } = read(c, now, ou)?;
+    let Coverage { total, fresh, missing, stale } = read(c, now, ou)?;
     let week = stale.iter().filter(|(_, last, _)| *last < now - 7 * DAY).count();
     let seen = total - missing.len() as i64;
-    let pct = if total == 0 { "–".to_string() } else {
-        format!("{:.1} %", 100.0 * seen as f64 / total as f64).replace('.', ",")
+    let pct = |count: i64| if total == 0 { "–".to_string() } else {
+        format!("{:.1} %", 100.0 * count as f64 / total as f64).replace('.', ",")
     };
     let mut b = format!(r#"<h1>Pokrytí</h1><form class="filters" method="get">{}<button>Filtrovat</button><a href="/coverage">Zrušit filtry</a></form>
         <p>U počítačů bez známé OU použijeme DN z AD. Import vždy nahrazuje celý seznam.</p><div class="kpis">"#,
@@ -208,7 +213,8 @@ pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
     for (number, label, class) in [
         (stale.len().to_string(), "Bez hlášení déle než 24 h", ""),
         (week.to_string(), "Z toho déle než 7 dní", if week > 0 { "high" } else { "" }),
-        (pct, "Pokrytí počítačů z AD", ""),
+        (pct(seen), "Evidované pokrytí z AD", ""),
+        (pct(fresh), "Čerstvé pokrytí z AD (24 h)", ""),
     ] {
         let _ = write!(b, r#"<div class="kpi {class}"><div class="v">{number}</div><div class="l">{label}</div></div>"#);
     }
@@ -253,7 +259,7 @@ pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
     if total == 0 {
         b.push_str("<p>Pro výpočet pokrytí a seznam chybějících počítačů nahrajte export z AD.</p>");
     } else {
-        let _ = write!(b, "<p>Alespoň jednou se ohlásilo <b>{seen} z {total}</b> počítačů z posledního exportu AD. Započítávají se i stanice s opožděným hlášením.</p><h2>Počítače bez hlášení agenta ({})</h2>", missing.len());
+        let _ = write!(b, "<p>Z posledního seznamu AD se alespoň jednou ohlásilo <b>{seen} z {total}</b> počítačů, za posledních 24 hodin <b>{fresh} z {total}</b>. Seznam opožděných hlášení zahrnuje i stanice mimo AD.</p><h2>Počítače bez hlášení agenta ({})</h2>", missing.len());
         if missing.is_empty() {
             b.push_str("<p>Všechny počítače ze seznamu už poslaly hlášení.</p>");
         } else {
@@ -345,6 +351,21 @@ mod tests {
         assert_eq!(read(&c, NOW, "").unwrap().total, 1);
         assert!(page(&c, NOW, "").unwrap().contains("0,0 %"));
         assert!(db::host_exists(&c, "LAB-1") && db::host_exists(&c, "OUTSIDE"));
+    }
+
+    #[test]
+    fn fresh_coverage_intersects_the_current_ad_list_and_selected_ou() {
+        let mut c = db::open(":memory:").unwrap();
+        for (host, age) in [("A", DAY), ("B", DAY+1), ("C", 1), ("OUT", 0), ("OLD", 9*DAY)] {
+            report(&mut c, host, age);
+        }
+        import(&mut c, parse("Name\nOUT\nOLD").unwrap()).unwrap();
+        import(&mut c, parse("Name;DistinguishedName\nA;CN=A,OU=IT\nB;CN=B,OU=IT\nC;CN=C,OU=HR\nD;CN=D,OU=IT").unwrap()).unwrap();
+        let all = read(&c, NOW, "").unwrap();
+        assert_eq!((all.total, all.fresh, all.stale.len()), (4, 2, 2));
+        let html = page(&c, NOW, "IT").unwrap();
+        assert!(html.contains("66,7 %") && html.contains("33,3 %") && html.contains("1 z 3"));
+        assert_eq!(page(&c, NOW, "Unknown").unwrap().matches(">–</div>").count(), 2);
     }
 
     #[test]
