@@ -14,6 +14,30 @@ fn stored(c: &Connection) -> (Option<String>,i64,String) {
 }
 
 #[tokio::test]
+async fn rejected_unbind_drains_a_split_form_before_reusing_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let st = state(None);
+    let base = listen(&st).await;
+    let addr = base.strip_prefix("http://").unwrap();
+    for (origin, status) in [("", 401), ("Origin: http://127.0.0.1:1\r\n", 403)] {
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = "confirm=LAB&fingerprint=0123456789abcdef";
+        let head = format!("POST /host/LAB/unbind HTTP/1.1\r\nHost: {addr}\r\n{origin}\
+            Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all(head.as_bytes()).await.unwrap();
+        // Force separate writes like a delayed form upload. An early rejection
+        // used to drop the unread body and reset the next write on Windows.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tail = format!("{body}GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        socket.write_all(tail.as_bytes()).await.unwrap();
+        let mut replies = String::new();
+        timeout(Duration::from_secs(5), socket.read_to_string(&mut replies)).await.unwrap().unwrap();
+        assert!(replies.starts_with(&format!("HTTP/1.1 {status} ")), "{replies}");
+        assert!(replies.contains("HTTP/1.1 200 OK"), "{replies}");
+    }
+}
+
+#[tokio::test]
 async fn station_binding_refusal_alert_and_authenticated_replacement() {
     let (url,mut messages) = receiver(false).await;
     let st = state(Some(configured(&[("AO_WEBHOOK_URL",&url)])));

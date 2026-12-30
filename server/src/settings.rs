@@ -246,8 +246,13 @@ impl Live {
 
     #[cfg(test)]
     pub fn testing(env: &[(&str, &str)]) -> Self {
+        Self::testing_at("127.0.0.1:8080", false, env)
+    }
+
+    #[cfg(test)]
+    pub fn testing_at(listen: &str, https: bool, env: &[(&str, &str)]) -> Self {
         let env: Vec<(String, String)> = env.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        Self::with_env("127.0.0.1:8080", false, Box::new(move |key| {
+        Self::with_env(listen, https, Box::new(move |key| {
             env.iter().find(|(k, v)| k == key && !v.is_empty()).map(|(_, v)| v.clone())
         }))
     }
@@ -303,6 +308,17 @@ impl Live {
             }
             store.get(key).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| default.into())
         }
+    }
+
+    // Use the page's snapshot even when no notification channel is enabled.
+    // Never load notification secrets just to render the install commands.
+    pub fn install_url(&self, c: &Connection) -> String {
+        let mut store = Store::new();
+        let key = "AO_DASHBOARD_URL";
+        if let Ok(url) = c.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)) {
+            store.insert(key.into(), url);
+        }
+        notify::dashboard_url(&self.listen, self.https, self.getter(&store, false))
     }
 
     fn notifications(&self, store: &Store) -> (Result<Option<notify::Config>, &'static str>, Vec<notify::Issue>) {
@@ -620,7 +636,14 @@ pub async fn submit(State(st): State<Shared>, Extension(actor): Extension<Actor>
     };
     let (notice, audit) = match (group.id, action.as_str()) {
         ("ad", "test" | "login" | "preview") => match auth::Directory::parse(st.settings.getter(&next, true)) {
-            Ok(Some(directory)) => ad_action(&directory, &action, &form).await,
+            Ok(Some(directory)) => match ad_action(&st, &actor, &directory, &action, &form).await {
+                Ok(result) => result,
+                Err(StatusCode::TOO_MANY_REQUESTS) => {
+                    let notice = Notice::new(false, "Příliš mnoho pokusů. Zkuste to za minutu.");
+                    return render(&st, StatusCode::TOO_MANY_REQUESTS, tab, Some(notice), Some(draft(group, next, &form))).await;
+                }
+                Err(status) => return status.into_response(),
+            },
             Ok(None) => (Notice::new(false, "Vyplňte server LDAPS."), None),
             Err(e) => (Notice::new(false, e), None),
         },
@@ -638,8 +661,10 @@ pub async fn submit(State(st): State<Shared>, Extension(actor): Extension<Actor>
 
 type Audit = Option<(&'static str, String)>;
 
-async fn ad_action(directory: &auth::Directory, action: &str, form: &[(String, String)]) -> (Notice, Audit) {
-    match action {
+async fn ad_action(
+    st: &Shared, actor: &Actor, directory: &auth::Directory, action: &str, form: &[(String, String)],
+) -> Result<(Notice, Audit), StatusCode> {
+    Ok(match action {
         "test" => {
             let steps = directory.test().await;
             let ok = !steps.is_empty() && steps.iter().all(|s| s.ok);
@@ -656,9 +681,9 @@ async fn ad_action(directory: &auth::Directory, action: &str, form: &[(String, S
             let user = form_value(form, "test_user").unwrap_or("").trim();
             let password = form_value(form, "test_password").unwrap_or("");
             let Some(name) = directory.account(user) else {
-                return (Notice::new(false, "Zadejte jméno účtu z nastavené domény."), None);
+                return Ok((Notice::new(false, "Zadejte jméno účtu z nastavené domény."), None));
             };
-            let probe = directory.probe(&name, password).await;
+            let probe = auth::probe_login(st, actor, directory, &name, password).await?;
             let (ok, result) = match probe.outcome {
                 auth::Outcome::Member { admin: true } => (true, "role správce"),
                 auth::Outcome::Member { admin: false } => (true, "role čtenáře"),
@@ -673,7 +698,12 @@ async fn ad_action(directory: &auth::Directory, action: &str, form: &[(String, S
                 notice.lines.push(format!("Skupina čtenářů: {}", yes(probe.reader_group)));
             }
             notice.lines.push("Nic se neuložilo a nevznikla žádná relace.".into());
-            (notice, Some(("settings.test.login", format!("{name}: {result}"))))
+            let target = if matches!(probe.outcome, auth::Outcome::Invalid | auth::Outcome::Unavailable) {
+                result.to_owned()
+            } else {
+                format!("{name}: {result}")
+            };
+            (notice, Some(("settings.test.login", target)))
         }
         _ => match directory.preview().await {
             Ok(m) => {
@@ -688,7 +718,7 @@ async fn ad_action(directory: &auth::Directory, action: &str, form: &[(String, S
             }
             Err(e) => (Notice::new(false, e), Some(("settings.preview.ad", "selhalo".into()))),
         },
-    }
+    })
 }
 
 async fn channel_test(st: &Shared, group: &'static Group, next: &Store) -> (Notice, Audit) {
