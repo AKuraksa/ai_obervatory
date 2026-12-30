@@ -142,14 +142,21 @@ fn finding_codes_and_advice_match_both_ways() {
     let missing: Vec<&String> = codes.iter().filter(|c| advice::finding(c).is_none()).collect();
     assert!(missing.is_empty(), "finding codes without text in proto::advice::FINDINGS: {missing:?}");
     // Stale texts are harmless but confusing; keep the catalog in step with the agent.
-    let stale: Vec<&str> = advice::FINDINGS.iter().map(|a| a.key).filter(|k| !codes.contains(*k)).collect();
+    // Codes the server derives from facts in the report have texts but no agent source.
+    let stale: Vec<&str> =
+        advice::FINDINGS.iter().map(|a| a.key).filter(|k| !codes.contains(*k) && !advice::SERVER_FINDINGS.contains(k)).collect();
     assert!(stale.is_empty(), "texts for codes the agent no longer produces: {stale:?}");
+    for code in advice::SERVER_FINDINGS {
+        assert!(advice::finding(code).is_some(), "server finding {code} without text");
+        assert!(!codes.contains(*code), "{code} is the server's to create (its severity follows server policy), not the agent's");
+    }
 }
 
 #[test]
 fn every_command_and_mcp_tag_has_advice() {
     let mut tags: BTreeSet<String> = rules::command_rule_tags().into_iter().map(str::to_string).collect();
     tags.extend(literal_activity_tags());
+    tags.insert(crate::admin::ELEVATED_TAG.to_string());
     assert!(tags.contains("dangerous-mode") && tags.contains("network-scan"), "{tags:?}");
     let missing: Vec<&String> = tags.iter().filter(|t| advice::command_tag(t).is_none()).collect();
     assert!(missing.is_empty(), "command tags without text in proto::advice::COMMAND_TAGS: {missing:?}");

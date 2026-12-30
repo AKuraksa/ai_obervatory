@@ -6,12 +6,13 @@
 //! claude.exe > bash.exe > ping.exe resolves even when bash and ping lived
 //! for milliseconds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use proto::{Activity, Severity, Usage};
 
+use crate::admin::ELEVATED_TAG;
 use crate::catalog::{self, classify_process, needs_details, Watch};
 use crate::dns::Source;
 use crate::rules::{dangerous_flags, redact_cmdline, tag_command};
@@ -124,6 +125,9 @@ struct Node {
     session: Option<u32>,
     tool: Option<&'static str>,
     last_alive: Instant,
+    /// Full administrator token; probed once for AI tool processes in a user
+    /// session, None for others and when the process could not be opened.
+    elevated: Option<bool>,
 }
 
 struct Fresh {
@@ -143,6 +147,8 @@ pub struct Watcher {
     first: bool,
     /// Print every recorded event to stdout (console mode).
     pub verbose: bool,
+    /// `admin::process_elevated`, replaced in tests.
+    elevation: fn(u32) -> Option<bool>,
 }
 
 fn now() -> i64 {
@@ -184,7 +190,24 @@ impl Watcher {
             }
         };
         crate::dns::set_attributed(dns.is_some());
-        Watcher { tree: HashMap::new(), users: HashMap::new(), users_at: None, events, _etw: etw, dns_events, _dns: dns, first: true, verbose: false }
+        Watcher {
+            tree: HashMap::new(),
+            users: HashMap::new(),
+            users_at: None,
+            events,
+            _etw: etw,
+            dns_events,
+            _dns: dns,
+            first: true,
+            verbose: false,
+            elevation: crate::admin::process_elevated,
+        }
+    }
+
+    /// Probe the token of an AI tool process in a user session; other processes
+    /// are probed only when one of their commands is recorded.
+    fn probe(&self, pid: u32, tool: Option<&'static str>, session: Option<u32>) -> Option<bool> {
+        (tool.is_some() && session.is_some_and(|s| s != 0)).then(|| (self.elevation)(pid)).flatten()
     }
 
     pub fn uses_etw(&self) -> bool {
@@ -228,7 +251,8 @@ impl Watcher {
                 // The kernel provider gives only the file name; then read the path from the process.
                 let path = Some(s.image.as_str()).filter(|p| p.contains('\\'));
                 let (tool, cmd) = Self::classify(&name, path, s.pid, s.cmdline.as_deref());
-                self.tree.insert(s.pid, Node { ppid: s.ppid, name, session: Some(s.session), tool, last_alive: tick_start });
+                let elevated = self.probe(s.pid, tool, Some(s.session));
+                self.tree.insert(s.pid, Node { ppid: s.ppid, name, session: Some(s.session), tool, last_alive: tick_start, elevated });
                 fresh.push(Fresh { pid: s.pid, cmdline: cmd });
             }
         }
@@ -240,7 +264,9 @@ impl Watcher {
                 Some(n) if n.name == p.name => n.last_alive = tick_start,
                 _ => {
                     let (tool, cmd) = Self::classify(&p.name, None, p.pid, None);
-                    self.tree.insert(p.pid, Node { ppid: p.ppid, name: p.name.clone(), session: win::process_session(p.pid), tool, last_alive: tick_start });
+                    let session = win::process_session(p.pid);
+                    let elevated = self.probe(p.pid, tool, session);
+                    self.tree.insert(p.pid, Node { ppid: p.ppid, name: p.name.clone(), session, tool, last_alive: tick_start, elevated });
                     fresh.push(Fresh { pid: p.pid, cmdline: cmd });
                 }
             }
@@ -259,6 +285,8 @@ impl Watcher {
             let user = self.user_of_session(Some(session));
             *out.usage.entry((tool.to_string(), user)).or_default() += dt;
         }
+        let elevated = self.elevated_now(procs.keys().copied());
+        crate::admin::note_elevated(elevated);
 
         // Who asked for AI domains: the tree now holds the asking processes.
         if let Some(rx) = &self.dns_events {
@@ -276,6 +304,29 @@ impl Watcher {
         // 4. Forget processes that ended a while ago.
         self.tree.retain(|pid, n| procs.contains_key(pid) || n.last_alive.elapsed().as_secs() < KEEP_DEAD_SECS);
         self.first = false;
+    }
+
+    /// AI tool processes among `alive` that run elevated in a user session, by
+    /// (tool, user), with the first process name. Hosts (VS Code) are not AI tools.
+    fn elevated_now(&mut self, alive: impl Iterator<Item = u32>) -> BTreeMap<(String, Option<String>), String> {
+        let mut hits: Vec<(&'static str, Option<u32>, String)> = alive
+            .filter_map(|pid| self.tree.get(&pid))
+            .filter(|n| n.elevated == Some(true))
+            .filter_map(|n| n.tool.filter(|t| catalog::tool(t).is_some_and(|x| x.category != "host")).map(|t| (t, n.session, n.name.clone())))
+            .collect();
+        hits.sort();
+        let mut out = BTreeMap::new();
+        for (tool, session, name) in hits {
+            let user = self.user_of_session(session);
+            out.entry((tool.to_string(), user)).or_insert(name);
+        }
+        out
+    }
+
+    /// Whether a recorded command ran elevated: its own token, or, when it has
+    /// already ended, the token of the AI tool it descends from.
+    fn command_elevated(&self, pid: u32, agent_pid: Option<u32>) -> bool {
+        (self.elevation)(pid).or_else(|| agent_pid.and_then(|a| self.tree.get(&a)).and_then(|n| n.elevated)) == Some(true)
     }
 
     /// A DNS query from this process is the tool's own traffic, not web use:
@@ -314,7 +365,7 @@ impl Watcher {
             let cmd = f.cmdline.clone().or_else(|| win::command_line(f.pid)).unwrap_or_default();
             if let Some(title) = dangerous_flags(&cmd) {
                 let user = self.user_of_session(session);
-                self.emit(out, Activity {
+                let mut a = Activity {
                     ts: now(),
                     user,
                     agent: tool.into(),
@@ -324,7 +375,11 @@ impl Watcher {
                     tags: vec!["dangerous-mode".into()],
                     severity: Severity::High,
                     count: 1,
-                });
+                };
+                if self.command_elevated(f.pid, Some(f.pid)) {
+                    a.tags.push(ELEVATED_TAG.into());
+                }
+                self.emit(out, a);
             }
         }
         if self.first || NOISE.contains(&name.as_str()) {
@@ -355,9 +410,13 @@ impl Watcher {
         }
         chain.reverse();
         let cmd = f.cmdline.or_else(|| win::command_line(f.pid)).unwrap_or_default();
-        let (tags, severity) = tag_command(&name, &cmd);
+        let (mut tags, severity) = tag_command(&name, &cmd);
         if severity < Severity::Medium && (watch == Watch::Risky || (severity == Severity::Info && !via_shell)) {
             return;
+        }
+        // `cursor` is the AI tool the loop above stopped at.
+        if self.command_elevated(f.pid, Some(cursor)) {
+            tags.push(ELEVATED_TAG.into());
         }
         let user = self.user_of_session(session);
         self.emit(out, Activity {
@@ -390,9 +449,71 @@ mod tests {
     fn watcher(procs: &[(u32, u32, &str, Option<&'static str>)]) -> Watcher {
         let mut tree = HashMap::new();
         for &(pid, ppid, name, tool) in procs {
-            tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now() });
+            tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now(), elevated: None });
         }
-        Watcher { tree, users: HashMap::new(), users_at: None, events: None, _etw: None, dns_events: None, _dns: None, first: false, verbose: false }
+        Watcher {
+            tree,
+            users: HashMap::new(),
+            users_at: None,
+            events: None,
+            _etw: None,
+            dns_events: None,
+            _dns: None,
+            first: false,
+            verbose: false,
+            elevation: |_| None,
+        }
+    }
+
+    #[test]
+    fn commands_of_an_elevated_agent_are_tagged_and_the_agent_is_noted() {
+        // Synthetic tokens: pids 100-199 are elevated, 3 is not, the rest cannot be opened.
+        fn tokens(pid: u32) -> Option<bool> {
+            match pid {
+                100..=199 => Some(true),
+                3 => Some(false),
+                _ => None,
+            }
+        }
+        let mut w = watcher(&[
+            (100, 0, "claude.exe", Some("claude-code")),
+            (101, 100, "pwsh.exe", None),
+            (102, 101, "arp.exe", None),
+            (1, 0, "codex.exe", Some("codex-cli")),
+            (2, 1, "pwsh.exe", None),
+            (3, 2, "arp.exe", None),
+            (4, 2, "nmap.exe", None),
+            (150, 0, "code.exe", Some("vscode")),
+        ]);
+        w.elevation = tokens;
+        for (pid, elevated) in [(100, Some(true)), (1, Some(false)), (150, Some(true))] {
+            w.tree.get_mut(&pid).unwrap().elevated = elevated;
+        }
+        let tags = |w: &mut Watcher, pid: u32, cmd: &str| record(w, pid, cmd).first().map(|a| a.tags.clone()).unwrap_or_default();
+        // The command's own token is elevated.
+        assert!(tags(&mut w, 102, "arp -a").contains(&ELEVATED_TAG.to_string()));
+        // Not elevated, also when the agent's token is unknown.
+        assert!(!tags(&mut w, 3, "arp -a").contains(&ELEVATED_TAG.to_string()));
+        // The command already ended: the agent's token decides (codex.exe is not elevated).
+        let nmap = tags(&mut w, 4, "nmap -sn 10.0.0.0/24");
+        assert!(nmap.contains(&"network-scan".to_string()) && !nmap.contains(&ELEVATED_TAG.to_string()), "{nmap:?}");
+        w.tree.get_mut(&1).unwrap().elevated = Some(true);
+        assert!(tags(&mut w, 4, "nmap -sn 10.0.0.0/24").contains(&ELEVATED_TAG.to_string()));
+        // The agent itself started elevated in "no questions asked" mode.
+        let danger = record(&mut w, 100, "claude --dangerously-skip-permissions");
+        assert_eq!(danger[0].tags, vec!["dangerous-mode".to_string(), ELEVATED_TAG.to_string()]);
+
+        // The note for the finding: AI tools only (VS Code is a host), by tool and user.
+        let noted = w.elevated_now([100, 101, 102, 1, 2, 150].into_iter());
+        let tools: Vec<(&str, &str)> = noted.iter().map(|((t, _), p)| (t.as_str(), p.as_str())).collect();
+        assert_eq!(tools, vec![("claude-code", "claude.exe"), ("codex-cli", "codex.exe")]);
+        // Processes that ended are not running now.
+        assert!(w.elevated_now([101, 102].into_iter()).is_empty());
+        // Only AI tools in a user session are probed; plain processes are probed
+        // only when one of their commands is recorded.
+        assert_eq!(w.probe(100, Some("claude-code"), Some(1)), Some(true));
+        assert_eq!(w.probe(100, Some("claude-code"), Some(0)), None);
+        assert_eq!(w.probe(101, None, Some(1)), None);
     }
 
     fn cmd(i: usize, severity: Severity) -> Activity {

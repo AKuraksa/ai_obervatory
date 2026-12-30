@@ -36,6 +36,11 @@ const fn control(key: &'static str, title: &'static str, why: &'static str, fix:
     Advice { key, title, why, fix, example, control: true }
 }
 
+/// Finding codes in `FINDINGS` that the server creates from facts in the
+/// report, not the agent. The severity of these depends on server policy.
+/// `user.local-admin`: a session with `local_admin == Some(true)` (WP-30).
+pub static SERVER_FINDINGS: &[&str] = &["user.local-admin"];
+
 pub fn finding(code: &str) -> Option<&'static Advice> {
     FINDINGS.iter().find(|a| a.key == code)
 }
@@ -580,6 +585,53 @@ reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v GeminiActOnWebSettings /t REG_
   ]
 }"#,
     ),
+    // ------------------------------------------------------------ administrator rights (WP-30)
+    risk(
+        "user.local-admin",
+        "Uživatel má práva místního správce",
+        "Přihlášený uživatel je členem místní skupiny Administrators, přímo nebo přes skupinu, ve které je (uvedeno u nálezu). \
+         Může odstranit firemní politiky v `HKLM`, na kterých stojí nálezy „zmírněno politikou“, zastavit nebo odinstalovat agenta a vypnout ochranu stanice. \
+         AI agent pod tímto účtem, kterého podvržený pokyn přiměje k povýšení, poškodí celý počítač, ne jen profil uživatele.",
+        "Odeberte účet nebo skupinu, přes kterou právo má, z místní skupiny Administrators. Centrálně to určete v GPO: Konfigurace počítače → Předvolby → \
+         Nastavení ovládacího panelu → Místní uživatelé a skupiny (skupina Administrators, akce Aktualizovat, odebrat všechny členy a přidat jen schválené skupiny) \
+         nebo Skupiny s omezeným přístupem (Restricted Groups). Heslo vestavěného účtu Administrator spravujte přes Windows LAPS, ať není na všech stanicích stejné. \
+         Kdo správu potřebuje, má mít samostatný účet pro správu, ne práva u běžného účtu. Schválenou výjimku zapište v Nastavení nástěnky.",
+        r#"# Členové skupiny (název skupiny závisí na jazyce Windows, SID je všude stejný)
+Get-LocalGroupMember -SID S-1-5-32-544
+# Odebrání účtu ze skupiny
+Remove-LocalGroupMember -SID S-1-5-32-544 -Member "FIRMA\jnovak""#,
+    ),
+    risk(
+        "agent.elevated",
+        "AI nástroj běží s právy správce",
+        "Proces AI nástroje běží povýšeně, s plnými právy správce. Vše, co agent spustí, ta práva dědí: může měnit systémové soubory, služby, firewall \
+         a politiky v `HKLM`, zastavit agenta a zasahovat do ostatních profilů. Podvržený pokyn (prompt injection) pak neohrozí jen profil uživatele, ale celou stanici.",
+        "Zjistěte s uživatelem, proč nástroj běží jako správce (často terminál otevřený přes „Spustit jako správce“, ve kterém pak běží CLI agent). \
+         AI nástroje spouštějte bez povýšení. Uživatelům, kteří správu nepotřebují, odeberte místní práva správce, u ostatních nechte UAC s dotazem. \
+         Příkazy agenta spuštěné povýšeně mají na nástěnce štítek „elevated“.",
+        "",
+    ),
+    risk(
+        "uac.disabled",
+        "UAC je vypnuté",
+        "Hodnota `EnableLUA` je 0, takže řízení uživatelských účtů (UAC) je vypnuté. \
+         Každý program spuštěný účtem správce, včetně AI agentů a všeho, co spustí, běží rovnou s plnými právy bez jakéhokoli dotazu. \
+         Týká se to všech účtů s právy správce na stanici.",
+        "Zapněte UAC přes GPO: Konfigurace počítače → Zásady → Nastavení systému Windows → Nastavení zabezpečení → Místní zásady → Možnosti zabezpečení, \
+         „Řízení uživatelských účtů: Spouštět všechny správce v režimu schválení správcem“ (User Account Control: Run all administrators in Admin Approval Mode) = Povoleno. \
+         Změna se projeví po restartu stanice.",
+        r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLUA /t REG_DWORD /d 1 /f"#,
+    ),
+    risk(
+        "uac.no-prompt",
+        "Povýšení na správce bez dotazu",
+        "Hodnota `ConsentPromptBehaviorAdmin` je 0: UAC je zapnuté, ale správce se při povýšení na nic neptá. \
+         Program spuštěný účtem správce, třeba AI agent nebo skript, který agent spustí, si plná práva vezme sám a uživatel o tom neví.",
+        "Nastavte přes GPO v Možnostech zabezpečení „Řízení uživatelských účtů: Chování výzvy ke zvýšení oprávnění pro správce v režimu schválení správcem“ \
+         (User Account Control: Behavior of the elevation prompt for administrators in Admin Approval Mode) na výzvu k souhlasu na zabezpečené ploše (2) \
+         nebo na výchozí hodnotu, výzvu k souhlasu pro programy mimo Windows (5).",
+        r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 5 /f"#,
+    ),
     // ------------------------------------------------------------ local models
     risk(
         "ollama.lan-exposed",
@@ -713,6 +765,14 @@ pub static COMMAND_TAGS: &[Advice] = &[
         "Agent zjišťoval informace o systému, účtu nebo síťovém nastavení (`whoami`, `systeminfo`, `ipconfig`, `netstat`, `tasklist`). \
          Samo o sobě to je nízké riziko a agenti to dělají běžně, ale je to i první krok průzkumu po ovládnutí stroje.",
         "Obvykle není co napravit. Pozornost si zaslouží jen v kombinaci s dalšími štítky (průzkum sítě nebo AD, práce s přihlašovacími údaji) v krátkém čase.",
+        "",
+    ),
+    risk(
+        "elevated",
+        "Spuštěno s právy správce",
+        "Příkaz běžel povýšeně, s plnými právy správce. Mohl tedy měnit systém, služby a politiky celé stanice, ne jen soubory uživatele.",
+        "Zjistěte, proč AI nástroj běží jako správce (nález „AI nástroj běží s právy správce“), a spouštějte ho bez povýšení. \
+         Uživatelům, kteří správu nepotřebují, odeberte místní práva správce.",
         "",
     ),
     risk(

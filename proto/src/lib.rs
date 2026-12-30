@@ -119,7 +119,15 @@ pub struct Report {
     /// itself, so it serves inventory (the same binary everywhere), not proof.
     /// Empty when the file could not be read and from older agents.
     pub agent_sha256: String,
+    /// Members of the local Administrators group (S-1-5-32-544): accounts and
+    /// groups as "DOMAIN\name", the SID when a name cannot be resolved. Sorted,
+    /// at most `MAX_LOCAL_ADMINS`. Empty when the group could not be read and
+    /// from older agents.
+    pub local_admins: Vec<String>,
 }
+
+/// Upper bound of `Report.local_admins` (and of `Session.admin_via`).
+pub const MAX_LOCAL_ADMINS: usize = 200;
 
 /// Values of `Report.state` (WP-25).
 ///
@@ -244,6 +252,17 @@ pub struct Session {
     pub user: String,
     /// "active", "disconnected" or other WTS state.
     pub state: String,
+    /// Whether the signed-in user has local administrator rights: the
+    /// Administrators SID is among the groups of the session's logon token,
+    /// also as deny-only in the filtered token under UAC (the user can elevate).
+    /// Group changes take effect at the next sign-in, as in Windows itself.
+    /// None when it could not be determined and from older agents.
+    pub local_admin: Option<bool>,
+    /// Members of the local Administrators group through which the user has
+    /// the right: the account itself and/or groups it belongs to, as in
+    /// `Report.local_admins`. Empty when `local_admin` is not `Some(true)`, or
+    /// when the right comes from a membership that is no longer in the group.
+    pub admin_via: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -426,6 +445,7 @@ pub static TOOL_NAMES: &[(&str, &str)] = &[
     ("ext-kilo", "Kilo Code"),
     ("ext-codex", "OpenAI Codex (rozšíření)"),
     ("ext-claude-code", "Claude Code (rozšíření)"),
+    ("windows", "Windows"),
 ];
 
 pub fn tool_name(id: &str) -> &str {
@@ -531,6 +551,56 @@ mod tests {
         }
         let older: OlderReport = serde_json::from_str(&json).unwrap();
         assert_eq!(older.hostname, "LAB01");
+    }
+
+    #[test]
+    fn admin_rights_are_optional() {
+        // A report from before WP-30: sessions without the admin fields.
+        let old: Report = serde_json::from_str(
+            r#"{"protocol":1,"hostname":"LAB01","sessions":[{"user":"FIRMA\\jan","state":"active"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.sessions[0].local_admin, None);
+        assert!(old.sessions[0].admin_via.is_empty() && old.local_admins.is_empty());
+        // The new fields round-trip; `null` is "not determined", false is a plain user.
+        let r = Report {
+            hostname: "LAB01".into(),
+            sessions: vec![
+                Session { user: "FIRMA\\jan".into(), state: "active".into(), local_admin: Some(true), admin_via: vec!["FIRMA\\IT-Admins".into()] },
+                Session { user: "FIRMA\\eva".into(), state: "disconnected".into(), local_admin: Some(false), admin_via: vec![] },
+                Session { user: "FIRMA\\host".into(), state: "active".into(), local_admin: None, admin_via: vec![] },
+            ],
+            local_admins: vec!["FIRMA\\Domain Admins".into(), "FIRMA\\IT-Admins".into(), "LAB01\\Administrator".into(), "S-1-5-21-1-2-3-1105".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        let back: Report = serde_json::from_str(&json).unwrap();
+        let admin: Vec<Option<bool>> = back.sessions.iter().map(|s| s.local_admin).collect();
+        assert_eq!(admin, vec![Some(true), Some(false), None]);
+        assert_eq!(back.sessions[0].admin_via, vec!["FIRMA\\IT-Admins".to_string()]);
+        assert_eq!(back.local_admins, r.local_admins);
+        let explicit_null: Session = serde_json::from_str(r#"{"user":"x","local_admin":null}"#).unwrap();
+        assert_eq!(explicit_null.local_admin, None);
+        // A server from before WP-30 reads the same sessions and ignores the rest.
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        #[allow(dead_code)]
+        struct OlderSession {
+            user: String,
+            state: String,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        #[allow(dead_code)]
+        struct OlderReport {
+            hostname: String,
+            sessions: Vec<OlderSession>,
+        }
+        let older: OlderReport = serde_json::from_str(&json).unwrap();
+        assert_eq!((older.sessions.len(), older.sessions[0].user.as_str()), (3, "FIRMA\\jan"));
+        // No new severity level: the findings WP-30 adds use the existing ones.
+        assert_eq!(Severity::from_rank(Severity::High.rank() + 1), Severity::High);
+        assert_eq!(tool_name("windows"), "Windows");
     }
 
     #[test]

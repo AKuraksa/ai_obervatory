@@ -4,6 +4,7 @@
 //! accepts commands or configuration from it.
 
 mod adctx;
+mod admin;
 #[cfg(test)]
 mod advice_check;
 mod browser;
@@ -34,7 +35,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use proto::{Activity, Report, Session, Usage, WebHit, PROTOCOL};
+use proto::{Activity, Report, Usage, WebHit, PROTOCOL};
 
 use config::Config;
 use procwatch::{Collected, Dropped, Watcher};
@@ -95,8 +96,11 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     let ad = adctx::read();
     phases.mark("OU z GPO");
     let (hostname, domain, os) = (win::hostname(), win::dns_domain(), win::os_version());
-    let sessions = win::sessions().into_iter().map(|s| Session { user: s.user, state: s.state }).collect();
-    phases.mark("stanice a relace");
+    phases.mark("stanice");
+    let rights = admin::scan(&win::sessions());
+    findings.extend(rights.findings);
+    errors.extend(rights.errors);
+    phases.mark("relace a práva správce");
     if phases.start.elapsed() >= SLOW_SCAN {
         log!("pomalý sken: {}", phases.summary());
     }
@@ -108,7 +112,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         os,
         generated_at: now(),
         period_seconds: period,
-        sessions,
+        sessions: rights.sessions,
         profiles: profiles.iter().map(|p| p.user.clone()).collect(),
         installs,
         findings,
@@ -126,6 +130,7 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         interval_s: 0,
         boot_time: win::boot_time(),
         agent_sha256: agent_sha256().to_string(),
+        local_admins: rights.local_admins,
     }
 }
 
@@ -1037,6 +1042,16 @@ fn verdict_line(problems: &[&str], warnings: &[&str]) -> String {
     s
 }
 
+/// "FIRMA\jan (správce přes FIRMA\IT-Admins)" for the scan summary.
+fn session_text(s: &proto::Session) -> String {
+    match s.local_admin {
+        Some(true) if s.admin_via.is_empty() => format!("{} (správce)", s.user),
+        Some(true) => format!("{} (správce přes {})", s.user, s.admin_via.join(", ")),
+        Some(false) => format!("{} (bez práv správce)", s.user),
+        None => format!("{} (práva nezjištěna)", s.user),
+    }
+}
+
 /// Human-readable summary of a report for `ao-agent scan`.
 fn scan_text(r: &Report) -> String {
     use std::fmt::Write;
@@ -1060,8 +1075,9 @@ fn scan_text(r: &Report) -> String {
             let _ = writeln!(o, "      {}", u.dn);
         }
     }
-    let users: Vec<&str> = r.sessions.iter().map(|s| s.user.as_str()).collect();
+    let users: Vec<String> = r.sessions.iter().map(session_text).collect();
     let _ = writeln!(o, "  přihlášení:   {}", if users.is_empty() { "-".into() } else { users.join(", ") });
+    let _ = writeln!(o, "  správci:      {}", if r.local_admins.is_empty() { "-".into() } else { r.local_admins.join(", ") });
     let _ = writeln!(o, "  nástroje:     {}", r.installs.len());
     for i in &r.installs {
         let who = i.user.as_deref().unwrap_or("celá stanice");
@@ -1245,6 +1261,30 @@ mod scan_text_tests {
         let t = scan_text(&Report { hostname: "HOME".into(), ..Default::default() });
         assert!(t.contains("mimo doménu nebo bez GPO"), "{t}");
         assert!(t.contains("OU uživatelů: -"), "{t}");
+        assert!(t.contains("správci:      -"), "{t}");
+    }
+
+    #[test]
+    fn shows_admin_rights_of_sessions() {
+        let s = |user: &str, admin: Option<bool>, via: &[&str]| proto::Session {
+            user: user.into(),
+            state: "active".into(),
+            local_admin: admin,
+            admin_via: via.iter().map(|v| v.to_string()).collect(),
+        };
+        let r = Report {
+            sessions: vec![
+                s("FIRMA\\jan", Some(true), &["FIRMA\\IT-Admins"]),
+                s("FIRMA\\eva", Some(false), &[]),
+                s("FIRMA\\host", None, &[]),
+                s("LAB01\\servis", Some(true), &[]),
+            ],
+            local_admins: vec!["FIRMA\\IT-Admins".into(), "LAB01\\Administrator".into()],
+            ..Default::default()
+        };
+        let t = scan_text(&r);
+        assert!(t.contains("FIRMA\\jan (správce přes FIRMA\\IT-Admins), FIRMA\\eva (bez práv správce), FIRMA\\host (práva nezjištěna), LAB01\\servis (správce)"), "{t}");
+        assert!(t.contains("správci:      FIRMA\\IT-Admins, LAB01\\Administrator"), "{t}");
     }
 
     #[test]

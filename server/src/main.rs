@@ -645,7 +645,7 @@ mod tests {
             domain: "lab.example".into(),
             os: "Windows 11".into(),
             generated_at: now(),
-            sessions: vec![Session { user: "LAB\\alice".into(), state: "active".into() }],
+            sessions: vec![Session { user: "LAB\\alice".into(), state: "active".into(), ..Default::default() }],
             profiles: vec!["LAB\\alice".into()],
             installs: vec![Install { tool: "claude-code".into(), name: "Claude Code".into(), category: "cli".into(), user: Some("LAB\\alice".into()), sessions_7d: Some(4), ..Default::default() }],
             findings: if findings {

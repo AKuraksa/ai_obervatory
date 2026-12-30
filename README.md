@@ -40,6 +40,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 | Stav stanice | start a zastavení agenta, vypnutí a probuzení Windows | „Vypnuto od 18:02“, „Agent zastaven“ |
 | Kdo | přihlášení uživatelé (relace), vlastník profilu | `FIRMA\novak` na `PC-UCETNI-03` |
 | Oddělení (OU) | stav skupinových politik v registru stanice, bez dotazů do AD | stanice `Firma/Praha/IT`, uživatel `Firma/Účetnictví` |
+| **Práva správce** | token přihlášeného uživatele (i filtrovaný s UAC), členové místní skupiny Administrators, povýšení procesů AI nástrojů, nastavení UAC | `FIRMA\novak` je správce přes `FIRMA\IT-Admins`, Claude Code běží s právy správce |
 
 ### Riziková nastavení, která agent hlásí
 
@@ -50,6 +51,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **MCP servery:** štítky *shell, network-scan, remote, filesystem(-broad), database, directory, infra, email, browser* a automatické schvalování nástrojů (Cline, Roo…).
 - **Ollama** otevřená do sítě (`OLLAMA_HOST=0.0.0.0`).
 - **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
+- **Práva správce:** AI nástroj běžící povýšeně (příkazy takového agenta mají štítek *elevated*), vypnuté UAC (`EnableLUA=0`), povýšení bez dotazu (`ConsentPromptBehaviorAdmin=0`). Že je uživatel správce, agent jen hlásí, nález a jeho závažnost určuje server.
 - **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované příkazy PowerShellu, stahování.
 
 U editorů (VS Code, Cursor) se ukládají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládají všechny příkazy spuštěné přes shell agenta. Pomocné procesy aplikací (runtime, MCP servery, kontroly verzí) se ukládají jen tehdy, když jsou rizikové.
@@ -478,6 +480,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Podpis a `-RequireSignature` / `-SignerThumbprint` | podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. `signtool`, `osslsigncode`, časové razítko a certifikát důvěryhodné CA neověřeny |
 | SBOM | všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem |
 | SHA-256 programu v `ao-agent status`, hlášení a nástěnce | Ruční `status` na vývojové stanici. Testy výpočtu v agentovi, migrace, detailu stanice a filtru přes HTTP včetně výměny souboru se stejnou verzí. Ve VM neověřeno. |
+| Práva správce v agentovi | rozhodnutí podle syntetických tokenů (i deny-only s UAC) a členů skupiny, limit 200, nálezy UAC, štítek *elevated*, staré JSON. Ruční `scan` na vývojové stanici (správce přes doménovou skupinu, s UAC). Token relace pod SYSTEM, povýšený proces a vypnuté UAC ve VM neověřeny, nástěnka údaje zatím neukazuje |
 | Reprodukovatelné sestavení ve Windows | dvě sestavení jednoho commitu v různých složkách dala shodných všech 7 souborů. Na jiném počítači a pod jiným účtem neověřeno |
 
 ### Zatím neověřeno

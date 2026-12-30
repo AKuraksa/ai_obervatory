@@ -132,6 +132,8 @@ pub fn session_user(session: u32) -> Option<String> {
 }
 
 pub struct SessionInfo {
+    /// WTS session id.
+    pub id: u32,
     pub user: String,
     pub state: String,
 }
@@ -153,7 +155,7 @@ pub fn sessions() -> Vec<SessionInfo> {
                 WTSDisconnected => "disconnected",
                 _ => "other",
             };
-            out.push(SessionInfo { user, state: state.into() });
+            out.push(SessionInfo { id: s.SessionId, user, state: state.into() });
         }
     }
     unsafe { WTSFreeMemory(info as _) };
