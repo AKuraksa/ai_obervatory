@@ -100,6 +100,86 @@ pub fn uac_findings(enable_lua: Option<u32>, consent_admin: Option<u32>) -> Vec<
     Vec::new()
 }
 
+// ---------------------------------------------------------------- domain admins on a station
+
+/// Relative ids of the forest's most privileged groups: Domain Admins,
+/// Schema Admins, Enterprise Admins.
+const PRIVILEGED_RIDS: [(u32, &str); 3] = [(512, "Domain Admins"), (518, "Schema Admins"), (519, "Enterprise Admins")];
+
+/// Group SIDs of a token that are Domain, Schema or Enterprise Admins of any
+/// domain: `S-1-5-21-a-b-c-<rid>` (a domain SID has three sub-authorities;
+/// local accounts have no such groups). No LDAP: the RID says it.
+pub fn privileged_domain_groups(groups: &[String]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for g in groups {
+        let Some(rest) = g.to_ascii_uppercase().strip_prefix("S-1-5-21-").map(str::to_string) else { continue };
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(rid) = parts[3].parse::<u32>() else { continue };
+        if let Some(&(_, label)) = PRIVILEGED_RIDS.iter().find(|(r, _)| *r == rid) {
+            out.push((g.clone(), label));
+        }
+    }
+    out
+}
+
+/// Finding for a session whose token holds a privileged domain group.
+/// `groups` are (SID, well-known label); `names` resolve SIDs to "DOMAIN\group";
+/// `ai_tools` are display names of AI tools running in the session.
+pub fn domain_admin_finding(
+    user: &str,
+    state: &str,
+    groups: &[(String, &'static str)],
+    names: &HashMap<String, String>,
+    ai_tools: &[String],
+    on_domain_controller: bool,
+) -> Option<Finding> {
+    if groups.is_empty() || on_domain_controller {
+        return None;
+    }
+    let mut listed: Vec<String> = groups.iter().map(|(sid, label)| names.get(sid).cloned().unwrap_or_else(|| format!("{label} ({sid})"))).collect();
+    listed.sort();
+    listed.dedup();
+    let session = match state {
+        "active" => "aktivní relace",
+        "disconnected" => "odpojená relace",
+        _ => "relace",
+    };
+    let mut detail = format!("{}; {session}", listed.join(", "));
+    if !ai_tools.is_empty() {
+        detail.push_str(&format!("; v relaci běží AI: {}", ai_tools.join(", ")));
+    }
+    Some(Finding {
+        tool: "windows".into(),
+        user: Some(user.into()),
+        severity: Severity::High,
+        code: "user.domain-admin-logon".into(),
+        title: "Na stanici je přihlášený správce domény".into(),
+        detail,
+        source: "token přihlášení relace".into(),
+        ..Default::default()
+    })
+}
+
+/// AI tools running in each user session, noted by the process watcher every tick.
+static RUNNING: Mutex<BTreeMap<u32, BTreeSet<&'static str>>> = Mutex::new(BTreeMap::new());
+
+pub fn note_running(by_session: BTreeMap<u32, BTreeSet<&'static str>>) {
+    if let Ok(mut r) = RUNNING.lock() {
+        *r = by_session;
+    }
+}
+
+fn running_in(session: u32) -> Vec<String> {
+    RUNNING
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&session).map(|t| t.iter().map(|id| proto::tool_name(id).to_string()).collect()))
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------- elevated AI processes
 
 /// AI tools seen running elevated, per (tool, user). The process watcher
@@ -173,7 +253,7 @@ pub struct Scan {
 
 /// Sessions with their rights, the members of Administrators, UAC and the
 /// elevated AI processes the watcher saw since the last scan.
-pub fn scan(sessions: &[win::SessionInfo]) -> Scan {
+pub fn scan(sessions_in: &[win::SessionInfo]) -> Scan {
     let mut errors = Vec::new();
     let members = match sys::admin_members() {
         Ok(m) => Some(m),
@@ -182,12 +262,14 @@ pub fn scan(sessions: &[win::SessionInfo]) -> Scan {
             None
         }
     };
-    let rights: Vec<Option<Rights>> = sessions
-        .iter()
-        .map(|s| sys::session_token(s).map(|t| rights(&t, members.as_deref().unwrap_or_default())))
-        .collect();
+    let tokens: Vec<Option<TokenFacts>> = sessions_in.iter().map(sys::session_token).collect();
+    let rights: Vec<Option<Rights>> =
+        tokens.iter().map(|t| t.as_ref().map(|t| rights(t, members.as_deref().unwrap_or_default()))).collect();
+    let privileged: Vec<Vec<(String, &'static str)>> =
+        tokens.iter().map(|t| t.as_ref().map(|t| privileged_domain_groups(&t.groups)).unwrap_or_default()).collect();
     let mut sids: Vec<String> = members.clone().unwrap_or_default();
     sids.extend(rights.iter().flatten().flat_map(|r| r.via.iter().cloned()));
+    sids.extend(privileged.iter().flatten().map(|(sid, _)| sid.clone()));
     sids.sort();
     sids.dedup();
     let names = crate::sidnames::accounts(&sids);
@@ -201,7 +283,7 @@ pub fn scan(sessions: &[win::SessionInfo]) -> Scan {
         }
         None => Vec::new(),
     };
-    let sessions = sessions
+    let sessions = sessions_in
         .iter()
         .zip(rights)
         .map(|(s, r)| Session {
@@ -213,6 +295,10 @@ pub fn scan(sessions: &[win::SessionInfo]) -> Scan {
         .collect();
     let (lua, consent) = sys::uac_values();
     let mut findings = uac_findings(lua, consent);
+    let dc = sys::is_domain_controller();
+    for (s, groups) in sessions_in.iter().zip(&privileged) {
+        findings.extend(domain_admin_finding(&s.user, &s.state, groups, &names, &running_in(s.id), dc));
+    }
     findings.extend(elevated_findings(take_elevated()));
     Scan { sessions, local_admins, findings, errors }
 }
@@ -388,6 +474,16 @@ mod sys {
         }
     }
 
+    /// `wProductType == VER_NT_DOMAIN_CONTROLLER` (2). GetVersionExW may report an
+    /// older version number to programs without a manifest, the product type is exact.
+    pub fn is_domain_controller() -> bool {
+        use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
+        let mut v: OSVERSIONINFOEXW = unsafe { std::mem::zeroed() };
+        v.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOEXW>() as u32;
+        let ok = unsafe { GetVersionExW((&mut v as *mut OSVERSIONINFOEXW).cast()) };
+        ok != 0 && v.wProductType == 2
+    }
+
     pub fn uac_values() -> (Option<u32>, Option<u32>) {
         let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
         match crate::watch::reg_open(&hklm, "HKLM", UAC_KEY, winreg::enums::KEY_READ) {
@@ -453,6 +549,54 @@ mod tests {
         let members: Vec<String> = many.clone();
         let t = TokenFacts { user: USER.into(), groups: std::iter::once(ADMINISTRATORS.to_string()).chain(many).collect() };
         assert_eq!(rights(&t, &members).via.len(), MAX_LOCAL_ADMINS);
+    }
+
+    #[test]
+    fn domain_admin_groups_in_the_token_are_reported_except_on_a_domain_controller() {
+        let other = "S-1-5-21-4000-5000-6000";
+        let groups = list(&[
+            "S-1-1-0",
+            ADMINISTRATORS,
+            "S-1-5-21-1000-2000-3000-513", // Domain Users
+            "S-1-5-21-1000-2000-3000-3101", // an ordinary domain group
+            DOMAIN_ADMINS,
+            "S-1-5-21-1000-2000-3000-518",
+            &format!("{other}-519"), // Enterprise Admins of the forest root domain
+            "S-1-5-21-1000-2000-3000-5120", // RID only ends in 512
+            "S-1-5-21-1000-2000-512", // too few sub-authorities: not a domain group
+            "S-1-5-32-512",
+        ]);
+        let found = privileged_domain_groups(&groups);
+        let labels: Vec<&str> = found.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, vec!["Domain Admins", "Schema Admins", "Enterprise Admins"]);
+        assert_eq!(found[2].0, format!("{other}-519"));
+        // Ordinary groups and local accounts give nothing.
+        let plain = list(&["S-1-1-0", "S-1-5-32-545", "S-1-5-21-1000-2000-3000-513", IT_ADMINS, LOCAL_ADMIN]);
+        assert!(privileged_domain_groups(&plain).is_empty());
+        assert!(domain_admin_finding("FIRMA\\eva", "active", &[], &HashMap::new(), &[], false).is_none());
+
+        let names: HashMap<String, String> = [(DOMAIN_ADMINS.to_string(), "FIRMA\\Domain Admins".to_string())].into();
+        let f = domain_admin_finding("FIRMA\\admin", "disconnected", &found, &names, &["Claude Code".into()], false).unwrap();
+        assert_eq!((f.code.as_str(), f.severity, f.user.as_deref()), ("user.domain-admin-logon", Severity::High, Some("FIRMA\\admin")));
+        assert_eq!(
+            f.detail,
+            format!("Enterprise Admins ({other}-519), FIRMA\\Domain Admins, Schema Admins (S-1-5-21-1000-2000-3000-518); odpojená relace; v relaci běží AI: Claude Code")
+        );
+        let active = domain_admin_finding("FIRMA\\admin", "active", &found[..1], &names, &[], false).unwrap();
+        assert_eq!(active.detail, "FIRMA\\Domain Admins; aktivní relace");
+        // A domain controller is where these accounts belong.
+        assert!(domain_admin_finding("FIRMA\\admin", "active", &found, &names, &[], true).is_none());
+        // The dev and test stations are not domain controllers.
+        assert!(!sys::is_domain_controller());
+    }
+
+    #[test]
+    fn running_ai_tools_are_known_per_session() {
+        note_running([(7, ["claude-code", "codex-cli"].into_iter().collect())].into());
+        assert_eq!(running_in(7), vec!["Claude Code".to_string(), "OpenAI Codex CLI".to_string()]);
+        assert!(running_in(8).is_empty());
+        note_running(BTreeMap::new());
+        assert!(running_in(7).is_empty());
     }
 
     #[test]

@@ -602,6 +602,22 @@ Get-LocalGroupMember -SID S-1-5-32-544
 Remove-LocalGroupMember -SID S-1-5-32-544 -Member "FIRMA\jnovak""#,
     ),
     risk(
+        "user.domain-admin-logon",
+        "Na stanici je přihlášený správce domény",
+        "V tokenu relace na běžné stanici je skupina Domain Admins, Schema Admins nebo Enterprise Admins, i u odpojené relace. \
+         Windows drží po dobu přihlášení v paměti stanice údaje účtu (hash hesla, lístky Kerberos), které útočník s právy správce stanice, \
+         nebo zmanipulovaný AI agent běžící povýšeně, přečte a použije k ovládnutí celé domény. \
+         Běží-li v té relaci AI nástroj, má k dispozici práva správce domény přímo.",
+        "Správu domény dělejte oddělenými účty jen z vyhrazených stanic pro správu (model vrstev, Tier 0), ne z běžného pracovního účtu ani na běžných stanicích. \
+         Účty správců domény přidejte do skupiny Protected Users, ať se jejich údaje na stanicích neukládají do mezipaměti. \
+         Na OU běžných stanic přes GPO zakažte těmto skupinám přihlášení: Konfigurace počítače → Zásady → Nastavení systému Windows → Nastavení zabezpečení → \
+         Místní zásady → Přiřazení uživatelských práv, „Odepřít místní přihlášení“ (Deny log on locally) a „Odepřít přihlášení prostřednictvím Vzdálené plochy“ \
+         (Deny log on through Remote Desktop Services) pro Domain Admins, Schema Admins a Enterprise Admins. Odpojenou relaci odhlaste (`logoff`).",
+        r#"# Odhlášení odpojené relace na stanici (číslo relace z quser)
+quser /server:PC01
+logoff 3 /server:PC01"#,
+    ),
+    risk(
         "agent.elevated",
         "AI nástroj běží s právy správce",
         "Proces AI nástroje běží povýšeně, s plnými právy správce. Vše, co agent spustí, ta práva dědí: může měnit systémové soubory, služby, firewall \

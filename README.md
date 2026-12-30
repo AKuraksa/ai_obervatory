@@ -51,7 +51,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **MCP servery:** štítky *shell, network-scan, remote, filesystem(-broad), database, directory, infra, email, browser* a automatické schvalování nástrojů (Cline, Roo…).
 - **Ollama** otevřená do sítě (`OLLAMA_HOST=0.0.0.0`).
 - **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
-- **Práva správce:** AI nástroj běžící povýšeně (příkazy takového agenta mají štítek *elevated*), vypnuté UAC (`EnableLUA=0`), povýšení bez dotazu (`ConsentPromptBehaviorAdmin=0`). Že je uživatel správce, agent jen hlásí, nález a jeho závažnost určuje server.
+- **Práva správce:** AI nástroj běžící povýšeně (příkazy takového agenta mají štítek *elevated*), vypnuté UAC (`EnableLUA=0`), povýšení bez dotazu (`ConsentPromptBehaviorAdmin=0`), přihlášený správce domény (Domain, Schema nebo Enterprise Admins v tokenu relace, i odpojené; na řadiči domény se nehlásí). Že je uživatel správce, agent jen hlásí, nález a jeho závažnost určuje server.
 - **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované příkazy PowerShellu, stahování.
 
 U editorů (VS Code, Cursor) se ukládají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládají všechny příkazy spuštěné přes shell agenta. Pomocné procesy aplikací (runtime, MCP servery, kontroly verzí) se ukládají jen tehdy, když jsou rizikové.
@@ -454,7 +454,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 261 testů prošlo (111 agent, 11 protokol, 133 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 263 testů prošlo (113 agent, 11 protokol, 133 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -489,7 +489,8 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | SBOM | všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem |
 | SHA-256 programu v `ao-agent status`, hlášení a nástěnce | Ruční `status` na vývojové stanici. Testy výpočtu v agentovi, migrace, detailu stanice a filtru přes HTTP včetně výměny souboru se stejnou verzí. Ve VM neověřeno. |
 | Admin práva na serveru | Migrace nad existující databází, neznámé relace, všechny tři režimy, výjimky a jejich vypršení, stav nálezu a lokální webhook. Ve VM neověřeno. |
-| Práva správce v agentovi | rozhodnutí podle syntetických tokenů (i deny-only s UAC) a členů skupiny, limit 200, nálezy UAC, štítek *elevated*, staré JSON. Ruční `scan` na vývojové stanici (správce přes doménovou skupinu, s UAC). Token relace pod SYSTEM, povýšený proces a vypnuté UAC ve VM neověřeny |
+| SHA-256 programu v `ao-agent status` a v hlášení | test a ruční `status` na vývojové stanici. Hlášení: test pole v protokolu a výpočtu v agentovi, ve VM neověřeno |
+| Práva správce v agentovi | rozhodnutí podle syntetických tokenů (i deny-only s UAC) a členů skupiny, limit 200, nálezy UAC, správce domény podle RID 512/518/519 (i z jiné domény, ne na řadiči), štítek *elevated*, staré JSON. Ruční `scan` na vývojové stanici (správce přes doménovou skupinu, s UAC). Token relace pod SYSTEM, povýšený proces a vypnuté UAC ve VM neověřeny |
 | Reprodukovatelné sestavení ve Windows | dvě sestavení jednoho commitu v různých složkách dala shodných všech 7 souborů. Na jiném počítači a pod jiným účtem neověřeno |
 
 ### Zatím neověřeno

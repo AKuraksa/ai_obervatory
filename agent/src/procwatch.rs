@@ -281,6 +281,11 @@ impl Watcher {
                 running.insert((tool, session));
             }
         }
+        let mut by_session: BTreeMap<u32, std::collections::BTreeSet<&'static str>> = BTreeMap::new();
+        for &(tool, session) in &running {
+            by_session.entry(session).or_default().insert(tool);
+        }
+        crate::admin::note_running(by_session);
         for (tool, session) in running {
             let user = self.user_of_session(Some(session));
             *out.usage.entry((tool.to_string(), user)).or_default() += dt;
