@@ -375,7 +375,7 @@ mod tests {
         let mut r:Report=serde_json::from_str(r#"{"hostname":"PC1","computer_ou":"Lab/West",
             "installs":[{"tool":"bext-grammarly","name":"Grammarly","category":"browser-extension"},
                         {"tool":"webapp-chatgpt","name":"ChatGPT","category":"web-app"}],
-            "findings":[{"tool":"bext-grammarly","code":"browser.ai-extension-all-sites","severity":"medium","title":"Čte všechny stránky","detail":"<all_urls>"},
+            "findings":[{"tool":"bext-grammarly","code":"browser.ai-extension-all-sites","severity":"high","title":"Čte všechny stránky","detail":"<all_urls>"},
                         {"tool":"chrome","code":"browser.doh-on"},{"tool":"edge","code":"browser.doh-auto"},
                         {"tool":"brave","code":"browser.doh-unmanaged"},{"tool":"firefox","code":"browser.doh-off"}]}"#).unwrap();
         db::ingest(&mut c, &r, "127.0.0.1", T).unwrap();
@@ -383,6 +383,19 @@ mod tests {
         assert!(tools.contains("AI rozšíření prohlížeče") && tools.contains("Webová aplikace"));
         let risks = web::findings(&c, &View::new(&c, &Query::new(), "/findings", T));
         assert!(risks.contains("Čte všechny stránky") && risks.contains("&lt;all_urls&gt;"));
+        let level = "SELECT severity FROM findings WHERE code='browser.ai-extension-all-sites' AND active=1";
+        assert_eq!(count(&c, level), 3);
+        for policy in ["ExtensionInstallForcelist", "ExtensionInstallBlocklist"] {
+            let extension = &mut r.findings[0];
+            extension.severity = proto::Severity::Info;
+            extension.raw_severity = Some(proto::Severity::High);
+            extension.mitigated_by = policy.into();
+            db::ingest(&mut c, &r, "127.0.0.1", T).unwrap();
+            assert_eq!(count(&c, level), 0);
+            let q = Query::from([("state".into(), "mitigated".into())]);
+            let mitigated = web::findings(&c, &View::new(&c, &q, "/findings", T));
+            assert!(mitigated.contains(policy) && mitigated.contains("Čte všechny stránky"));
+        }
         let page = coverage::page(&c, T, "Lab").unwrap();
         assert!(
             page.contains("Google Chrome")
