@@ -160,7 +160,19 @@ fn active(c: &Connection, host: &str) -> Result<BTreeMap<String, Grant>> {
     rows.collect()
 }
 
+/// A name the agent could not resolve within its time budget (it then sends
+/// the SID). The same member may be a name in one report and a SID in the
+/// next, typically in the first scan after boot before a domain controller
+/// answers, so such entries cannot prove that a membership was removed.
+fn unresolved(name: &str) -> bool {
+    name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("S-1-"))
+}
+
 // Notify on a transition, including default-high to forbidden-high, once per account.
+// `urgent` is for a violation observed in a report. A reassessment after a
+// settings change goes into the normal batch, so switching the policy to
+// "deny" does not send one immediate message per station.
+#[allow(clippy::too_many_arguments)]
 fn transition(
     c: &Connection,
     config: Option<&Config>,
@@ -169,12 +181,17 @@ fn transition(
     old: Option<(i64, bool)>,
     at: i64,
     alert: &mut Alert,
+    urgent: bool,
 ) -> Result<()> {
     let Some(config) = config else { return Ok(()) };
     if violation && !old.is_some_and(|(_, v)| v) {
-        let mut urgent = Alert::default();
-        urgent.record(config, f);
-        urgent.immediate(c, config, host, at)?;
+        if urgent {
+            let mut now = Alert::default();
+            now.record(config, f);
+            now.immediate(c, config, host, at)?;
+        } else {
+            alert.record(config, f);
+        }
     } else if f.severity == Severity::High && old.is_none_or(|(level, _)| level < 3) {
         alert.record(config, f);
     }
@@ -223,9 +240,11 @@ pub fn snapshot(
         return Ok(Vec::new());
     }
 
+    // A list with unresolved SIDs cannot be compared with stored names.
     let complete = inventory_reported
         && report.local_admins.len() <= proto::MAX_LOCAL_ADMINS
-        && !report.errors.iter().any(|e| e.contains("Administrators"));
+        && !report.errors.iter().any(|e| e.contains("Administrators"))
+        && !report.local_admins.iter().any(|m| unresolved(m));
     let members: BTreeSet<_> = report
         .local_admins
         .iter()
@@ -254,8 +273,9 @@ pub fn snapshot(
             previous: None,
         });
         grant.seen = at;
-        // An unsuccessful lookup is not proof of losing a group exception.
-        if !via.is_empty() {
+        // An unsuccessful lookup is not proof of losing a group exception, and
+        // SIDs instead of known names would miss an exception given to a group.
+        if !via.is_empty() && (grant.via.is_empty() || !via.iter().any(|n| unresolved(n))) {
             grant.via = via;
         }
     }
@@ -265,7 +285,7 @@ pub fn snapshot(
         if members.contains(&key) {
             grant.via.insert(grant.user.clone());
         }
-        if complete && !grant.via.is_empty() {
+        if complete && !grant.via.is_empty() && !grant.via.iter().any(|n| unresolved(n)) {
             grant
                 .via
                 .retain(|name| members.contains(&name.to_lowercase()));
@@ -282,6 +302,7 @@ pub fn snapshot(
             grant.previous,
             at,
             alert,
+            true,
         )?;
         out.push(Assessment {
             finding,
@@ -342,6 +363,7 @@ pub fn refresh(c: &Connection, at: i64, config: Option<&Config>) -> Result<()> {
                 grant.previous,
                 at,
                 &mut alert,
+                false,
             )?;
             c.execute("UPDATE findings SET severity=?3,title=?4,mitigated_by=?5,raw_severity=?6,admin_violation=?7
                 WHERE hostname=?1 AND user=?2 AND code='user.local-admin' AND detail='' AND active=1",

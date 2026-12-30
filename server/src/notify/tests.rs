@@ -447,6 +447,62 @@ async fn admin_group_exception_changes_once_while_logged_out() {
 }
 
 #[tokio::test]
+async fn unresolved_sids_neither_revoke_nor_break_a_group_exception() {
+    // The first scan after boot may send SIDs where names are not resolved yet.
+    let st=state(Some(configured(&[("AO_WEBHOOK_URL","http://127.0.0.1:8081/test")])));
+    st.db.lock().await.execute_batch(r"INSERT INTO settings VALUES ('AO_ADMIN_POLICY','deny',1,'admin'),
+        ('AO_ADMIN_EXCEPTIONS','LAB\IT',1,'admin')").unwrap();
+    for report in [
+        r#"{"hostname":"PC","local_admins":["LAB\\IT"],
+            "sessions":[{"user":"LAB\\Eva","local_admin":true,"admin_via":["LAB\\IT"]}]}"#,
+        r#"{"hostname":"PC","state":"shutdown"}"#,
+        r#"{"hostname":"PC","state":"start","local_admins":["S-1-5-21-1-2-3-1105"]}"#,
+        r#"{"hostname":"PC","local_admins":["S-1-5-21-1-2-3-1105"],
+            "sessions":[{"user":"LAB\\Eva","local_admin":true,"admin_via":["S-1-5-21-1-2-3-1105"]}]}"#,
+        r#"{"hostname":"PC","local_admins":["LAB\\IT"],"sessions":[]}"#,
+    ] {
+        receive(&st,report).await;
+        let c=st.db.lock().await;
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM findings WHERE code='user.local-admin' AND active=1
+            AND admin_violation=0 AND severity=0",[],|r|r.get::<_,i64>(0)).unwrap(),1,"{report}");
+    }
+    let c=st.db.lock().await;
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM finding_periods",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    drop(c);
+    // A confirmed removal with resolved names still closes the finding.
+    receive(&st,r#"{"hostname":"PC","local_admins":["LAB\\Ops"]}"#).await;
+    assert_eq!(st.db.lock().await.query_row("SELECT SUM(active) FROM findings WHERE code='user.local-admin'",
+        [],|r|r.get::<_,i64>(0)).unwrap(),0);
+}
+
+#[tokio::test]
+async fn switching_the_policy_to_deny_batches_instead_of_one_message_per_station() {
+    let st=state(Some(configured(&[("AO_WEBHOOK_URL","http://127.0.0.1:8081/test"),("AO_NOTIFY_BATCH","300")])));
+    st.db.lock().await.execute("INSERT INTO settings VALUES ('AO_ADMIN_POLICY','allow',1,'admin')",[]).unwrap();
+    for report in [
+        r#"{"hostname":"PC1","local_admins":["LAB\\Eva"],"sessions":[{"user":"LAB\\Eva","local_admin":true}]}"#,
+        r#"{"hostname":"PC2","local_admins":["LAB\\Jan"],"sessions":[{"user":"LAB\\Jan","local_admin":true}]}"#,
+        r#"{"hostname":"PC3","local_admins":["LAB\\Ida"],"sessions":[{"user":"LAB\\Ida","local_admin":true}]}"#,
+    ] {
+        receive(&st,report).await;
+    }
+    assert_eq!(queued(&st).await,0);
+    let config=st.notifications.get();
+    let c=st.db.lock().await;
+    c.execute("UPDATE settings SET value='deny' WHERE key='AO_ADMIN_POLICY'",[]).unwrap();
+    crate::admin::refresh(&c,crate::now(),config.as_deref()).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM findings WHERE admin_violation=1",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    // One batched message for all three stations, nothing urgent.
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM webhook_queue",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM webhook_queue WHERE urgent=1",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    // A repeated reassessment adds nothing.
+    crate::admin::refresh(&c,crate::now(),config.as_deref()).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_events",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+}
+
+#[tokio::test]
 async fn forbidden_admin_overtakes_open_batch_once() {
     let (url,mut messages)=receiver(false).await;
     let st=state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","30")])));

@@ -136,7 +136,7 @@ Na stránce **Nastavení** (`/settings`, jen správce) se nastavuje přihlášen
 
 V **Nastavení → Admin práva** zvolte, jak server posoudí přihlášeného místního správce. **Povoleno** zobrazí informaci, **Výchozí** vysoké riziko a **Zakázáno** navíc označí porušení firemní politiky na Přehledu. Každé nové porušení dostane ve frontě vlastní zprávu bez čekání na souhrn. Platí nastavené kanály, omezení četnosti odesílání a pravidla pro ochranu údajů.
 
-Výjimky zapisujte po jedné na řádek, například `FIRMA\IT | Správa stanic | 2027-12-31`. Poznámku i datum lze vynechat. Rozhoduje jméno účtu nebo skupiny, přes kterou má uživatel právo, bez ohledu na velikost písmen. Výjimka platí včetně posledního dne podle času serveru. Ve všech režimech sníží nález `user.local-admin` na informaci. Změny se projeví po uložení, vypršení při první minutové kontrole nového dne nebo při startu. Zůstane uložený stav i poznámka správce. Povýšené procesy a nastavení UAC se hodnotí samostatně. V `server.env` mají přednost `AO_ADMIN_POLICY` (`allow`, `default`, `deny`) a `AO_ADMIN_EXCEPTIONS`.
+Výjimky zapisujte po jedné na řádek, například `FIRMA\IT | Správa stanic | 2027-12-31`. Poznámku i datum lze vynechat. Rozhoduje jméno účtu nebo skupiny, přes kterou má uživatel právo, bez ohledu na velikost písmen. Výjimka platí včetně posledního dne podle času serveru. Ve všech režimech sníží nález `user.local-admin` na informaci. Změny se projeví po uložení, vypršení při první minutové kontrole nového dne nebo při startu. Zůstane uložený stav i poznámka správce. Povýšené procesy a nastavení UAC se hodnotí samostatně. Když agent jméno člena skupiny nestihne přeložit (typicky první sken po startu, než odpoví řadič domény) a pošle místo něj SID, server podle takového seznamu práva neodebere a výjimku skupiny zachová. Přepnutí politiky na zakázáno pošle jedno sloučené upozornění, okamžitě se hlásí jen porušení nově zjištěné v hlášení stanice. V `server.env` mají přednost `AO_ADMIN_POLICY` (`allow`, `default`, `deny`) a `AO_ADMIN_EXCEPTIONS`.
 
 Po odhlášení nebo vypnutí stanice zůstává nález aktivní. Další přihlášení stejného správce na téže stanici nevyvolá nové upozornění. Server nález ukončí, když uživatel přestane mít práva správce, z úplného seznamu Administrators zmizí poslední známé přímé nebo skupinové členství nebo se uživatel 30 dní neobjeví v relacích stanice. Chybějící či neúplný seznam členů sám o sobě nález neukončí. Změny výjimek a politiky platí i během odhlášení. Pokud nově vznikne vysoké riziko nebo porušení politiky, server na ně upozorní jednou.
 
@@ -470,7 +470,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 297 testů prošlo (136 agent, 12 protokol, 143 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 299 testů prošlo (136 agent, 12 protokol, 145 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
