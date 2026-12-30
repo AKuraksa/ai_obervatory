@@ -18,6 +18,8 @@ id ai-observatory >/dev/null 2>&1 || useradd --system --user-group --home-dir /v
 install -d -o ai-observatory -g ai-observatory -m 750 /var/lib/ai-observatory
 install -d -m 750 -g ai-observatory /etc/ai-observatory
 config=/etc/ai-observatory/server.env
+existing=0
+if [[ -f "$config" || -f /var/lib/ai-observatory/ao.db ]]; then existing=1; fi
 command -v openssl >/dev/null || { echo "Nainstalujte balíček openssl." >&2; exit 1; }
 
 # Never source the administrator's environment file as root.
@@ -97,6 +99,13 @@ else
 fi
 
 install -m 755 "$here/ao-server" /usr/local/bin/ao-server.new
+if (( existing )); then
+    # Use the staged binary even on upgrades from versions without backup.
+    # Let systemd parse AO_DB exactly as for the service, including quoted paths.
+    systemd-run --quiet --wait --pipe --collect --property=User=ai-observatory \
+        --property=Group=ai-observatory --property=UMask=0077 --property="EnvironmentFile=$config" \
+        /usr/local/bin/ao-server.new backup-before-update
+fi
 mv -f /usr/local/bin/ao-server.new /usr/local/bin/ao-server
 # Agent build offered on the dashboard (/download/...); replaced on every update.
 if [[ -f "$here/agent/ao-agent.exe" ]]; then

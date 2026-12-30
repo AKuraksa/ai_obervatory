@@ -596,8 +596,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let hosts = online + shutdown + stopped + missing;
     let ai_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM installs WHERE category NOT IN ('model','host')");
     let ai_users = v.count(c, "SELECT COUNT(DISTINCT user) FROM installs WHERE user!='' AND category NOT IN ('model','host')");
-    let high = v.count(c, "SELECT COUNT(*) FROM findings WHERE state='new' AND control=0 AND severity=3");
-    let high_hosts = v.count(c, "SELECT COUNT(DISTINCT hostname) FROM findings WHERE state='new' AND control=0 AND severity=3");
+    let ([new, accepted, reduced], high_hosts) = v.high_risks(c).unwrap_or_default();
     let mitigated = v.count(c, "SELECT COUNT(*) FROM finding_rows WHERE state='mitigated' AND control=0 AND last_seen>=?1");
     let cmds = v.count(c, "SELECT COALESCE(SUM(count),0) FROM activity WHERE severity=3");
 
@@ -616,14 +615,14 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let all = v.base(0);
     let filters = v.current_filters();
     let high_label = if high_hosts == 1 { "Vysoká rizika na 1 stanici".into() } else { format!("Vysoká rizika na {high_hosts} stanicích") };
-    for (value, label, url, alert) in [
-        (high, high_label, format!("/findings{high_filters}&amp;state=new"), high > 0),
-        (cmds, "Vysoce rizikové příkazy".into(), format!("/activity{high_filters}"), cmds > 0),
-        (mitigated, "Rizika zmírněná politikou".into(), format!("/findings{all}&amp;state=mitigated"), false),
-    ] {
-        let cls = if alert { "high" } else { "" };
-        let _ = write!(b, r#"<a class="{cls}" href="{url}"><div class="v">{value}</div><div class="l">{label}</div></a>"#);
-    }
+    let alert = if new > 0 { "high" } else { "" };
+    let command_alert = if cmds > 0 { "high" } else { "" };
+    let _ = write!(b, r#"<div class="availability {alert}">
+        <a class="v" href="/findings{high_filters}&amp;state=active">{high_label}</a>
+        <div class="l"><a href="/findings{high_filters}&amp;state=new">Nová {new}</a> ·
+        <a href="/findings{high_filters}&amp;state=accepted_active">Přijatá {accepted}</a> ·
+        <a href="/findings{high_filters}&amp;state=mitigated">Zmírněná {reduced}</a></div></div>
+        <a class="{command_alert}" href="/activity{high_filters}"><div class="v">{cmds}</div><div class="l">Vysoce rizikové příkazy</div></a>"#);
     let _ = write!(b, r#"<div class="availability"><a class="v" href="/hosts{all}&amp;state=online">Online {online} / {hosts}</a>
         <div class="l"><a href="/hosts{all}&amp;state=shutdown">Vypnuto {shutdown}</a> ·
         <a href="/hosts{all}&amp;state=stop">Agent zastaven {stopped}</a> ·
@@ -640,7 +639,8 @@ pub fn overview(c: &Connection, v: &View) -> String {
     b.push_str(&activity_table(c, v));
     b.push_str("</div></div>");
     let (short, link) = v.short_risks(c);
-    let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong></p>"#);
+    let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong>
+        &nbsp; <a href="/findings{all}&amp;state=mitigated">Zmírněná politikou (všechny závažnosti)</a> · <strong>{mitigated}</strong></p>"#);
     b.push_str(&browser_overview(c, v, &filters));
 
     // Tools by reach and time.
@@ -833,10 +833,12 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             esc(&os), esc(&ip));
         Ok(())
     });
-    let export = r#"<details class="exports"><summary>Export všech dat do CSV</summary><div class="actions">
-        <a href="/export/hosts.csv">Stanice</a><a href="/export/users.csv">OU uživatelů</a><a href="/export/installs.csv">Inventář</a>
-        <a href="/export/findings.csv">Rizika</a><a href="/export/activity.csv">Příkazy</a>
-        <a href="/export/usage.csv">Doba běhu</a></div></details>"#;
+    let query = v.csv_query();
+    let scope = if query.is_empty() { "všech dat" } else { "podle filtrů stanic" };
+    let export = format!(r#"<details class="exports"><summary>Export {scope} do CSV</summary><div class="actions">
+        <a href="/export/hosts.csv{query}">Stanice</a><a href="/export/users.csv{query}">OU uživatelů</a><a href="/export/installs.csv{query}">Inventář</a>
+        <a href="/export/findings.csv{query}">Rizika</a><a href="/export/activity.csv{query}">Příkazy</a>
+        <a href="/export/usage.csv{query}">Doba běhu</a></div></details>"#);
     let title = match v.agent_filter {
         AgentFilter::All => "Seznam stanic",
         AgentFilter::OtherVersion => "Stanice s jinou nebo neuvedenou verzí",
@@ -865,10 +867,7 @@ pub fn users(c: &Connection, v: &View) -> String {
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
            COALESCE(o.ou,''),COALESCE(o.dn,''),u.admin
-         FROM (SELECT m.user, GROUP_CONCAT(DISTINCT m.hostname ORDER BY m.hostname COLLATE station) AS hosts,
-                   MAX(s.is_admin) AS admin FROM matches m LEFT JOIN session_rights s
-                   ON m.hostname=s.hostname AND m.user=s.user COLLATE NOCASE
-               WHERE m.user!='' GROUP BY m.user HAVING ?17=-2 OR COALESCE(admin,-1)=?17) u
+         FROM matching_users u
          LEFT JOIN user_ous o ON o.rowid=(SELECT rowid FROM user_ous WHERE user=u.user ORDER BY last_seen DESC, hostname LIMIT 1)";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
@@ -881,7 +880,8 @@ pub fn users(c: &Connection, v: &View) -> String {
         let _ = write!(body, "<tr><td>{}</td><td>{}</td><td>{hosts}</td><td>{}</td><td class=\"num\">{n}</td><td>{}</td><td>{risk}</td><td class=\"num\">{}</td></tr>", user_link(&u), department(&r.get::<_, String>(7)?, &r.get::<_, String>(8)?), admin_label(r.get(9)?), esc(&names.unwrap_or_default().replace(',', ", ")), dur(secs));
         Ok(())
     });
-    layout("Uživatelé", "/users", &format!("<h1>Uživatelé</h1>{panel}{table}"))
+    let csv = csv_links(v, &[("users", "OU uživatelů")]);
+    layout("Uživatelé", "/users", &format!("<h1>Uživatelé</h1>{panel}{csv}{table}"))
 }
 
 pub fn tools(c: &Connection, v: &View) -> String {
@@ -910,7 +910,8 @@ pub fn tools(c: &Connection, v: &View) -> String {
         let _ = write!(body, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td><td>{risk}</td><td class=\"muted\">{}</td></tr>", tool_link(&id, &name), category_label(&cat), dur(secs), esc(&vers));
         Ok(())
     });
-    layout("Nástroje", "/tools", &format!("<h1>AI nástroje</h1>{panel}{table}"))
+    let csv = csv_links(v, &[("installs", "Inventář"), ("usage", "Doba běhu")]);
+    layout("Nástroje", "/tools", &format!("<h1>AI nástroje</h1>{panel}{csv}{table}"))
 }
 
 pub fn web(c: &Connection, v: &View) -> String {
@@ -932,9 +933,8 @@ pub fn web(c: &Connection, v: &View) -> String {
         Ok(())
     });
     let traffic = crate::web_usage::tables(c,v,true);
-    let b = format!(r#"<div class="heading"><h1>Webové AI služby</h1><div class="actions">
-        <a href="/export/web_use.csv">Provoz CSV</a><a href="/export/web.csv">DNS CSV</a></div></div>
-        {panel}{traffic}<h2>Dotazy DNS podle stanice</h2>{DNS_NOTE}{table}"#);
+    let csv = csv_links(v, &[("web_use", "Provoz"), ("web", "DNS")]);
+    let b = format!(r#"<h1>Webové AI služby</h1>{panel}{csv}{traffic}<h2>Dotazy DNS podle stanice</h2>{DNS_NOTE}{table}"#);
     layout("Webové AI", "/web", &b)
 }
 
@@ -1147,78 +1147,41 @@ pub fn tool(c: &Connection, v: &View) -> String {
     layout(&name, "/tools", &b)
 }
 
+fn csv_links(v: &View, exports: &[(&str, &str)]) -> String {
+    let query = v.csv_query();
+    let scope = if query.is_empty() { "Všechna data" } else { "Podle filtrů, všechny stránky" };
+    let mut html = format!(r#"<div class="actions"><span class="muted">{scope}</span>"#);
+    for (kind, label) in exports {
+        let _ = write!(html, r#"<a href="/export/{kind}.csv{query}">{label} CSV</a>"#);
+    }
+    html.push_str("</div>");
+    html
+}
+
 pub fn findings(c: &Connection, v: &View) -> String {
-    let b = format!("<h1>Rizikové nastavení AI nástrojů</h1><p>Otevřete nález pro doporučení a změnu stavu. Žádoucí nastavení jsou vidět při volbě Vše včetně info.</p>{}{}", v.panel(c), findings_table(c, v));
+    let b = format!("<h1>Rizikové nastavení AI nástrojů</h1><p>Otevřete nález pro doporučení a změnu stavu. Žádoucí nastavení jsou vidět při volbě Vše včetně info.</p>{}{}{}", v.panel(c), csv_links(v, &[("findings","Rizika")]), findings_table(c, v));
     layout("Rizika", "/findings", &b)
 }
 
 pub fn activity(c: &Connection, v: &View) -> String {
     let b = format!(
-        "<h1>Příkazy spuštěné AI agenty</h1><p class=\"muted\">Procesy, které spustil AI agent (Claude Code, Codex, Cursor, MCP servery…). U editorů jako VS Code a Cursor se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel.</p>{}{}",
+        "<h1>Příkazy spuštěné AI agenty</h1><p class=\"muted\">Procesy, které spustil AI agent (Claude Code, Codex, Cursor, MCP servery…). U editorů jako VS Code a Cursor se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel.</p>{}{}{}",
         v.panel(c),
+        csv_links(v, &[("activity","Příkazy")]),
         activity_table(c, v)
     );
     layout("Příkazy agentů", "/activity", &b)
 }
 
 pub fn mcp(c: &Connection, v: &View) -> String {
-    let b = format!("<h1>MCP servery</h1><p class=\"muted\">Nástroje, které uživatelé připojili k AI asistentům. Štítky odhadují schopnosti podle názvu a příkazu.</p>{}{}", v.panel(c), mcp_table(c, v, true));
+    let b = format!("<h1>MCP servery</h1><p class=\"muted\">Nástroje, které uživatelé připojili k AI asistentům. Štítky odhadují schopnosti podle názvu a příkazu.</p>{}{}{}", v.panel(c), csv_links(v, &[("mcp","MCP")]), mcp_table(c, v, true));
     layout("MCP servery", "/mcp", &b)
 }
 
-// ---------------------------------------------------------------- CSV
-
-fn csv_cell(s: &str) -> String {
-    // Leading =,+,-,@ would be evaluated as formulas by Excel.
-    let s = if s.trim_start().starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
+#[cfg(test)]
 pub fn export(c: &Connection, kind: &str) -> Option<String> {
-    let sql = match kind {
-        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn, local_admins FROM hosts ORDER BY hostname COLLATE station",
-        "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
-        "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname COLLATE station, user, name",
-        "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
-            datetime(p.closed_at,'unixepoch','localtime') AS zmizelo,p.closed_at-p.opened_at AS 'trvání v sekundách'
-            FROM findings f JOIN finding_states s USING(hostname,user,code,detail)
-            JOIN finding_periods p ON p.id=(SELECT MAX(id) FROM finding_periods WHERE decision=s.id)
-            WHERE f.active=1 OR p.tool=f.tool ORDER BY severity DESC, hostname COLLATE station",
-        "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
-        "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname COLLATE station",
-        "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
-        "web_use" => "SELECT day, hostname, service, browser, domain, user, active_minutes, bytes_sent, bytes_received
-            FROM web_use_daily ORDER BY day DESC,hostname COLLATE station,user,service,browser,domain",
-        "web" => "SELECT day, hostname, service, domain, samples,
-            (SELECT group_concat(browser, ', ' ORDER BY browser) FROM web_browsers b
-             WHERE b.hostname=w.hostname AND b.day=w.day AND b.domain=w.domain) AS browsers
-            FROM web w ORDER BY day DESC, hostname COLLATE station",
-        _ => return None,
-    };
-    let mut st = c.prepare(sql).ok()?;
-    let cols: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
-    let n = cols.len();
-    let mut out = String::from("\u{feff}");
-    out.push_str(&cols.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(";"));
-    out.push_str("\r\n");
-    let mut rows = st.query([]).ok()?;
-    while let Ok(Some(row)) = rows.next() {
-        let mut cells = Vec::with_capacity(n);
-        for i in 0..n {
-            let v: rusqlite::types::Value = row.get(i).unwrap_or(rusqlite::types::Value::Null);
-            let s = match v {
-                rusqlite::types::Value::Null => String::new(),
-                rusqlite::types::Value::Integer(i) => i.to_string(),
-                rusqlite::types::Value::Real(f) => f.to_string(),
-                rusqlite::types::Value::Text(t) => t,
-                rusqlite::types::Value::Blob(_) => String::new(),
-            };
-            cells.push(csv_cell(&s));
-        }
-        out.push_str(&cells.join(";"));
-        out.push_str("\r\n");
-    }
-    Some(out)
+    let v = View::new(c, &Default::default(), "/export", crate::now());
+    crate::export::render(c, kind, &v).ok()
 }
 
 #[cfg(test)]

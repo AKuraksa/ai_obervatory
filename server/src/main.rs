@@ -22,10 +22,12 @@
 pub mod charts;
 mod admin;
 mod auth;
+mod backup;
 mod settings;
 use auth::Actor;
 use axum::Extension;
 mod coverage;
+mod export;
 mod db;
 mod web;
 mod web_usage;
@@ -386,19 +388,15 @@ async fn p_mcp(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Res
 async fn p_web(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     page(&st, move |c| web::web(c, &View::new(c, &q, "/web", now()))).await
 }
-async fn p_export(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(file): Path<String>) -> Response {
-    let kind = file.trim_end_matches(".csv").to_string();
-    let target = format!("{kind}.csv");
-    let response = read_dashboard(&st, move |c| {
-        match web::export(c, &kind) {
-            Some(csv) => (
-                [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ai-observatory-{kind}.csv\""))],
-                csv,
-            )
-                .into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        }
+async fn p_export(State(st): State<Shared>, Extension(actor): Extension<Actor>, Path(file): Path<String>,
+    Query(query): Query<filters::Query>) -> Response {
+    let offered = if query.contains_key("agent") { st.offered_agent().await } else { (None, None) };
+    let mut response = read_dashboard(&st, move |c| {
+        export::download(c, file.strip_suffix(".csv").unwrap_or(&file), &query, offered)
     }).await;
+    let Some(export::AuditTarget(target)) = response.extensions_mut().remove() else {
+        return response;
+    };
     auth::viewed(&st, actor, "export", target, response).await
 }
 
@@ -447,8 +445,27 @@ fn maintain(c: &mut Connection, at: i64, retention_days: i64) {
 
 #[tokio::main]
 async fn main() {
-    let listen = env("AO_LISTEN", "0.0.0.0:8080");
     let db_path = env("AO_DB", "/var/lib/ai-observatory/ao.db");
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        let target = match args.as_slice() {
+            [cmd, path] if cmd == "backup" && !path.is_empty() => Some(std::path::Path::new(path)),
+            [cmd] if cmd == "backup-before-update" => None,
+            _ => {
+                eprintln!("Použití: ao-server [backup <cíl>]");
+                std::process::exit(2);
+            }
+        };
+        match backup::create(std::path::Path::new(&db_path), target) {
+            Ok(path) => println!("Záloha databáze: {}", path.display()),
+            Err(e) => {
+                eprintln!("Zálohování selhalo: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let listen = env("AO_LISTEN", "0.0.0.0:8080");
     let token = env("AO_TOKEN", "");
     let agent_dir = std::path::PathBuf::from(env("AO_AGENT_DIR", "/usr/local/share/ai-observatory"));
 
@@ -821,7 +838,7 @@ mod tests {
         assert!(detail.contains("=test&lt;/textarea&gt;") && detail.contains(&web::ts(123456)));
         assert!(web::export(&c,"findings").unwrap().contains("\"'=test"));
         let overview = web::overview(&c, &filtered(&c, "/"));
-        assert!(overview.contains("Vysoká rizika na 0 stanicích"));
+        assert!(overview.contains("Vysoká rizika na 1 stanici") && overview.contains("Přijatá 1") && overview.contains("Nová 0"));
         let accepted = web::findings(&c, &filtered(&c, "/findings?state=accepted"));
         assert!(accepted.contains("/finding/1") && accepted.contains("Přijatý"));
         assert!(!db::change_finding(&c, 1, "resolved", "ok", 123458).unwrap());
@@ -933,7 +950,7 @@ mod tests {
             assert!(html.contains("Původní závažnost") && html.contains("vysoké"));
         }
         let overview = web::overview(&c,&filtered(&c,"/"));
-        assert!(overview.contains("Vysoká rizika na 0 stanicích") && overview.contains(">1</div><div class=\"l\">Rizika zmírněná"));
+        assert!(overview.contains("Vysoká rizika na 1 stanici") && overview.contains("Zmírněná 1") && overview.contains("Nová 0"));
         assert_eq!(c.query_row("SELECT sum(info+low+medium+high) FROM daily_summary", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert!(web::export(&c,"findings").unwrap().contains("\"'=Policy"));
         db::ingest(&mut c,&legacy,"127.0.0.1",t+2).unwrap();
@@ -1191,6 +1208,67 @@ mod tests {
     }
 
     #[test]
+    fn csv_uses_page_filters_before_pagination_and_keeps_complete_bare_downloads() {
+        let c = fixture();
+        c.execute_batch("UPDATE hosts SET computer_ou='Org/IT/Dev' WHERE hostname='LAB-PC01';
+            UPDATE hosts SET computer_ou='Org/HR' WHERE hostname='LAB-PC02';
+            UPDATE activity SET severity=0 WHERE hostname='LAB-PC02';").unwrap();
+        for filter in ["min=0&q=NMAP+-sn", "min=0&days=1", "min=0&ou=Org%2FIT", "min=0&tool=claude-code", "min=3"] {
+            let v = filtered(&c, &format!("/activity?{filter}&page=7"));
+            let csv = export::render(&c,"activity",&v).unwrap();
+            assert!(csv.contains("LAB-PC01") && !csv.contains("LAB-PC02"), "{filter}");
+        }
+        let full = web::export(&c,"activity").unwrap();
+        assert!(full.contains("LAB-PC01") && full.contains("LAB-PC02"));
+        let v = filtered(&c, "/findings?min=3&state=new");
+        let csv = export::render(&c,"findings",&v).unwrap();
+        assert!(csv.contains("LAB-PC01") && !csv.contains("LAB-PC02"));
+        assert!(db::change_finding(&c, 1, "accepted", "test", 1_800_000_001).unwrap());
+        assert_eq!(export::render(&c,"findings",&v).unwrap().lines().count(), 1);
+        let html = web::activity(&c, &filtered(&c, "/activity?days=7&tool=demo&q=a%26b&ou=Org%2FIT&min=1&page=2"));
+        assert!(html.contains(r#"/export/activity.csv?days=7&amp;tool=demo&amp;min=1&amp;q=a%26b&amp;ou=Org%2FIT""#));
+    }
+
+    #[tokio::test]
+    async fn csv_links_from_filtered_dashboard_pages_only_download_the_selection() {
+        let state = test_support::state(std::path::Path::new("."), ":memory:");
+        {
+            let mut c = state.db.lock().await;
+            let mut r = sample(true);
+            for h in ["LAB01","LAB02"] {
+                r.hostname = h.into();
+                db::ingest(&mut c, &r, "127.0.0.1", now()).unwrap();
+            }
+            c.execute_batch("INSERT INTO user_ous(hostname,user,last_seen)
+                SELECT hostname,user,CASE WHEN hostname='LAB02' THEN 2 ELSE 1 END FROM installs;
+                INSERT INTO web_use_daily SELECT hostname,day,'Alice','Chrome',domain,service,1,1,1 FROM web").unwrap();
+        }
+        let base = test_support::listen(&state).await;
+        tokio::task::spawn_blocking(move || {
+            let client = test_support::http_client();
+            let get = |path: &str| client.get(&format!("{base}{path}")).call();
+            for (page, count) in [("hosts",6),("activity",1),("findings",1),("mcp",1),("web",2),("users",1),("tools",2)] {
+                let html = get(&format!("/{page}?q=LAB01")).unwrap().into_string().unwrap();
+                let mut links = 0;
+                for link in html.split("href=\"/export/").skip(1) {
+                    let url = link.split('"').next().unwrap().replace("&amp;", "&");
+                    assert!(url.contains("q=LAB01"));
+                    let csv = get(&format!("/export/{url}")).unwrap().into_string().unwrap();
+                    assert!(csv.contains("LAB01") && !csv.contains("LAB02"), "{url} {csv}");
+                    links += 1;
+                }
+                assert_eq!(links, count, "{page}");
+            }
+            for bad in ["q=%00", "tool=missing", "days=-1", "min=99"] {
+                test_support::expect(get(&format!("/export/activity.csv?{bad}")), 400);
+            }
+            let full = get("/export/activity.csv").unwrap();
+            assert!(full.header("Content-Disposition").unwrap().contains("activity-all.csv"));
+            assert!(full.into_string().unwrap().contains("LAB02"));
+        }).await.unwrap();
+    }
+
+    #[test]
     fn periods_cover_events_snapshots_and_calendar_days() {
         let c = fixture();
         for path in ["/activity", "/findings", "/web", "/mcp", "/hosts"] {
@@ -1252,6 +1330,37 @@ mod tests {
         assert!(html.contains("×5"));
         assert!(web::activity(&c, &filtered(&c, "/activity?min=0")).contains("other-command"));
         assert!(!web::findings(&c, &filtered(&c, "/findings?min=2")).contains("/host/LAB-PC02"));
+    }
+
+    #[test]
+    fn active_high_risks_count_a_station_once_across_decisions() {
+        let mut c = db::open(":memory:").unwrap();
+        let mut r = sample(true);
+        let t = 1_800_000_000;
+        for i in 1..5 {
+            let mut f = r.findings[0].clone();
+            f.detail = i.to_string();
+            if i >= 3 {
+                f.mitigated_by = "Policy".into();
+                f.raw_severity = Some(if i == 3 { Severity::High } else { Severity::Medium });
+                f.severity = Severity::Info;
+            }
+            r.findings.push(f);
+        }
+        db::ingest(&mut c, &r, "127.0.0.1", t).unwrap();
+        assert!(db::change_finding(&c, 1, "accepted", "test", t).unwrap());
+        r.hostname = "OLDER".into();
+        r.findings.truncate(1);
+        db::ingest(&mut c, &r, "127.0.0.1", t-2*86400).unwrap();
+        assert_eq!(filtered(&c, "/").high_risks(&c).unwrap(), ([3,1,1],2));
+        // Both findings have a LAB domain account, only one hostname matches.
+        for url in ["/?days=1", "/?q=LAB-PC01", "/?min=0&q=LAB-PC01"] {
+            assert_eq!(filtered(&c, url).high_risks(&c).unwrap(), ([2,1,1],1));
+        }
+        for (state,n) in [("active",4),("new",2),("accepted_active",1),("mitigated",1)] {
+            let v = filtered(&c, &format!("/findings?min=3&days=1&state={state}"));
+            assert_eq!(v.count(&c, "SELECT COUNT(*) FROM findings"), n);
+        }
     }
 
     #[test]

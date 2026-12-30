@@ -239,6 +239,10 @@ async fn forced_password_change_roles_revocation_and_account_guards() {
         client.get("/user?name=Alice&token=secret-extra", &reader, 200);
         client.get("/user?name=secret-extra", &reader, 404);
         client.get("/export/hosts.csv", &reader, 200);
+        let download = client.get("/export/hosts.csv?q=LAB&days=7&token=secret-extra", &reader, 200);
+        let name = download.header("content-disposition").unwrap();
+        assert!(name.contains("hosts-days-7_min-0_hosts_q-") && !name.contains("LAB"));
+        assert!(download.into_string().unwrap().contains("LAB"));
         edit("action=role&username=bob&role=admin", 303);
         client.get("/hosts", &reader, 303);
         let promoted = client.login("bob", "personal-001", "/");
@@ -268,6 +272,7 @@ async fn forced_password_change_roles_revocation_and_account_guards() {
             "Alice",
             "export",
             "hosts.csv",
+            "hosts.csv [days-7_min-0_hosts_q-",
             "host.delete",
             "account.add.reader",
             "account.password",
@@ -313,7 +318,7 @@ async fn forced_password_change_roles_revocation_and_account_guards() {
         for (actor, action, target) in [
             ("root", "host.delete", "LAB"),
             ("bob", "user.view", "Alice"),
-            ("bob", "export", "hosts.csv"),
+            ("bob", "export", "hosts.csv [all]"),
         ] {
             assert_eq!(
                 c.query_row(

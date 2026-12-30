@@ -45,6 +45,7 @@ findings AS (
     SELECT * FROM finding_rows
     WHERE (?13='all' OR state=?13 OR (?13='violation' AND active=1 AND admin_violation=1) OR (?13='active' AND closed_at IS NULL)
         OR (?13='open' AND state IN ('new','mitigated'))
+        OR (?13='accepted_active' AND state='accepted' AND closed_at IS NULL)
         OR (?13='short' AND closed_at-opened_at<86400 AND level>0 AND NOT control))
       AND CASE WHEN closed_at IS NULL THEN last_seen>=?1
                ELSE closed_at>=CASE WHEN ?1=0 THEN ?9-30*86400 ELSE ?1 END END
@@ -96,6 +97,12 @@ matches AS (
     UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
     UNION ALL SELECT DISTINCT hostname,user,service FROM web_traffic WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
+),
+matching_users AS (
+    SELECT m.user, GROUP_CONCAT(DISTINCT m.hostname ORDER BY m.hostname COLLATE station) AS hosts,
+           MAX(s.is_admin) AS admin FROM matches m LEFT JOIN session_rights s
+           ON m.hostname=s.hostname AND m.user=s.user COLLATE NOCASE
+    WHERE m.user!='' GROUP BY m.user HAVING ?17=-2 OR COALESCE(admin,-1)=?17
 ),
 station_status AS (
     SELECT *, CASE WHEN deadline IS NULL THEN state WHEN deadline<=?9 THEN 'missing' ELSE 'online' END AS status,
@@ -192,7 +199,7 @@ impl View {
                 get("state").into()
             } else { String::new() },
             state: match (path, get("state")) {
-                ("/findings" | "/host" | "/user", state @ ("violation" | "new" | "mitigated" | "accepted" | "resolved" | "active" | "short" | "open")) => state,
+                ("/findings" | "/host" | "/user", state @ ("violation" | "new" | "mitigated" | "accepted" | "accepted_active" | "resolved" | "active" | "short" | "open")) => state,
                 ("/findings" | "/host" | "/user", _) => "all",
                 ("/", _) => "open",
                 _ => "active",
@@ -209,7 +216,7 @@ impl View {
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
     // ?11 and ?16 exclude the offered version or binary, respectively.
     // ?17 selects all (-2), unknown (-1), non-admin (0) or admin (1).
-    fn bind(&self) -> [&dyn ToSql; 17] {
+    pub fn bind(&self) -> [&dyn ToSql; 17] {
         let version: &dyn ToSql = if self.agent_filter == AgentFilter::OtherVersion { &self.available_agent } else { &rusqlite::types::Null };
         let sha: &dyn ToSql = if self.agent_filter == AgentFilter::OtherBinary { &self.available_sha256 } else { &rusqlite::types::Null };
         [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id,
@@ -218,7 +225,7 @@ impl View {
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
     // Only fixed SQL fragments go into the statement. All values stay bound.
-    fn filters(&self) -> String {
+    pub fn filters(&self) -> String {
         let mut sql = String::from(FILTERS);
         sql.push_str("activity AS NOT MATERIALIZED (SELECT * FROM main.activity WHERE ts>=?1");
         if !self.ou.is_empty() { sql.push_str(" AND hostname IN ou_hosts"); }
@@ -262,6 +269,15 @@ impl View {
         c.query_row(&format!("{} {sql}", self.filters()), self.bind(), |r| r.get(0)).unwrap_or(0)
     }
 
+    pub fn high_risks(&self, c: &Connection) -> rusqlite::Result<([i64; 3], i64)> {
+        c.query_row(&format!("{} SELECT COUNT(*) FILTER(WHERE state='new'),
+            COUNT(*) FILTER(WHERE state='accepted'), COUNT(*) FILTER(WHERE state='mitigated'),
+            COUNT(DISTINCT hostname) FROM finding_rows
+            WHERE closed_at IS NULL AND active=1 AND control=0 AND last_seen>=?1
+              AND CASE WHEN mitigated_by!='' THEN COALESCE(raw_severity,severity) ELSE severity END=3",
+            self.filters()), self.bind(), |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?], r.get(3)?)))
+    }
+
     pub fn station_counts(&self, c: &Connection) -> rusqlite::Result<[i64; 4]> {
         c.query_row(&format!("{} SELECT COUNT(*) FILTER(WHERE status='online'),
             COUNT(*) FILTER(WHERE status='shutdown'), COUNT(*) FILTER(WHERE status='stop'),
@@ -296,6 +312,70 @@ impl View {
 
     pub fn current_filters(&self) -> String {
         self.base(self.min)
+    }
+
+    pub fn full_export(&self) -> bool {
+        self.path == "/export"
+    }
+
+    pub fn station_export(&self) -> bool {
+        self.path == "/hosts"
+    }
+
+    pub fn csv_query(&self) -> String {
+        if self.days == 0 && self.min == 0 && self.ou.is_empty() && self.tool.is_empty()
+            && self.text.is_empty() && self.status.is_empty() && self.admin == -2
+            && self.agent_filter == AgentFilter::All && self.path != "/findings" {
+            return String::new();
+        }
+        let mut query = self.current_filters();
+        if self.station_export() { query.push_str("&amp;from=hosts"); }
+        query
+    }
+
+    pub fn csv_view(c: &Connection, q: &Query, path: &str, now: i64) -> Option<Self> {
+        let v = Self::new(c, q, path, now);
+        // A stale bookmark or malformed search must not silently expand the export.
+        let get = |key| q.get(key).map(String::as_str).unwrap_or("").trim();
+        if get("tool") != v.tool || get("q") != v.text || q.get("ou").is_some_and(|ou| *ou != v.ou)
+            || (!get("days").is_empty() && get("days").parse().ok() != Some(v.days))
+            || (!get("min").is_empty() && get("min").parse().ok() != Some(v.min))
+            || (!get("state").is_empty() && get("state") != v.status && get("state") != v.state)
+            || (!get("admin").is_empty() && v.admin == -2)
+            || (!get("agent").is_empty() && v.agent_filter == AgentFilter::All) {
+            return None;
+        }
+        Some(v)
+    }
+
+    // Keep free-form searches (possibly command fragments) out of filenames and audit records.
+    pub fn csv_scope(&self) -> String {
+        if self.full_export() { return "all".into(); }
+        let mut scope = format!("days-{}_min-{}", self.days, self.min);
+        if self.station_export() { scope.push_str("_hosts"); }
+        for (key, value) in [("ou", &self.ou), ("tool", &self.tool), ("q", &self.text)] {
+            if value.is_empty() { continue; }
+            let _ = write!(scope, "_{key}-");
+            if key != "q" {
+                for ch in value.chars().take(24) {
+                    scope.push(if ch.is_ascii_alphanumeric() { ch } else { '-' });
+                }
+            }
+            if key == "q" || value.len() > 24 || value.bytes().any(|b| !b.is_ascii_alphanumeric() && b != b'-') {
+                if key != "q" { scope.push('-'); }
+                let hash = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
+                for byte in &hash.as_ref()[..6] { let _ = write!(scope, "{byte:02x}"); }
+            }
+        }
+        if self.path == "/findings" { let _ = write!(scope, "_state-{}", self.state); }
+        if !self.status.is_empty() { let _ = write!(scope, "_state-{}", self.status); }
+        if self.admin != -2 { let _ = write!(scope, "_admin-{}", self.admin); }
+        match self.agent_filter {
+            AgentFilter::OtherVersion => scope.push_str("_agent-other"),
+            AgentFilter::OtherBinary => scope.push_str("_agent-binary"),
+            AgentFilter::All => {}
+        }
+        scope
     }
 
     pub fn page_size(&self) -> i64 {
@@ -337,7 +417,7 @@ impl View {
         }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") {
             s.push_str(r#"<label>Stav nálezu<select name="state">"#);
-            for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("violation","Porušení politiky admin práv"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("short","Krátkodobé")] {
+            for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("violation","Porušení politiky admin práv"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("accepted_active","Přijaté a stále hlášené"),("resolved","Vyřešené"),("short","Krátkodobé")] {
                 option(&mut s, key, name, self.state == key);
             }
             s.push_str("</select></label>");

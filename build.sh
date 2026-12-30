@@ -17,7 +17,7 @@ task=${1:-server}
 case "$task" in
     server|install|update|test|reproduce) ;;
     *) echo "Použití: bash build.sh [server|install [port]|update|test|reproduce]" >&2
-       echo "  update = git pull + sestavení + instalace; data, hesla a port zůstanou" >&2
+       echo "  update = git pull + sestavení + záloha databáze + instalace; hesla a port zůstanou" >&2
        echo "  reproduce = sestaví commit podruhé v jiné složce a porovná SHA256SUMS" >&2
        exit 2 ;;
 esac
@@ -27,6 +27,7 @@ if [[ "$task" = update ]]; then
     else
         echo "Nejde o git checkout, přeskakuji git pull." >&2
     fi
+    # The packaged installer backs up the existing database before replacing the server.
     task=install
 fi
 port=${2:-8080}
