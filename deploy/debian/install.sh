@@ -102,9 +102,13 @@ install -m 755 "$here/ao-server" /usr/local/bin/ao-server.new
 if (( existing )); then
     # Use the staged binary even on upgrades from versions without backup.
     # Let systemd parse AO_DB exactly as for the service, including quoted paths.
-    systemd-run --quiet --wait --pipe --collect --property=User=ai-observatory \
+    if ! systemd-run --quiet --wait --pipe --collect --property=User=ai-observatory \
         --property=Group=ai-observatory --property=UMask=0077 --property="EnvironmentFile=$config" \
-        /usr/local/bin/ao-server.new backup-before-update
+        /usr/local/bin/ao-server.new backup-before-update; then
+        echo "Aktualizace zastavena před výměnou serveru, běží dál původní verze. Důvod je výše." >&2
+        rm -f /usr/local/bin/ao-server.new
+        exit 1
+    fi
 fi
 mv -f /usr/local/bin/ao-server.new /usr/local/bin/ao-server
 # Agent build offered on the dashboard (/download/...); replaced on every update.
