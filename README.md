@@ -106,7 +106,7 @@ Při prvním spuštění nad databází bez účtů vytvoří server správce z 
 
 - **Účty** založíte v **Nastavení → Účty** (`/accounts`). Po vytvoření nebo resetu musí uživatel dočasné heslo nahradit vlastním. Heslo má alespoň 12 znaků a nejvýše 1 024 bajtů. Změna role, blokace, odblokování i změna hesla ukončí všechny relace účtu. Posledního aktivního správce nelze zablokovat ani převést na čtenáře. Pro případ ztráty hesla mějte druhého správce.
 - **Relace** vyprší po 8 hodinách nečinnosti (`AO_SESSION_IDLE_SECONDS=28800`, lze změnit i v **Nastavení → Zabezpečení**). Cookie má příznaky `HttpOnly`, `Secure` a `SameSite=Strict`. Server ukládá jen otisk ID relace. Hesla ukládá jako PBKDF2-HMAC-SHA256 s náhodnou solí a 600 000 iteracemi.
-- **Omezení pokusů:** po chybě se odezva prodlouží. Po pěti chybách ze stejné IP za minutu server další pokusy dočasně odmítá (HTTP 429).
+- **Omezení pokusů:** po chybě se odezva prodlouží. Po pěti chybách ze stejné IP za minutu server další pokusy dočasně odmítá (HTTP 429). Pokusy z jedné IP server ověřuje postupně, za NAT nebo proxy tak přihlášení více lidí najednou chvíli čekají na sebe (u AD až 5 s na pokus).
 - **Audit** (`/audit`) ukazuje přihlášení včetně neúspěšných, odhlášení, otevření detailů stanic a uživatelů, exporty, zásahy správce a změny účtů a nastavení. Filtruje podle účtu, IP, akce a cíle. Neznámé přihlašovací jméno se neukládá. Záznamy starší než `AO_RETENTION_DAYS` se mažou při startu a pak každou hodinu.
 - **Skripty** mohou po nastavení `AO_BASIC_AUTH=1` posílat hlavičku Basic přes HTTPS se stejnými hesly, rolemi a omezením pokusů. Ve výchozím stavu server hlavičku Basic ignoruje, takže přihlášení zapamatované prohlížečem nebrání přihlášení formulářem.
 - **Přihlášení přes HTTP jen pro vývoj.** Bez HTTPS se lze přihlásit jen přímo ze serveru (`127.0.0.1`). Z jiného počítače to povolí `AO_ALLOW_HTTP_LOGIN=1`. Heslo i cookie pak jdou po síti čitelně, server to vypíše do logu a přihlašovací stránka zobrazí upozornění. S běžícím HTTPS nemá volba účinek.
@@ -442,7 +442,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 246 testů prošlo (104 agent, 10 protokol, 126 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 248 testů prošlo (104 agent, 10 protokol, 128 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
