@@ -295,6 +295,8 @@ pub struct Alert {
     users: BTreeSet<String>,
     risks: BTreeSet<(String,proto::Severity)>,
     include_host: bool,
+    #[serde(default)]
+    policy_violation: bool,
 }
 
 impl Alert {
@@ -322,6 +324,15 @@ impl Alert {
     }
 
     pub fn enqueue(self, c: &Connection, config: &Config, host: &str, at: i64) -> Result<()> {
+        self.queue_events(c, config, host, at, false)
+    }
+
+    pub fn immediate(mut self, c: &Connection, config: &Config, host: &str, at: i64) -> Result<()> {
+        self.policy_violation = true;
+        self.queue_events(c, config, host, at, true)
+    }
+
+    fn queue_events(self, c: &Connection, config: &Config, host: &str, at: i64, urgent: bool) -> Result<()> {
         if self.counts == [0;4] { return Ok(()); }
         let payload = serde_json::to_string(&self)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -329,13 +340,13 @@ impl Alert {
             let channel = dest.channel.name();
             // The first event fixes the deadline. A retry never reopens a window.
             let open: Option<i64> = c.query_row("SELECT id FROM webhook_queue
-                WHERE channel=?1 AND batch_until>?2 AND created_at<=?2 AND attempts=0 AND part=0
-                ORDER BY batch_until LIMIT 1", params![channel,at], |r| r.get(0)).optional()?;
+                WHERE channel=?1 AND batch_until>?2 AND urgent=0 AND ?3=0 AND created_at<=?2 AND attempts=0 AND part=0
+                ORDER BY batch_until LIMIT 1", params![channel,at,urgent], |r| r.get(0)).optional()?;
             let id = match open {
                 Some(id) => id,
                 None => {
-                    c.execute("INSERT INTO webhook_queue(hostname,payload,channel,created_at,batch_until,due)
-                        VALUES ('','',?1,?2,?3,?3)", params![channel,at,at+config.batch])?;
+                    c.execute("INSERT INTO webhook_queue(hostname,payload,channel,created_at,batch_until,due,urgent)
+                        VALUES ('','',?1,?2,?3,?3,?4)", params![channel,at,if urgent {at} else {at+config.batch},urgent])?;
                     c.last_insert_rowid()
                 }
             };

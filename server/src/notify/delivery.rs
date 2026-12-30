@@ -1,4 +1,4 @@
-//! One FIFO worker per destination. Every call attempts at most one HTTP request,
+//! One worker per destination, FIFO except for urgent policy alerts. Every call attempts at most one HTTP request,
 //! including retries and continuations of a split message.
 use std::io::Read;
 use std::time::Duration;
@@ -95,11 +95,11 @@ pub(super) fn deliver(db: &Database, config: &Config, dest: &Destination, client
         config.flush_stops(&tx, at)?;
         tx.commit()?;
         super::flush_station_summary(&c, channel, at, config.detail)?;
-        // Inspect the head BEFORE testing due time so a delayed retry cannot be overtaken.
+        // Immediate policy alerts can overtake batches, but still respect the channel rate limit.
         let head = c.query_row("SELECT id,attempts,part,created_at,due,batch_until IS NOT NULL,
                 COALESCE(next_send_ms,0)
             FROM webhook_queue LEFT JOIN notification_status USING(channel)
-            WHERE channel=?1 ORDER BY id LIMIT 1", [channel], |r| Ok((
+            WHERE channel=?1 ORDER BY (urgent=1 AND due<=?2) DESC,id LIMIT 1", params![channel,at], |r| Ok((
                 r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,u32>(2)?,r.get::<_,i64>(3)?,
                 r.get::<_,i64>(4)?,r.get::<_,bool>(5)?,r.get::<_,i64>(6)?
             ))).optional()?;

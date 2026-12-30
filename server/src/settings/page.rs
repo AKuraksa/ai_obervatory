@@ -6,9 +6,10 @@ use super::{Draft, Field, Group, Kind, Notice, Store, GROUPS};
 use crate::web::{esc, layout};
 use crate::Shared;
 
-const TABS: [(&str, &str); 4] = [
+const TABS: [(&str, &str); 5] = [
     ("login", "Přihlášení"),
     ("notify", "Upozornění"),
+    ("admin", "Admin práva"),
     ("security", "Zabezpečení"),
     ("data", "Data"),
 ];
@@ -22,6 +23,7 @@ pub fn header(current: &str) -> String {
         ("accounts", "/accounts", "Účty"),
         ("notify", "/settings?tab=notify", "Upozornění"),
         ("notifications", "/notifications", "Stav upozornění"),
+        ("admin", "/settings?tab=admin", "Admin práva"),
         ("security", "/settings?tab=security", "Zabezpečení"),
         ("data", "/settings?tab=data", "Data"),
     ] {
@@ -183,6 +185,7 @@ pub fn render(st: &Shared, store: &Store, tab: &'static str, notice: Option<&Not
     }
     html.push_str(&match tab {
         "notify" => notifications(st, store, draft),
+        "admin" => form(st, super::group("admin").unwrap(), store, draft, "", ""),
         "security" => form(st, super::group("security").unwrap(), store, draft, "", ""),
         "data" => form(st, super::group("data").unwrap(), store, draft, "", ""),
         _ => login(st, store, draft),

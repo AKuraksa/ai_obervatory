@@ -169,6 +169,16 @@ pub static GROUPS: &[Group] = &[
         ],
     },
     Group {
+        id: "admin", tab: "admin", title: "Místní správci", whole: false, channel: None,
+        fields: &[
+            with(field("AO_ADMIN_POLICY", "Firemní politika", Kind::Choice(&[
+                ("allow", "Povoleno"), ("default", "Výchozí"), ("deny", "Zakázáno")
+            ])), "default", "Povoleno označí správce jako informaci. Výchozí znamená vysoké riziko. Zakázáno navíc ihned upozorní na porušení politiky."),
+            with(field("AO_ADMIN_EXCEPTIONS", "Výjimky pro účty a skupiny", Kind::Area), "",
+                "Každá výjimka na samostatném řádku, např. FIRMA\\IT | Správa stanic | 2027-12-31. Poznámku a datum lze vynechat. Výjimka platí včetně uvedeného dne podle času serveru a má přednost ve všech režimech."),
+        ],
+    },
+    Group {
         id: "security",
         tab: "security",
         title: "Relace",
@@ -203,6 +213,12 @@ pub fn retention_days(get: impl Fn(&str, &str) -> String) -> Result<i64, &'stati
         .ok()
         .filter(|d| (7..=3650).contains(d))
         .ok_or("AO_RETENTION_DAYS musí být 7 až 3650 dní.")
+}
+
+// Read just one non-secret setting inside the caller's database snapshot.
+pub fn value(c: &Connection, key: &str, default: &str) -> rusqlite::Result<String> {
+    if let Some(value) = std::env::var(key).ok().filter(|v| !v.is_empty()) { return Ok(value); }
+    c.query_row("SELECT COALESCE((SELECT value FROM settings WHERE key=?1),?2)", [key,default], |r|r.get(0))
 }
 
 pub fn load(c: &Connection) -> rusqlite::Result<Store> {
@@ -342,6 +358,9 @@ impl Live {
     /// so that the administrator can still reach the dashboard to fix them.
     pub fn boot(&self, store: &Store) -> Result<Boot, &'static str> {
         let get = self.getter(store, false);
+        if let Err(e) = crate::admin::Policy::parse(&get("AO_ADMIN_POLICY","default"), &get("AO_ADMIN_EXCEPTIONS",""), now()) {
+            self.warn("admin", Some(format!("Platí výchozí politika bez výjimek. {e}")));
+        }
         let ad = group("ad").unwrap();
         let directory = match auth::Directory::parse(&get) {
             Ok(d) => d,
@@ -426,6 +445,7 @@ fn candidate(live: &Live, store: &Store, group: &Group, form: &[(String, String)
 
 /// What a valid group turns into. Applied only after the whole group passed.
 enum Apply {
+    Admin,
     Directory(Option<auth::Directory>),
     Notifications(Option<notify::Config>, Vec<notify::Issue>),
     Idle(i64),
@@ -437,6 +457,7 @@ fn validate(live: &Live, group: &Group, next: &Store) -> Result<Apply, String> {
     let get = live.getter(next, false);
     match group.id {
         "ad" => auth::Directory::parse(&get).map(Apply::Directory).map_err(String::from),
+        "admin" => crate::admin::Policy::parse(&get("AO_ADMIN_POLICY","default"), &get("AO_ADMIN_EXCEPTIONS",""), now()).map(|_| Apply::Admin),
         "security" => auth::idle_seconds(&get).map(Apply::Idle).map_err(String::from),
         "data" => retention_days(&get).map(Apply::Retention).map_err(String::from),
         _ => {
@@ -512,6 +533,10 @@ fn save(st: &Shared, tx: &Transaction, actor: &Actor, group: &'static Group, for
     }
     actor.log(tx, "settings.change", &format!("{}: {}", group.id, changes.join("; ")))?;
     match apply {
+        Apply::Admin => {
+            crate::admin::refresh(tx, at, st.notifications.get().as_deref())?;
+            live.warn("admin", None);
+        }
         Apply::Directory(directory) => {
             st.auth.replace_directory(tx, directory)?;
             live.warn("ad", None);

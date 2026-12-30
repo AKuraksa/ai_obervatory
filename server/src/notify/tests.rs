@@ -362,6 +362,23 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
 }
 
 #[tokio::test]
+async fn forbidden_admin_overtakes_open_batch_once() {
+    let (url,mut messages)=receiver(false).await;
+    let st=state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","30")])));
+    receive(&st,INPUT).await;
+    st.db.lock().await.execute_batch("INSERT INTO settings VALUES ('AO_ADMIN_POLICY','deny',1,'admin')").unwrap();
+    for _ in 0..2 {
+        receive(&st,r#"{"hostname":"PC","sessions":[{"user":"LAB\\Eva","local_admin":true}]}"#).await;
+    }
+    assert_eq!(queued(&st).await,2);
+    assert!(dispatch_at(&st,0,3,crate::now()*1000).await.unwrap());
+    let body=messages.recv().await.unwrap();
+    assert_eq!(body["risks"][0]["code"],"user.local-admin");
+    assert_eq!(body["risks"][0]["title"],crate::admin::VIOLATION);
+    assert_eq!(queued(&st).await,1);
+}
+
+#[tokio::test]
 async fn retry_resumes_after_last_confirmed_part() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (send,mut messages) = mpsc::channel(10);

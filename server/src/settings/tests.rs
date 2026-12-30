@@ -146,6 +146,54 @@ async fn receiver() -> (String, tokio::sync::mpsc::Receiver<serde_json::Value>) 
 }
 
 #[tokio::test]
+async fn admin_policy_refreshes_existing_rows_and_preserves_decisions() {
+    with_server(&[], |client| {
+        assert!(client.page("admin").contains("Admin práva"));
+        let mut report: proto::Report = serde_json::from_str(r#"{"hostname":"LAB",
+            "sessions":[{"user":"FIRMA\\Eva","local_admin":true,"admin_via":["FIRMA\\IT","FIRMA\\Správci"]}],
+            "findings":[{"code":"user.local-admin","severity":"info"},{"code":"agent.elevated","severity":"high"},
+                {"code":"uac.disabled","severity":"high"},{"code":"uac.no-prompt","severity":"high"},
+                {"code":"user.domain-admin-logon","severity":"high"}]}"#).unwrap();
+        let ingest = |report:&proto::Report| {
+            crate::db::ingest(&mut client.st.db.blocking_lock(),report,"127.0.0.1",now()).unwrap();
+        };
+        ingest(&report);
+        let id:i64=client.sql("SELECT id FROM finding_states WHERE code='user.local-admin'");
+        let level=||client.sql::<i64>("SELECT severity FROM findings WHERE code='user.local-admin'");
+        assert_eq!(level(),3);
+        assert!(crate::db::change_finding(&client.st.db.blocking_lock(),id,"accepted","test",now()).unwrap());
+        let save=|mode:&str,list:&str|client.submit(&[("group","admin"),("AO_ADMIN_POLICY",mode),("AO_ADMIN_EXCEPTIONS",list)]).status;
+        assert_eq!(save("allow",""),303);
+        assert_eq!(level(),0);
+        assert_eq!(save("deny",r"firma\eVA | test | 2099-12-31"),303);
+        assert_eq!(level(),0);
+        assert_eq!(save("deny",r"FIRMA\SPRÁVCI | skupina"),303);
+        assert!(client.sql::<String>("SELECT mitigated_by FROM findings WHERE code='user.local-admin'").contains("skupina"));
+        assert_eq!(save("deny",r"FIRMA\IT | test | 2027-02-29"),400);
+        assert_eq!(level(),0);
+        assert_eq!(client.sql::<i64>("SELECT COUNT(*) FROM findings WHERE severity=3"),4);
+        assert_eq!(save("deny",&format!("FIRMA\\IT | dnes | {}",crate::db::day_of(now()))),303);
+        assert_eq!(level(),0);
+        crate::admin::refresh(&client.st.db.blocking_lock(),now()+86400*2,None).unwrap();
+        assert_eq!(level(),3);
+        assert!(client.send("GET","/",Some(&admin()),"",None).body.contains("porušení firemní politiky"));
+        let filtered = client.send("GET","/findings?state=violation",Some(&admin()),"",None).body;
+        assert!(filtered.contains("porušení firemní politiky") && !filtered.contains("Chyba dotazu."));
+        assert_eq!(save("default",""),303);
+        report.sessions[0].admin_via.clear();
+        ingest(&report);
+        assert_eq!(client.sql::<i64>("SELECT id FROM finding_states WHERE state='accepted' AND note='test'"),id);
+        assert_eq!(client.sql::<i64>("SELECT COUNT(*) FROM findings WHERE code='user.local-admin'"),1);
+        assert!(client.audit().contains("settings.change") && client.audit().contains("AO_ADMIN_POLICY"));
+        assert!(crate::db::change_finding(&client.st.db.blocking_lock(),id,"new","",now()).unwrap());
+        report.sessions.clear();
+        ingest(&report);
+        assert_eq!(save("allow",""),303);
+        assert_eq!(client.sql::<i64>("SELECT id FROM finding_states WHERE state='resolved'"),id);
+    }).await;
+}
+
+#[tokio::test]
 async fn saved_values_apply_without_restart_and_are_audited() {
     let (url, mut messages) = receiver().await;
     with_server(&[], move |client| {

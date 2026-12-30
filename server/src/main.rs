@@ -20,6 +20,7 @@
 //! /settings (stored in the database). A value in the environment wins.
 
 pub mod charts;
+mod admin;
 mod auth;
 mod settings;
 use auth::Actor;
@@ -481,6 +482,12 @@ async fn main() {
     } else if auth.http_login {
         eprintln!("AO_ALLOW_HTTP_LOGIN nemá účinek, nástěnka běží na HTTPS.");
     }
+    {
+        let mut c = db.lock().await;
+        let tx = c.transaction().expect("admin transaction");
+        admin::refresh(&tx, now(), boot.notifications.as_ref()).expect("admin policy");
+        tx.commit().expect("admin commit");
+    }
     maintain(&mut *db.lock().await, now(), settings.retention());
     let notifications = notify::Live::new(boot.notifications);
     let require_station_key = match env("AO_REQUIRE_STATION_KEY", "0").as_str() {
@@ -489,17 +496,29 @@ async fn main() {
     };
     let state: Shared = Arc::new(AppState { require_station_key, tls_pin, db, reader, token, auth, settings, agent_dir, notifications });
 
+    // Re-evaluate dated exceptions on the first tick of each local day.
     // Record timeouts even without dashboard traffic or notification channels.
     {
         let st = state.clone();
         tokio::spawn(async move {
+            let mut day = db::day_of(now());
             let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 every.tick().await;
                 let mut c = st.db.clone().lock_owned().await;
                 let config = st.notifications.get();
-                match tokio::task::spawn_blocking(move || availability::check(&mut c, now(), config.as_deref())).await {
-                    Ok(Ok(())) => (),
+                let at = now();
+                let today = db::day_of(at);
+                let changed = today != day;
+                match tokio::task::spawn_blocking(move || {
+                    if changed {
+                        let tx = c.transaction()?;
+                        admin::refresh(&tx, at, config.as_deref())?;
+                        tx.commit()?;
+                    }
+                    availability::check(&mut c, at, config.as_deref())
+                }).await {
+                    Ok(Ok(())) => day = today,
                     Ok(Err(e)) => eprintln!("Kontrola dostupnosti stanic selhala: {e}"),
                     Err(e) => eprintln!("availability: {e}"),
                 }
@@ -659,6 +678,42 @@ mod tests {
             web: vec![WebHit { domain: "chatgpt.com".into(), service: "ChatGPT".into(), samples: 3, ..Default::default() }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn admin_filters_preserve_unknowns_and_members_are_a_snapshot() {
+        let mut c = test_support::schema(21);
+        c.execute_batch("INSERT INTO hosts(hostname,first_seen,last_seen) VALUES ('LEGACY',1,2)").unwrap();
+        db::migrate(&mut c).unwrap();
+        let mut r = sample(false);
+        for (host, flag) in [("YES",Some(true)),("NO",Some(false)),("OLD",None)] {
+            r.hostname = host.into();
+            r.sessions[0].local_admin = flag;
+            r.sessions[0].user = format!("LAB\\{host}");
+            r.installs[0].user = Some(r.sessions[0].user.clone());
+            r.local_admins = vec!["LAB\\<group>".into(); 201];
+            r.activity.clear();
+            r.usage.clear();
+            r.mcp_servers.clear();
+            db::ingest(&mut c,&r,"127.0.0.1",1_800_000_000).unwrap();
+        }
+        for (filter, expected) in [("yes","YES"),("no","NO"),("unknown","OLD")] {
+            let hosts = web::hosts(&c,&filtered(&c,&format!("/hosts?admin={filter}")));
+            let users = web::users(&c,&filtered(&c,&format!("/users?admin={filter}")));
+            for host in ["YES","NO","OLD"] {
+                assert_eq!(hosts.contains(&format!(">{host}</a>")), host==expected, "{filter} {host}");
+                assert_eq!(users.contains(&format!(">LAB\\{host}</a>")), host==expected, "{filter} {host}");
+            }
+            assert!(hosts.contains("LEGACY") == (filter=="unknown"));
+            assert!(users.contains(&format!("admin={filter}&amp;table=users")));
+        }
+        assert!(web::overview(&c,&filtered(&c,"/")).contains("Admini s AI: 1"));
+        let mut v=filtered(&c,"/host");
+        v.host="OLD".into();
+        assert_eq!(web::host(&c,&v).unwrap().matches("LAB\\&lt;group&gt;").count(),200);
+        r.local_admins.clear();
+        db::ingest(&mut c,&r,"127.0.0.1",1_800_000_001).unwrap();
+        assert!(!web::host(&c,&v).unwrap().contains("&lt;group&gt;"));
     }
 
     #[test]

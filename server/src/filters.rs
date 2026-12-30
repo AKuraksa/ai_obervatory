@@ -31,7 +31,8 @@ finding_rows AS (
     SELECT f.*,s.id AS finding_id,p.opened_at,p.closed_at,p.level,
            code IN (SELECT value FROM json_each(?14)) AS control,
            CASE WHEN p.closed_at IS NOT NULL AND (?13 NOT IN ('accepted','resolved') OR s.state!='accepted') THEN 'resolved'
-                WHEN active=1 AND mitigated_by!='' THEN 'mitigated' ELSE s.state END AS state
+                WHEN active=1 AND mitigated_by!='' AND (code!='user.local-admin' OR s.state!='accepted')
+                     THEN 'mitigated' ELSE s.state END AS state
     FROM main.findings f JOIN finding_states s USING(hostname,user,code,detail)
     JOIN finding_periods p ON p.decision=s.id AND (?13='short' OR p.id=(
         SELECT MAX(id) FROM finding_periods WHERE decision=s.id
@@ -42,7 +43,7 @@ finding_rows AS (
 ),
 findings AS (
     SELECT * FROM finding_rows
-    WHERE (?13='all' OR state=?13 OR (?13='active' AND closed_at IS NULL)
+    WHERE (?13='all' OR state=?13 OR (?13='violation' AND active=1 AND admin_violation=1) OR (?13='active' AND closed_at IS NULL)
         OR (?13='open' AND state IN ('new','mitigated'))
         OR (?13='short' AND closed_at-opened_at<86400 AND level>0 AND NOT control))
       AND CASE WHEN closed_at IS NULL THEN last_seen>=?1
@@ -67,8 +68,21 @@ browser_dns AS (
     SELECT hostname, day, domain, service, COALESCE(browser,'neurčeno') AS browser
     FROM web LEFT JOIN main.web_browsers USING(hostname,day,domain)
 ),
+admin_ai AS (
+    SELECT f.user,f.mitigated_by FROM main.findings f
+    WHERE f.active=1 AND f.code='user.local-admin' AND f.user!='' AND f.last_seen>=?1
+      AND EXISTS (SELECT 1 FROM installs i WHERE i.hostname=f.hostname AND i.user=f.user COLLATE NOCASE
+                  AND i.category NOT IN ('model','host'))
+),
+session_rights AS (
+    SELECT h.hostname,j.value->>'user' AS user,j.value->>'local_admin' AS is_admin
+    FROM main.hosts h,json_each(h.sessions) j
+    WHERE (?12='' OR h.hostname IN ou_hosts) AND h.last_seen>=?1
+),
 matches AS (
-    SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
+    SELECT hostname,user,'' AS tool FROM session_rights WHERE ?3='' AND ?4=0
+        AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+    UNION ALL SELECT hostname,user,tool FROM findings UNION ALL SELECT hostname,user,agent FROM matching_commands
     UNION ALL SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,user,tool FROM usage WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
@@ -80,7 +94,8 @@ station_status AS (
     FROM main.station_clock
 ),
 hosts AS (
-    SELECT * FROM station_status WHERE (?15='' OR status=?15)
+    SELECT *, (SELECT MAX(is_admin) FROM session_rights s WHERE s.hostname=station_status.hostname) AS admin
+    FROM station_status WHERE (?15='' OR status=?15) AND (?17=-2 OR COALESCE(admin,-1)=?17)
     AND (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11)
     AND (?16 IS NULL OR (agent_sha256!='' AND agent_sha256!=?16)) AND (
         (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
@@ -114,6 +129,7 @@ pub struct View {
     pub ou: String,
     pub tool: String,
     state: String,
+    admin: i64,
     status: String,
     controls: &'static str,
     min: i64,
@@ -157,11 +173,17 @@ impl View {
             ou: query.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default(),
             tool: if known { tool.into() } else { String::new() },
             controls: crate::db::controls(),
+            admin: match (path,get("admin")) {
+                ("/users"|"/hosts","yes") => 1,
+                ("/users"|"/hosts","no") => 0,
+                ("/users"|"/hosts","unknown") => -1,
+                _ => -2,
+            },
             status: if path == "/hosts" && STATES.iter().any(|(key,_)| *key == get("state")) {
                 get("state").into()
             } else { String::new() },
             state: match (path, get("state")) {
-                ("/findings" | "/host" | "/user", state @ ("new" | "mitigated" | "accepted" | "resolved" | "active" | "short" | "open")) => state,
+                ("/findings" | "/host" | "/user", state @ ("violation" | "new" | "mitigated" | "accepted" | "resolved" | "active" | "short" | "open")) => state,
                 ("/findings" | "/host" | "/user", _) => "all",
                 ("/", _) => "open",
                 _ => "active",
@@ -177,11 +199,12 @@ impl View {
 
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
     // ?11 and ?16 exclude the offered version or binary, respectively.
-    fn bind(&self) -> [&dyn ToSql; 16] {
+    // ?17 selects all (-2), unknown (-1), non-admin (0) or admin (1).
+    fn bind(&self) -> [&dyn ToSql; 17] {
         let version: &dyn ToSql = if self.agent_filter == AgentFilter::OtherVersion { &self.available_agent } else { &rusqlite::types::Null };
         let sha: &dyn ToSql = if self.agent_filter == AgentFilter::OtherBinary { &self.available_sha256 } else { &rusqlite::types::Null };
         [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id,
-            &self.now, &self.overview, version, &self.ou, &self.state, &self.controls, &self.status, sha]
+            &self.now, &self.overview, version, &self.ou, &self.state, &self.controls, &self.status, sha, &self.admin]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -248,6 +271,9 @@ impl View {
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
         if !self.status.is_empty() { let _ = write!(s, "&amp;state={}", self.status); }
+        if self.admin != -2 {
+            s.push_str(match self.admin {1=>"&amp;admin=yes",0=>"&amp;admin=no",_=>"&amp;admin=unknown"});
+        }
         match self.agent_filter {
             AgentFilter::OtherVersion => s.push_str("&amp;agent=other"),
             AgentFilter::OtherBinary => s.push_str("&amp;agent=binary"),
@@ -286,6 +312,13 @@ impl View {
         }
         s.push_str("</select></label>");
         s.push_str(&ou_select(c, &self.ou, false));
+        if matches!(self.path.as_str(), "/hosts"|"/users") {
+            s.push_str(r#"<label>Admin<select name="admin">"#);
+            for (id,key,label) in [(-2,"","Vše"),(1,"yes","Ano"),(0,"no","Ne"),(-1,"unknown","Nezjištěno")] {
+                option(&mut s,key,label,self.admin==id);
+            }
+            s.push_str("</select></label>");
+        }
         if !matches!(self.path.as_str(), "/web"|"/mcp") {
             s.push_str(r#"<label>Závažnost<select name="min">"#);
             for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Jen vysoká")] {
@@ -295,7 +328,7 @@ impl View {
         }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") {
             s.push_str(r#"<label>Stav nálezu<select name="state">"#);
-            for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("short","Krátkodobé")] {
+            for (key, name) in [("all","Vše včetně vyřešených"),("active","Jen aktivní"),("open","Nové a zmírněné"),("new","Nové"),("violation","Porušení politiky admin práv"),("mitigated","Zmírněné politikou"),("accepted","Přijaté"),("resolved","Vyřešené"),("short","Krátkodobé")] {
                 option(&mut s, key, name, self.state == key);
             }
             s.push_str("</select></label>");

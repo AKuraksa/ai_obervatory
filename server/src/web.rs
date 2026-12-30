@@ -596,6 +596,13 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let mut b = format!(r#"<div class="overview"><div class="heading"><h1>Přehled</h1>{}</div>"#, agent_notice(c, v));
     b.push_str(&v.panel(c));
     b.push_str(r#"<div class="totals">"#);
+    let violations = v.count(c, "SELECT COUNT(*) FROM finding_rows WHERE active=1 AND last_seen>=?1
+        AND admin_violation=1");
+    if violations > 0 {
+        let _ = write!(b, r#"<a class="high" href="/findings{}&amp;state=violation"><div class="v">{violations}</div><div class="l">Admin práva · porušení firemní politiky</div></a>"#, v.base(3));
+    }
+    let admins = v.count(c, "SELECT COUNT(DISTINCT user) FROM admin_ai");
+    let outside = v.count(c, "SELECT COUNT(DISTINCT user) FROM admin_ai WHERE mitigated_by=''");
     let pct = if hosts > 0 { ai_hosts * 100 / hosts } else { 0 };
     let high_filters = v.base(3);
     let all = v.base(0);
@@ -614,7 +621,8 @@ pub fn overview(c: &Connection, v: &View) -> String {
         <a href="/hosts{all}&amp;state=stop">Agent zastaven {stopped}</a> ·
         <a href="/hosts{all}&amp;state=missing">Nedostupná {missing}</a></div></div>
         <div><div class="v">{ai_hosts}</div><div class="l">Stanice s AI ({pct} %)</div></div>
-        <div><div class="v">{ai_users}</div><div class="l">Uživatelé s AI</div></div></div>"#);
+        <div><div class="v">{ai_users}</div><div class="l">Uživatelé s AI</div></div>
+        <a href="/users{all}&amp;admin=yes"><div class="v">Admini s AI: {admins}</div><div class="l">mimo výjimky {outside}</div></a></div>"#);
 
     let _ = write!(b, r#"<div class="grid2 attention"><div><div class="heading"><h2>Riziková nastavení</h2>
         <a href="/findings{filters}">Všechna rizika →</a></div>"#);
@@ -748,6 +756,10 @@ fn status_badge(status: &str, since: i64) -> String {
     format!(r#"<span class="b {class}">{label}</span> <span class="muted">od {}</span>"#, ts(since))
 }
 
+fn admin_label(value: Option<bool>) -> &'static str {
+    match value { Some(true) => "Ano", Some(false) => "Ne", None => "Nezjištěno" }
+}
+
 pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
@@ -766,6 +778,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         ("version", "Verze agenta", "4"),
         ("last", "Poslední hlášení", "6"),
         ("user", "Přihlášení", "7"),
+        ("admin", "Admin", "19"),
         ("risk", "Rizika", "9"),
         ("count", "AI nástrojů", "8"),
         ("os", "Systém", "3"),
@@ -775,7 +788,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn,h.https,h.station_fingerprint IS NOT NULL,
-                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname),h.status,h.since,h.agent_sha256
+                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname),h.status,h.since,h.agent_sha256,h.admin
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
@@ -799,13 +812,14 @@ pub fn hosts(c: &Connection, v: &View) -> String {
             Some(_) => r#"<span class="b ok">Shodná verze</span>"#,
             None => "",
         };
+        let admin = admin_label(r.get(18)?);
         let sha: String = r.get(17)?;
         let binary = if !sha.is_empty() && v.available_sha256.as_ref().is_some_and(|offered| offered != &sha) {
             r#"<span class="b medium">Jiná binárka</span>"#
         } else { "" };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td><td>{status}</td>
             <td>{}</td><td>{badge} {binary}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
-            <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
+            <td>{users}</td><td>{admin}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
             host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
             esc(&os), esc(&ip));
@@ -830,6 +844,7 @@ pub fn users(c: &Connection, v: &View) -> String {
         ("user", "Uživatel", "1"),
         ("ou", "Oddělení/OU", "8"),
         ("host", "Stanice", "2 COLLATE station"),
+        ("admin", "Admin", "10"),
         ("count", "AI nástrojů", "3"),
         ("tools", "Nástroje", "4"),
         ("risk", "Rizika", "5"),
@@ -841,8 +856,11 @@ pub fn users(c: &Connection, v: &View) -> String {
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=3),
            (SELECT COUNT(*) FROM findings f WHERE f.user=u.user AND active=1 AND state='new' AND control=0 AND severity=2),
            (SELECT COALESCE(SUM(seconds),0) FROM usage s WHERE s.user=u.user),
-           COALESCE(o.ou,''),COALESCE(o.dn,'')
-         FROM (SELECT user, GROUP_CONCAT(DISTINCT hostname ORDER BY hostname COLLATE station) AS hosts FROM matches WHERE user!='' GROUP BY user) u
+           COALESCE(o.ou,''),COALESCE(o.dn,''),u.admin
+         FROM (SELECT m.user, GROUP_CONCAT(DISTINCT m.hostname ORDER BY m.hostname COLLATE station) AS hosts,
+                   MAX(s.is_admin) AS admin FROM matches m LEFT JOIN session_rights s
+                   ON m.hostname=s.hostname AND m.user=s.user COLLATE NOCASE
+               WHERE m.user!='' GROUP BY m.user HAVING ?17=-2 OR COALESCE(admin,-1)=?17) u
          LEFT JOIN user_ous o ON o.rowid=(SELECT rowid FROM user_ous WHERE user=u.user ORDER BY last_seen DESC, hostname LIMIT 1)";
     let table = v.table(c, "users", sql, columns, "5 DESC,7 DESC,3 DESC,1", "Žádné odpovídající záznamy.", |r, body| {
         let (u, hosts, n, names, high, med, secs) = (
@@ -852,7 +870,7 @@ pub fn users(c: &Connection, v: &View) -> String {
         );
         let hosts = hosts.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(host_link).collect::<Vec<_>>().join(", ");
         let risk = format!("{}{}", if high > 0 { format!("<span class=\"b high\">{high} vys.</span> ") } else { String::new() }, if med > 0 { format!("<span class=\"b medium\">{med} stř.</span>") } else { String::new() });
-        let _ = write!(body, "<tr><td>{}</td><td>{}</td><td>{hosts}</td><td class=\"num\">{n}</td><td>{}</td><td>{risk}</td><td class=\"num\">{}</td></tr>", user_link(&u), department(&r.get::<_, String>(7)?, &r.get::<_, String>(8)?), esc(&names.unwrap_or_default().replace(',', ", ")), dur(secs));
+        let _ = write!(body, "<tr><td>{}</td><td>{}</td><td>{hosts}</td><td>{}</td><td class=\"num\">{n}</td><td>{}</td><td>{risk}</td><td class=\"num\">{}</td></tr>", user_link(&u), department(&r.get::<_, String>(7)?, &r.get::<_, String>(8)?), admin_label(r.get(9)?), esc(&names.unwrap_or_default().replace(',', ", ")), dur(secs));
         Ok(())
     });
     layout("Uživatelé", "/users", &format!("<h1>Uživatelé</h1>{panel}{table}"))
@@ -1004,10 +1022,19 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
          <div><dt>Verze agenta</dt><dd>{}{fingerprint}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
          <div><dt>Poslední hlášení</dt><dd>{} ({}) · {channel}</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
         department(&ou, &dn), esc(&dom), esc(&os), esc(&ip),
-        sessions.iter().map(|s| format!("{} <span class=\"muted\">({})</span>", user_link(&s.user), esc(&s.state))).collect::<Vec<_>>().join(", "),
+        sessions.iter().map(|s| format!("{} <span class=\"muted\">({}, admin: {})</span>", user_link(&s.user), esc(&s.state), admin_label(s.local_admin))).collect::<Vec<_>>().join(", "),
         profiles.iter().map(|u| user_link(u)).collect::<Vec<_>>().join(", "),
         esc(&ver), ts(first), ts(last), ago(last, now)
     );
+    let members: String = c.query_row("SELECT local_admins FROM hosts WHERE hostname=?1", [h], |r|r.get(0)).ok()?;
+    let members: Vec<String> = serde_json::from_str(&members).unwrap_or_default();
+    b.push_str("<h2>Členové místní skupiny Administrators</h2>");
+    if members.is_empty() { b.push_str("<p>Žádní hlášení členové.</p>"); }
+    else {
+        b.push_str("<ul>");
+        for name in members { let _ = write!(b, "<li>{}</li>", esc(&name)); }
+        b.push_str("</ul>");
+    }
     b.push_str("<h2>Zapnutí a vypnutí stanice (7 dní)</h2>");
     let pending = (status == "missing" && !recorded).then_some(since);
     b.push_str(&station_history(c, v, pending).unwrap_or_else(|_| empty("Historii nelze načíst.")));
@@ -1135,7 +1162,7 @@ fn csv_cell(s: &str) -> String {
 
 pub fn export(c: &Connection, kind: &str) -> Option<String> {
     let sql = match kind {
-        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn FROM hosts ORDER BY hostname COLLATE station",
+        "hosts" => "SELECT hostname, domain, os, agent_version, ip, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), sessions, computer_ou, computer_dn, local_admins FROM hosts ORDER BY hostname COLLATE station",
         "users" => "SELECT user, ou AS user_ou, dn AS user_dn, hostname, datetime(last_seen,'unixepoch','localtime') FROM user_ous o WHERE rowid=(SELECT rowid FROM user_ous WHERE user=o.user ORDER BY last_seen DESC, hostname LIMIT 1) ORDER BY user",
         "installs" => "SELECT hostname, user, tool, name, category, version, source, sessions_7d, datetime(last_used,'unixepoch','localtime') FROM installs ORDER BY hostname COLLATE station, user, name",
         "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,

@@ -69,19 +69,24 @@ pub fn detail(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
         let state = field("state")?;
         let active = r.get::<_, bool>("active")?;
         let source = field("mitigated_by")?;
-        let display = if active && !source.is_empty() { "mitigated" } else { &state };
+        let accepted_admin = code == crate::admin::CODE && state == "accepted";
+        let display = if active && !source.is_empty() && !accepted_admin { "mitigated" } else { &state };
         let title = field("title")?;
+        let origin = if code == crate::admin::CODE { "Vyhodnocení serveru" } else { "Nález agenta" };
         let heading = advice.map_or(title.as_str(), |a| a.title);
         let mut b = format!(r#"<article class="advice"><a href="/findings">← Rizika</a>
             <h1>{}</h1><p>{} · {} · <code>{}</code></p>
             <dl class="facts"><div><dt>Stanice</dt><dd>{}</dd></div><div><dt>Uživatel</dt><dd>{}</dd></div>
-            <div><dt>Nástroj</dt><dd>{}</dd></div><div><dt>Nález agenta</dt><dd>{}</dd></div>
+            <div><dt>Nástroj</dt><dd>{}</dd></div><div><dt>{origin}</dt><dd>{}</dd></div>
             <div><dt>Zdroj</dt><dd>{}</dd></div><div><dt>Naposledy hlášeno</dt><dd>{}</dd></div></dl>
             <p class="mono">{}</p>"#, esc(heading), sev(if control || !source.is_empty() { 0 } else { r.get("severity")? }),
             status(display, control), esc(&code), esc(&field("hostname")?), esc(&field("user")?),
             esc(&field("tool")?), esc(&title), esc(&field("source")?), ts(r.get("last_seen")?), esc(&field("detail")?));
         if !source.is_empty() {
             let _ = write!(b, r#"<div class="banner">{}</div>"#, policy(&source, r.get("raw_severity")?));
+        }
+        if accepted_admin && !source.is_empty() {
+            let _ = write!(b, r#"<p class="note">{}</p>"#, esc(&field("note")?));
         }
         if !active { b.push_str("<p>Poslední hlášení už nález neobsahuje.</p>"); }
         if let Some(a) = advice { b.push_str(&explain(a)); }

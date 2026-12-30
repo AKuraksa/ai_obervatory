@@ -289,6 +289,9 @@ pub const MIGRATIONS: &[&str] = &[
      ) WITHOUT ROWID;",
     // Older stations have no binary fingerprint to compare.
     "ALTER TABLE hosts ADD COLUMN agent_sha256 TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE hosts ADD COLUMN local_admins TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE findings ADD COLUMN admin_violation INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE webhook_queue ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -357,7 +360,7 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<i64> {
     Ok(version)
 }
 
-fn day_of(ts: i64) -> String {
+pub fn day_of(ts: i64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(ts, 0)
@@ -449,9 +452,10 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
 fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
     config: Option<&crate::notify::Config>, alert: &mut crate::notify::Alert) -> rusqlite::Result<()> {
     tx.execute("UPDATE hosts SET domain=?2,os=?3,agent_version=?4,sessions=?5,profiles=?6,errors=?7,
-        computer_dn=?8,computer_ou=?9 WHERE hostname=?1",
+        computer_dn=?8,computer_ou=?9,local_admins=?10 WHERE hostname=?1",
         params![host, r.domain, r.os, r.agent_version, json(&r.sessions), json(&r.profiles), json(&r.errors),
-            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>()])?;
+            r.computer_dn.chars().take(1024).collect::<String>(), r.computer_ou.chars().take(512).collect::<String>(),
+            json(&r.local_admins.iter().take(proto::MAX_LOCAL_ADMINS).collect::<Vec<_>>())])?;
     tx.execute("DELETE FROM user_ous WHERE hostname=?1", [host])?;
     {
         let mut st = tx.prepare("INSERT OR REPLACE INTO user_ous(hostname,user,dn,ou,last_seen) VALUES (?,?,?,?,?)")?;
@@ -484,14 +488,15 @@ fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
         }
     }
 
+    let admins = crate::admin::snapshot(tx, host, &r.sessions, now, config, alert)?;
     // Replace the active set atomically, even for reports in the same second.
     tx.execute("UPDATE findings SET active=0 WHERE hostname=?1 AND active=1", [host])?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11)
+            "INSERT INTO findings (hostname, user, tool, code, detail, severity, title, source, first_seen, last_seen, active, mitigated_by, raw_severity, admin_violation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, ?10, ?11, ?12)
              ON CONFLICT(hostname, user, tool, code, detail) DO UPDATE SET severity=?6, title=?7, source=?8, last_seen=?9, active=1,
-                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity",
+                mitigated_by=excluded.mitigated_by, raw_severity=excluded.raw_severity, admin_violation=excluded.admin_violation",
         )?;
         let mut state = tx.prepare(
             "INSERT INTO finding_states(hostname,user,code,detail,changed_at) VALUES (?,?,?,?,?)
@@ -504,15 +509,16 @@ fn snapshot(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
              ON CONFLICT(decision) WHERE closed_at IS NULL DO UPDATE SET tool=excluded.tool,level=excluded.level
              WHERE tool!=excluded.tool OR level!=excluded.level"
         )?;
-        for f in &r.findings {
+        let agent = r.findings.iter().filter(|f| f.code != crate::admin::CODE).map(|f| (f, false));
+        for (f, violation) in agent.chain(admins.iter().map(|(f, violation)| (f, *violation))) {
             let opened = state.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now])?;
-            if opened == 1 {
+            if opened == 1 && f.code != crate::admin::CODE {
                 if let Some(config) = config { alert.record(config, f); }
             }
             period.execute(params![host, f.user.as_deref().unwrap_or(""), f.code, f.detail, now,
                 f.tool, if f.is_mitigated() { 0 } else { f.severity.rank() }])?;
             st.execute(params![host, f.user.clone().unwrap_or_default(), f.tool, f.code, f.detail, f.severity.rank(), f.title, f.source, now,
-                f.mitigated_by, f.raw_severity.map(proto::Severity::rank)])?;
+                f.mitigated_by, f.raw_severity.map(proto::Severity::rank), violation])?;
         }
     }
     // A decision is shared across tool names. Resolve once the entire key disappears.

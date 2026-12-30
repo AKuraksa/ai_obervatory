@@ -100,8 +100,10 @@ impl Message {
         let mut visible = BTreeMap::<String,BTreeSet<String>>::new();
         let mut totals = [0;4];
         let mut risks = Risks::default();
+        let mut violation = false;
         for (host,payload) in events {
             let event: Alert = serde_json::from_str(&payload)?;
+            violation |= event.policy_violation;
             for (count,n) in totals.iter_mut().zip(event.counts) { *count += n; }
             for (code,level) in event.risks { risks.add(code,level,host.clone()); }
             if event.include_host { visible.entry(host.clone()).or_default().extend(event.users); }
@@ -119,9 +121,15 @@ impl Message {
         let remaining_hosts = if hosts.is_empty() { 0 } else { station_count-hosts.len() };
         let hostname = if station_count == 1 { hosts.pop() } else { None };
         let [info,low,medium,high] = totals;
+        let mut risks = risks.sorted();
+        if violation {
+            for risk in risks.iter_mut().filter(|r| r.code == crate::admin::CODE) {
+                risk.title = crate::admin::VIOLATION.into();
+            }
+        }
         Ok(Self::Findings {
             at, total: totals.iter().sum(), counts: Counts { info,low,medium,high },
-            station_count, hosts, remaining_hosts, hostname, risks: risks.sorted(),
+            station_count, hosts, remaining_hosts, hostname, risks,
             users: (!names.is_empty()).then(|| names.into_iter().collect()),
         })
     }
