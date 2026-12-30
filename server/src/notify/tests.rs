@@ -362,6 +362,31 @@ async fn authenticated_test_post_and_error_history_never_expose_credentials() {
 }
 
 #[tokio::test]
+async fn web_upload_only_notifies_once_per_service_account_station_and_day() {
+    let (url,mut messages)=receiver(false).await;
+    let st=state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","0"),("AO_NOTIFY_DETAIL","users")])));
+    receive(&st,r#"{"hostname":"DISABLED","web_use":[{"domain":"example.test","bytes_sent":21000000}]}"#).await;
+    assert_eq!(queued(&st).await,0);
+    st.db.lock().await.execute_batch("INSERT INTO settings VALUES ('AO_NOTIFY_WEB_UPLOAD','1',1,'admin')").unwrap();
+    receive(&st,r#"{"hostname":"PC","report_id":"a","web_use":[{"browser":"Edge","domain":"a.test","service":"Demo","user":"Eva","bytes_sent":12000000}]}"#).await;
+    assert_eq!(queued(&st).await,0);
+    for _ in 0..2 {
+        receive(&st,r#"{"hostname":"PC","report_id":"b","web_use":[{"browser":"Chrome","domain":"b.test","service":"Demo","user":"Eva","bytes_sent":8000000}]}"#).await;
+    }
+    receive(&st,r#"{"hostname":"PC","report_id":"c","web_use":[{"browser":"Chrome","domain":"b.test","service":"Demo","user":"Eva","bytes_sent":8000000}]}"#).await;
+    assert_eq!(queued(&st).await,1);
+    assert!(dispatch(&st,3).await.unwrap());
+    let body=messages.recv().await.unwrap();
+    assert_eq!(body["risks"][0]["code"],"web.large-upload");
+    assert_eq!(body["users"][0],"Eva");
+    assert!(!body.to_string().contains("b.test"));
+    let c=st.db.lock().await;
+    assert_eq!(c.query_row("SELECT SUM(bytes_sent) FROM web_use_daily WHERE hostname='PC'",[],|r|r.get::<_,i64>(0)).unwrap(),28_000_000);
+    db::cleanup(&c,crate::now()+9*86400,7).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM web_upload_alerts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+}
+
+#[tokio::test]
 async fn forbidden_admin_overtakes_open_batch_once() {
     let (url,mut messages)=receiver(false).await;
     let st=state(Some(configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","30")])));

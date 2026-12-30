@@ -146,6 +146,26 @@ async fn receiver() -> (String, tokio::sync::mpsc::Receiver<serde_json::Value>) 
 }
 
 #[tokio::test]
+async fn web_upload_settings_apply_to_existing_data_and_do_not_reset_retention() {
+    with_server(&[], |client| {
+        let report:proto::Report=serde_json::from_str(r#"{"hostname":"WEB","web_use":[
+            {"domain":"demo.test","service":"Demo","browser":"Edge","user":"Eva","bytes_sent":15000000}]}"#).unwrap();
+        crate::db::ingest(&mut client.st.db.blocking_lock(),&report,"127.0.0.1",now()).unwrap();
+        assert!(client.page("data").contains("AO_WEB_UPLOAD_MB"));
+        assert_eq!(client.submit(&[("group","data"),("AO_RETENTION_DAYS","30")]).status,303);
+        let page=|path|client.send("GET",path,Some(&admin()),"",None);
+        assert!(!page("/web").body.contains("class=\"b high\">Velké odeslání"));
+        assert_eq!(client.submit(&[("group","web_upload"),("AO_WEB_UPLOAD_MB","0")]).status,400);
+        assert_eq!(client.submit(&[("group","web_upload"),("AO_WEB_UPLOAD_MB","15"),("AO_NOTIFY_WEB_UPLOAD","1")]).status,303);
+        assert!(page("/web").body.contains("class=\"b high\">Velké odeslání"));
+        assert!(page("/user?name=Eva").body.contains("demo.test"));
+        assert!(page("/export/web_use.csv").body.contains("15000000"));
+        assert!(client.audit().contains("AO_WEB_UPLOAD_MB"));
+        assert_eq!(client.st.settings.retention(),30);
+    }).await;
+}
+
+#[tokio::test]
 async fn admin_policy_refreshes_existing_rows_and_preserves_decisions() {
     with_server(&[], |client| {
         assert!(client.page("admin").contains("Admin práva"));

@@ -28,6 +28,7 @@ use axum::Extension;
 mod coverage;
 mod db;
 mod web;
+mod web_usage;
 mod filters;
 mod risks;
 mod history;
@@ -331,6 +332,7 @@ async fn p_user(State(st): State<Shared>, Extension(actor): Extension<Actor>, Qu
             SELECT 1 FROM user_ous WHERE user=?1 UNION ALL SELECT 1 FROM installs WHERE user=?1
             UNION ALL SELECT 1 FROM activity WHERE user=?1 UNION ALL SELECT 1 FROM usage WHERE user=?1
             UNION ALL SELECT 1 FROM mcp WHERE user=?1 UNION ALL SELECT 1 FROM findings WHERE user=?1
+            UNION ALL SELECT 1 FROM web_use_daily WHERE user=?1
             UNION ALL SELECT 1 FROM hosts,json_each(sessions) WHERE value->>'user'=?1
             UNION ALL SELECT 1 FROM hosts,json_each(profiles) WHERE value=?1)",
             [&q["name"]], |r| r.get::<_, bool>(0));

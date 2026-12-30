@@ -37,7 +37,7 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 | **Změny nastavení hned** | upozornění Windows na změnu souborů s nastavením a firemních politik (HKLM). Po ~2 s klidu agent znovu naskenuje a při změně nálezů nebo MCP serverů pošle hlášení hned, nejvýš jedno mimořádné za 30 s | zapnutý `bypassPermissions` je na nástěnce do pár sekund, jeho vypnutí také |
 | Webové AI | DNS dotazy známých prohlížečů a mezipaměť DNS stanice (vzorek každých 5 min) | chatgpt.com v Chrome, claude.ai v Edge… |
 | AI v prohlížečích | politiky vestavěných funkcí: Copilot v Edge, Gemini v Chrome, Leo v Brave, chatbot ve Firefoxu | „Gemini v Chrome vypnut politikou počítače“ |
-| Provoz prohlížečů s webovými AI | síťové události ETW jádra (TCP i UDP/QUIC) procesů prohlížečů. Adresa se počítá, jen když přišla z odpovědi DNS na doménu z katalogu za posledních 10 minut. Minuta je aktivní nad 4 KB provozu, karta otevřená na pozadí se nepočítá. Jen počty bajtů a minut. Nástěnka je zatím nezobrazuje | Chrome, chatgpt.com, `FIRMA\novak`: 12 aktivních minut, odesláno 5 MB, přijato 80 MB |
+| Provoz prohlížečů s webovými AI | síťové události ETW jádra (TCP i UDP/QUIC) procesů prohlížečů. Adresa se počítá, jen když přišla z odpovědi DNS na doménu z katalogu za posledních 10 minut. Minuta je aktivní nad 4 KB provozu, karta otevřená na pozadí se nepočítá. Jen počty bajtů a minut. | Chrome, chatgpt.com, `FIRMA\novak`: 12 aktivních minut, odesláno 5 MB, přijato 80 MB |
 | AI rozšíření prohlížečů | názvy složek rozšíření v profilech Chrome, Edge a Brave, ID doplňků z `extensions.json` Firefoxu, politiky `ExtensionInstallForcelist`, `ExtensionInstallBlocklist` a `ExtensionInstallAllowlist`. Hlásí jen rozšíření z katalogu (zatím Grammarly, DeepL a LanguageTool, jen s ID ověřenými v obchodě) | „Grammarly (rozšíření Edge)“, verze, přístup ke všem stránkám |
 | AI weby nainstalované jako aplikace | záznamy odinstalace s `--uninstall-app-id` (Chrome, Edge, Brave) | „ChatGPT (webová aplikace, Chrome)“ |
 | DNS přes HTTPS | politiky `DnsOverHttpsMode` (Chrome, Edge, Brave) a `DNSOverHTTPS` (Firefox) | „Edge používá DNS přes HTTPS: data o webových AI mohou chybět“ |
@@ -199,6 +199,12 @@ Místo `AO_LDAP_CA` lze použít `AO_LDAP_PIN` s otiskem SHA-256 koncového cert
 
 Bez servisního účtu se ztráta členství projeví až při dalším přihlášení, nejpozději po `AO_LDAP_MAX_SESSION`. Pokud servisní účet nesmí číst uživatele v základu hledání, kontrola by je vyhodnotila jako bez členství. Výsledek proto ověřte v náhledu členů.
 
+### Velké odeslání do webové AI
+
+V **Nastavení → Data → Webové AI** lze změnit práh velkého odeslání a zapnout upozornění. Výchozí práh je 20 MB (20 000 000 bajtů). Server sčítá odeslané bajty téhož účtu na stejné stanici pro jednu službu za kalendářní den podle času serveru. Počítá všechny prohlížeče a domény služby. Nepřiřazené přenosy eviduje zvlášť za stanici. Objem zahrnuje i režii komunikace a nedokládá odeslání souboru.
+
+Při dosažení prahu se řádek zvýrazní. Změna prahu upraví zobrazení i pro starší dny. Upozornění `web.large-upload` je ve výchozím stavu vypnuté. Po zapnutí se při dosažení prahu novou dávkou zařadí nejvýše jednou za daný den, účet, stanici a službu do běžné fronty upozornění. V `server.env` mají přednost `AO_WEB_UPLOAD_MB` (1 až 1 000 000) a `AO_NOTIFY_WEB_UPLOAD` (1 zapne, 0 vypne). Údaje o provozu podléhají stejné retenci jako vzorky DNS.
+
 ### Upozornění
 
 Bez nastaveného kanálu server nic neposílá. Kanály nastavte v **Nastavení → Upozornění**, nebo v `server.env` (má přednost). Lze zapnout libovolnou kombinaci. **Zprávy pro Telegram, Slack, Discord a Teams procházejí cloudem dané služby.** Adresy webhooků a token bota chraňte jako hesla. Tlačítko **Odeslat zkušební zprávu** pošle zprávu hned, i před uložením. Uložený kanál začne doručovat do několika sekund.
@@ -321,7 +327,7 @@ Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých zm�
 
 ## Nástěnka
 
-**Nabídka:** Monitoring (Přehled, Stanice, Pokrytí, Webové AI), Inventář (Uživatelé, Nástroje, MCP servery), Rizika (Rizika, Příkazy agentů, Katalog rizik). Správce navíc vidí Správu s Auditem a Nastavením (Přihlášení, Účty, Upozornění, Stav upozornění, Zabezpečení, Data).
+**Nabídka:** Monitoring (Přehled, Stanice, Pokrytí, Webové AI), Inventář (Uživatelé, Nástroje, MCP servery), Rizika (Rizika, Příkazy agentů, Katalog rizik). Správce navíc vidí Správu s Auditem a Nastavením (Přihlášení, Účty, Upozornění, Stav upozornění, Admin práva, Zabezpečení, Data).
 
 **Ovládání.** Všechny stránky mají stejné filtry: období, OU včetně podřízených oddělení, nástroj, závažnost a hledání ve stanici, uživateli i příkazu. Sloupce lze řadit, tabulky se stránkují a odkaz s filtry lze poslat dál. Stanice se řadí přirozeně (LAB2 před LAB10). Tabulky lze exportovat do CSV pro Excel (oddělovač `;`). Grafy jsou pod tabulkami. Při jediném denním souhrnu ukazují počty, od druhého dne časový průběh za 90 dní.
 
@@ -340,11 +346,11 @@ Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých zm�
 ### Další stránky
 
 - **Stanice**: stav (Online, Vypnuto, Agent zastaven, Nedostupná) a od kdy platí, OU, verze agenta, štítky „bez klíče“ a „nešifrováno“, počet AI nástrojů. Detail stanice ukazuje inventář, nálezy, MCP servery, dobu běhu, webové AI s prohlížečem, čas startu Windows, historii stavů za 7 dní a vazbu klíče. Dole je **Smazat data stanice…** (nevratné, agent při dalším hlášení založí nový záznam). Ve Stanicích je i stažení agenta a skriptů.
-- **Pokrytí**: stanice bez hlášení déle než 24 hodin nebo 7 dní. Po nahrání exportu počítačů z AD (CSV, příkaz je na stránce) ukáže procento pokrytí a počítače bez agenta.
+- **Pokrytí** ukazuje stanice bez hlášení déle než 24 hodin nebo 7 dní. Uvádí i prohlížeče, kde není vypnuté DNS přes HTTPS (DoH) a mohou chybět údaje o webových AI. Po nahrání exportu počítačů z AD (CSV, příkaz je na stránce) ukáže procento pokrytí a počítače bez agenta.
 - **Rizika**: nález otevřete kliknutím na název. Detail vysvětlí riziko a postup nápravy s ukázkou. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Nález, který v hlášení chybí, server označí jako vyřešený, při návratu ho znovu otevře. Přijetí platí i po dočasném zmizení. Vyřešené nálezy jsou šedě za aktivními, volba **Jen aktivní** je skryje. Žádoucí nastavení najdete volbou **Vše včetně info**.
 - **Příkazy agentů**: ve výchozím stavu střední a vyšší závažnost, opakované příkazy sloučené s počtem, dlouhý příkaz lze rozbalit.
 - **Katalog rizik**: vysvětlení všech nálezů a štítků příkazů a MCP.
-- **Webové AI**: rozpis služeb po stanicích a prohlížečích. CSV má řádek za stanici, den a doménu se sloupcem `browsers`.
+- **Webové AI** ukazují aktivní minuty, odeslané a přijaté MB podle služby, prohlížeče a uživatele. Největší odesílatelé jsou nahoře. Při souběhu se minuty jednotlivých domén a prohlížečů sčítají. Denní přehled je i v detailu uživatele a stanice. Den určuje čas hlášení převedený na místní čas serveru. Pokud čas chybí nebo se odchyluje o víc než sedm dní, použije se den přijetí. Export `web_use.csv` uvádí přesné počty bajtů a minut za den, stanici, účet, prohlížeč a doménu. Původní `web.csv` zachovává vzorky DNS se sloupcem `browsers`.
 
 Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (měřeno na syntetických datech). Formuláře odmítají požadavky z cizího původu podle hlaviček `Sec-Fetch-Site` a `Origin`.
 
@@ -462,7 +468,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 263 testů prošlo (113 agent, 11 protokol, 133 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 291 testů prošlo (135 agent, 12 protokol, 138 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -490,6 +496,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Nastavení v nástěnce | uložení bez restartu, přednost `server.env`, neplatné hodnoty, tajné hodnoty mimo HTML a audit, testy AD, ukončení relací při ztrátě členství |
 | Stav a dostupnost stanic | `start`, `stop`, `shutdown`, `resume`, prodleva upozornění, hromadný restart 300 stanic. Skutečné vypnutí, spánek a obnova snapshotu neověřeny |
 | Upozornění | všech pět formátů, slučování, pořadí, výpadky a vypršení. Slack, Discord, Teams a obecný webhook proti skutečné službě neověřeny |
+| Měření webových AI na serveru | Migrace nad existující databází, opakované i závěrečné dávky, retence, filtry, CSV, práh a lokální webhook. Testováno se syntetickými hlášeními. Ve VM neověřeno. |
 | Webové AI podle prohlížeče, politiky Brave a Firefoxu | přiřazení dotazů, souběh prohlížečů, migrace, CSV, pravidla přednosti politik. Ve VM zbývá ověřit, že ETW přiřadí dotaz procesu prohlížeče, a shodu s `brave://policy` a `about:policies` |
 | Provoz prohlížečů, AI rozšíření, webové aplikace, DoH | aktivní minuty a práh pro kartu na pozadí, minuta rozdělená mezi dvě dávky, spool, adresy jen z čerstvých odpovědí DNS, rozložení dat síťové události, práce na paket (~0,1 µs v release), shody jen s katalogem, politiky rozšíření a DoH. Ruční `scan` na vývojové stanici: tři nálezy DoH bez politiky, žádné rozšíření z katalogu (žádné tam není). Skutečné síťové ETW, QUIC, DoH, zátěž CPU a RAM ve VM neověřeny |
 | Rozšíření editorů (Codex, Claude Code) | rozlišení podle cesty na vzorcích z vývojové stanice |

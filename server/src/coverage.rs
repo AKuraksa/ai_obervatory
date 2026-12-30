@@ -229,6 +229,26 @@ pub fn page(c: &Connection, now: i64, ou: &str) -> rusqlite::Result<String> {
         b.push_str("</table></div>");
     }
 
+    b.push_str(r#"<h2>Stanice, kde není vypnuté DNS přes HTTPS (DoH)</h2>
+        <p>V těchto prohlížečích mohou chybět údaje o webových AI. Automatický režim ani chybějící politika samy o sobě nepotvrzují použití DoH.</p>"#);
+    let mut doh = c.prepare("SELECT DISTINCT hostname,tool,code FROM findings JOIN hosts USING(hostname)
+        WHERE active=1 AND code IN ('browser.doh-on','browser.doh-auto','browser.doh-unmanaged')
+          AND (?1='' OR computer_ou=?1 OR instr(computer_ou, ?1 || '/')=1)
+        ORDER BY hostname COLLATE station,tool,code")?;
+    let mut rows = doh.query([ou])?;
+    let mut body = String::new();
+    while let Some(row) = rows.next()? {
+        let mode = match row.get::<_,String>(2)?.as_str() {
+            "browser.doh-on" => "Zapnuto",
+            "browser.doh-auto" => "Automaticky",
+            _ => "Bez politiky",
+        };
+        let _ = write!(body,"<tr><td>{}</td><td>{}</td><td>{mode}</td></tr>",
+            crate::web::host_link(&row.get::<_,String>(0)?), esc(proto::tool_name(&row.get::<_,String>(1)?)));
+    }
+    if body.is_empty() { b.push_str("<p>Žádné hlášené případy.</p>"); }
+    else { let _ = write!(b,r#"<div class="results"><table><tr><th>Stanice</th><th>Prohlížeč</th><th>DoH</th></tr>{body}</table></div>"#); }
+
     b.push_str("<h2>Počítače z Active Directory</h2>");
     if total == 0 {
         b.push_str("<p>Pro výpočet pokrytí a seznam chybějících počítačů nahrajte export z AD.</p>");

@@ -81,11 +81,11 @@ fn tags(s: &str) -> String {
     s.split(", ").filter(|t| !t.is_empty()).map(|t| format!("<span class=\"tag\">{}</span>", esc(t))).collect()
 }
 
-fn host_link(h: &str) -> String {
+pub(crate) fn host_link(h: &str) -> String {
     format!("<a href=\"/host/{}\">{}</a>", enc(h), esc(h))
 }
 
-fn user_link(u: &str) -> String {
+pub(crate) fn user_link(u: &str) -> String {
     if u.is_empty() {
         "<span class=\"muted\">celá stanice</span>".into()
     } else {
@@ -454,6 +454,14 @@ fn activity_table(c: &Connection, v: &View) -> String {
     })
 }
 
+fn category_label(category: &str) -> String {
+    match category {
+        "browser-extension" => r#"<span title="browser-extension">AI rozšíření prohlížeče</span>"#.into(),
+        "web-app" => r#"<span title="web-app">Webová aplikace</span>"#.into(),
+        other => esc(other),
+    }
+}
+
 fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
     let columns = &[
         ("host", "Stanice", "1 COLLATE station"),
@@ -483,7 +491,7 @@ fn installs_table(c: &Connection, v: &View, show_host: bool) -> String {
         let _ = write!(
             body,
             "<tr>{host_col}<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono muted\">{}</td><td class=\"num\">{}</td></tr>",
-            user_link(&u), tool_link(&tool, &name), esc(&cat), esc(&ver), sessions, esc(&src), ts(first)
+            user_link(&u), tool_link(&tool, &name), category_label(&cat), esc(&ver), sessions, esc(&src), ts(first)
         );
         Ok(())
     })
@@ -653,7 +661,7 @@ pub fn overview(c: &Connection, v: &View) -> String {
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?
         );
-        let _ = write!(body, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td></tr>", tool_link(&id, &name), esc(&cat), dur(secs));
+        let _ = write!(body, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td></tr>", tool_link(&id, &name), category_label(&cat), dur(secs));
         reach.push((name, h as u64));
         Ok(())
     });
@@ -899,7 +907,7 @@ pub fn tools(c: &Connection, v: &View) -> String {
         );
         let vers: String = vers.unwrap_or_default().split(',').take(5).collect::<Vec<_>>().join(", ");
         let risk = if risks > 0 { format!("<span class=\"b high\">{risks}</span>") } else { String::new() };
-        let _ = write!(body, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td><td>{risk}</td><td class=\"muted\">{}</td></tr>", tool_link(&id, &name), esc(&cat), dur(secs), esc(&vers));
+        let _ = write!(body, "<tr><td>{}</td><td class=\"muted\">{}</td><td class=\"num\">{h}</td><td class=\"num\">{u}</td><td class=\"num\">{}</td><td>{risk}</td><td class=\"muted\">{}</td></tr>", tool_link(&id, &name), category_label(&cat), dur(secs), esc(&vers));
         Ok(())
     });
     layout("Nástroje", "/tools", &format!("<h1>AI nástroje</h1>{panel}{table}"))
@@ -923,7 +931,10 @@ pub fn web(c: &Connection, v: &View) -> String {
         let _ = write!(body, "<tr><td>{}</td><td>{}</td><td class=\"num\">{days}</td><td class=\"num\">{}</td><td>{}</td></tr>", esc(&svc), host_link(&h), esc(&last), esc(&r.get::<_, String>(4)?));
         Ok(())
     });
-    let b = format!("<h1>Webové AI služby</h1>{panel}{DNS_NOTE}{table}");
+    let traffic = crate::web_usage::tables(c,v,true);
+    let b = format!(r#"<div class="heading"><h1>Webové AI služby</h1><div class="actions">
+        <a href="/export/web_use.csv">Provoz CSV</a><a href="/export/web.csv">DNS CSV</a></div></div>
+        {panel}{traffic}<h2>Dotazy DNS podle stanice</h2>{DNS_NOTE}{table}"#);
     layout("Webové AI", "/web", &b)
 }
 
@@ -1069,7 +1080,9 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
         Ok(())
     });
     b.push_str(&dns);
-    b.push_str("</div></div><h2>Příkazy spuštěné AI agenty</h2>");
+    b.push_str("</div></div>");
+    b.push_str(&crate::web_usage::tables(c,v,false));
+    b.push_str("<h2>Příkazy spuštěné AI agenty</h2>");
     b.push_str(&activity_table(c, v));
     if crate::auth::show_controls() {
         let _ = write!(b, r#"<section class="manage"><div><h2>Správa dat stanice</h2>
@@ -1112,6 +1125,7 @@ pub fn user(c: &Connection, v: &View) -> String {
     b.push_str(&mcp_table(c, v, true));
     b.push_str("<h2>Doba běhu</h2>");
     b.push_str(&usage_table(c, v));
+    b.push_str(&crate::web_usage::tables(c,v,false));
     b.push_str("<h2>Příkazy spuštěné AI agenty</h2>");
     b.push_str(&activity_table(c, v));
     layout(u, "/users", &b)
@@ -1173,6 +1187,8 @@ pub fn export(c: &Connection, kind: &str) -> Option<String> {
         "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC LIMIT 100000",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage ORDER BY day DESC, hostname COLLATE station",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
+        "web_use" => "SELECT day, hostname, service, browser, domain, user, active_minutes, bytes_sent, bytes_received
+            FROM web_use_daily ORDER BY day DESC,hostname COLLATE station,user,service,browser,domain",
         "web" => "SELECT day, hostname, service, domain, samples,
             (SELECT group_concat(browser, ', ' ORDER BY browser) FROM web_browsers b
              WHERE b.hostname=w.hostname AND b.day=w.day AND b.domain=w.domain) AS browsers

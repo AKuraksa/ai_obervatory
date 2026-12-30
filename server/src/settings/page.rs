@@ -187,7 +187,8 @@ pub fn render(st: &Shared, store: &Store, tab: &'static str, notice: Option<&Not
         "notify" => notifications(st, store, draft),
         "admin" => form(st, super::group("admin").unwrap(), store, draft, "", ""),
         "security" => form(st, super::group("security").unwrap(), store, draft, "", ""),
-        "data" => form(st, super::group("data").unwrap(), store, draft, "", ""),
+        "data" => form(st, super::group("data").unwrap(), store, draft, "", "")
+            + &form(st, super::group("web_upload").unwrap(), store, draft, "", ""),
         _ => login(st, store, draft),
     });
     layout("Nastavení", "/settings", &html)

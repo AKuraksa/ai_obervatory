@@ -292,6 +292,23 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE hosts ADD COLUMN local_admins TEXT NOT NULL DEFAULT '[]';
      ALTER TABLE findings ADD COLUMN admin_violation INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE webhook_queue ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;",
+    // Network counters are independent of DNS samples. A single upload can
+    // span several browser/domain rows of the same service.
+    "CREATE TABLE web_use_daily (
+        hostname TEXT NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+        day TEXT NOT NULL, user TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL,
+        service TEXT NOT NULL, active_minutes INTEGER NOT NULL, bytes_sent INTEGER NOT NULL,
+        bytes_received INTEGER NOT NULL,
+        PRIMARY KEY(hostname,day,user,browser,domain)
+     ) WITHOUT ROWID;
+     CREATE INDEX web_use_service ON web_use_daily(service,day);
+     CREATE INDEX web_use_user ON web_use_daily(user,day);
+     CREATE INDEX web_use_day ON web_use_daily(day);
+     CREATE TABLE web_upload_alerts (
+        hostname TEXT NOT NULL REFERENCES hosts(hostname) ON DELETE CASCADE,
+        day TEXT NOT NULL, user TEXT NOT NULL, service TEXT NOT NULL,
+        PRIMARY KEY(hostname,day,user,service)
+     ) WITHOUT ROWID;",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
@@ -441,6 +458,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
         )? == 1;
     if fresh {
         add_events(&tx, &host, r, now)?;
+        crate::web_usage::add(&tx, &host, r, now, config, &mut alert)?;
     }
     if let Some(config) = config {
         alert.enqueue(&tx, config, &host, now)?;
@@ -623,6 +641,8 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM web WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM web_use_daily WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM web_upload_alerts WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM finding_periods WHERE closed_at < ?1", [cutoff])?;
     conn.execute("DELETE FROM findings AS f WHERE active=0 AND last_seen < ?1 AND NOT EXISTS (
         SELECT 1 FROM finding_states s JOIN finding_periods p ON p.decision=s.id
@@ -654,7 +674,7 @@ pub fn delete_host_data(tx: &rusqlite::Transaction, host: &str) -> rusqlite::Res
     tx.execute("DELETE FROM webhook_queue WHERE batch_until IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM notification_events WHERE job=webhook_queue.id
     )", [])?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "user_ous", "finding_states", "webhook_queue", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "web_use_daily", "web_upload_alerts", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     Ok(())

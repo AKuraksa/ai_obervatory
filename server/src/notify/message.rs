@@ -32,6 +32,7 @@ impl Risks {
             let title = match code.as_str() {
                 super::STOPPED => "Agent zastaven bez vypnutí počítače",
                 super::OFFLINE => "Stanice dlouhodobě nedostupná",
+                crate::web_usage::UPLOAD => "Velké odeslání do webové AI za den",
                 _ => proto::advice::finding(&code).map(|a| a.title).unwrap_or(fallback),
             }.to_owned();
             Risk { code, title, severity, stations: hosts.len() }
@@ -139,6 +140,8 @@ impl Message {
         let mut url = config.dashboard.clone();
         let availability = matches!(&self, Self::Findings { risks, .. }
             if risks.iter().any(|r| matches!(r.code.as_str(), super::STOPPED | super::OFFLINE)));
+        let uploads = matches!(&self, Self::Findings { risks, .. }
+            if !risks.is_empty() && risks.iter().all(|r| r.code == crate::web_usage::UPLOAD));
         if let Self::Findings { hostname, users, hosts, remaining_hosts, .. } = &mut self {
             if config.detail != Detail::Users { *users = None; }
             if config.detail == Detail::Counts {
@@ -148,6 +151,8 @@ impl Message {
             }
             if let Some(host) = hostname {
                 url.push_str(&format!("/host/{}", crate::web::enc(host)));
+            } else if uploads {
+                url.push_str("/web");
             } else if availability {
                 url.push_str("/hosts");
             } else {

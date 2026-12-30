@@ -64,6 +64,11 @@ usage AS (
 web AS (
     SELECT * FROM main.web WHERE (?12='' OR hostname IN ou_hosts) AND day>=?2 AND (?3='' OR service=?3) AND (?5='' OR instr(lower(hostname),lower(?5)))
 ),
+web_traffic AS (
+    SELECT * FROM main.web_use_daily WHERE day>=?2 AND (?12='' OR hostname IN ou_hosts)
+      AND (?3='' OR service=?3) AND (?6='' OR hostname=?6) AND (?7='' OR user=?7)
+      AND (?5='' OR instr(lower(hostname),lower(?5)) OR instr(lower(user),lower(?5)))
+),
 browser_dns AS (
     SELECT hostname, day, domain, service, COALESCE(browser,'neurčeno') AS browser
     FROM web LEFT JOIN main.web_browsers USING(hostname,day,domain)
@@ -86,6 +91,7 @@ matches AS (
     UNION ALL SELECT hostname,user,tool FROM installs WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,user,tool FROM usage WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,user,client FROM mcp WHERE ?4=0 OR ?10=1
+    UNION ALL SELECT DISTINCT hostname,user,service FROM web_traffic WHERE ?4=0 OR ?10=1
     UNION ALL SELECT hostname,'',service FROM web WHERE ?4=0 OR ?10=1
 ),
 station_status AS (
@@ -436,7 +442,7 @@ const TOOLS: &str = "WITH RECURSIVE agents(name) AS (
 SELECT tool FROM installs UNION SELECT tool FROM findings
     UNION SELECT name FROM agents WHERE name IS NOT NULL UNION SELECT client FROM mcp
     UNION SELECT DISTINCT tool FROM daily_summary
-    UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web";
+    UNION SELECT DISTINCT tool FROM usage UNION SELECT DISTINCT service FROM web UNION SELECT DISTINCT service FROM web_use_daily";
 
 fn option(out: &mut String, value: &str, label: &str, selected: bool) {
     let attr = if selected { " selected" } else { "" };

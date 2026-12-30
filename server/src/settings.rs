@@ -188,6 +188,15 @@ pub static GROUPS: &[Group] = &[
             "1 až 31 536 000. Platí pro další požadavky všech přihlášených.")],
     },
     Group {
+        id: "web_upload", tab: "data", title: "Webové AI", whole: false, channel: None,
+        fields: &[
+            with(field("AO_WEB_UPLOAD_MB", "Velké odeslání za den (MB)", Kind::Number), "20",
+                "Součet za účet, stanici a službu přes všechny prohlížeče. 1 MB = 1 000 000 bajtů. Změna upraví zvýraznění i ve starších datech."),
+            with(field("AO_NOTIFY_WEB_UPLOAD", "Upozornit na velké odeslání", Kind::Flag), "",
+                "Při dosažení prahu odešle server nejvýše jedno upozornění za den pro daný účet, stanici a službu. Kanály nastavte v Upozorněních."),
+        ],
+    },
+    Group {
         id: "data",
         tab: "data",
         title: "Retence",
@@ -380,6 +389,9 @@ impl Live {
                 auth::idle_seconds(|_, d| d.into()).unwrap_or(28800)
             }
         };
+        if let Err(e) = crate::web_usage::threshold(&get("AO_WEB_UPLOAD_MB","20")) {
+            self.warn("web_upload", Some(format!("Platí výchozí práh 20 MB. {e}")));
+        }
         let retention = retention_days(&get).unwrap_or_else(|e| {
             eprintln!("Neplatná retence, platí {RETENTION} dní: {e}");
             self.warn("data", Some(format!("Platí výchozích {RETENTION} dní. {e}")));
@@ -445,6 +457,7 @@ fn candidate(live: &Live, store: &Store, group: &Group, form: &[(String, String)
 
 /// What a valid group turns into. Applied only after the whole group passed.
 enum Apply {
+    WebUpload,
     Admin,
     Directory(Option<auth::Directory>),
     Notifications(Option<notify::Config>, Vec<notify::Issue>),
@@ -457,6 +470,7 @@ fn validate(live: &Live, group: &Group, next: &Store) -> Result<Apply, String> {
     let get = live.getter(next, false);
     match group.id {
         "ad" => auth::Directory::parse(&get).map(Apply::Directory).map_err(String::from),
+        "web_upload" => crate::web_usage::threshold(&get("AO_WEB_UPLOAD_MB","20")).map(|_| Apply::WebUpload).map_err(String::from),
         "admin" => crate::admin::Policy::parse(&get("AO_ADMIN_POLICY","default"), &get("AO_ADMIN_EXCEPTIONS",""), now()).map(|_| Apply::Admin),
         "security" => auth::idle_seconds(&get).map(Apply::Idle).map_err(String::from),
         "data" => retention_days(&get).map(Apply::Retention).map_err(String::from),
@@ -533,6 +547,7 @@ fn save(st: &Shared, tx: &Transaction, actor: &Actor, group: &'static Group, for
     }
     actor.log(tx, "settings.change", &format!("{}: {}", group.id, changes.join("; ")))?;
     match apply {
+        Apply::WebUpload => live.warn("web_upload", None),
         Apply::Admin => {
             crate::admin::refresh(tx, at, st.notifications.get().as_deref())?;
             live.warn("admin", None);
