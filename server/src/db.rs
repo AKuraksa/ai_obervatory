@@ -323,12 +323,20 @@ pub const MIGRATIONS: &[&str] = &[
         )
      ) WHERE active=1 AND code='user.local-admin';
      CREATE INDEX admin_expiry ON findings(last_seen) WHERE code='user.local-admin' AND active=1;",
+    "ALTER TABLE activity ADD COLUMN score INTEGER NOT NULL DEFAULT 0 CHECK(score BETWEEN 0 AND 10);
+     CREATE TABLE command_alerts (
+        hostname TEXT NOT NULL, fingerprint BLOB NOT NULL, next_at INTEGER NOT NULL,
+        PRIMARY KEY(hostname,fingerprint)
+     ) WITHOUT ROWID;
+     CREATE INDEX command_expiry ON command_alerts(next_at);",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.
 const DASHBOARD_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS activity_agent_ts ON activity(agent, ts);
 CREATE INDEX IF NOT EXISTS activity_user_host ON activity(user, hostname, ts);
+CREATE INDEX IF NOT EXISTS activity_score ON activity(score,ts,hostname,count);
+CREATE INDEX IF NOT EXISTS activity_first ON activity(process,substr(cmdline,1,80),ts);
 CREATE INDEX IF NOT EXISTS activity_risk ON activity(severity, ts, count);
 CREATE INDEX IF NOT EXISTS usage_tool_day ON usage(tool, day);
 CREATE INDEX IF NOT EXISTS usage_user_day ON usage(user, day);
@@ -384,6 +392,9 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<i64> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        if i + 1 == 25 {
+            crate::score::backfill(&tx)?;
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
         version = (i + 1) as i64;
@@ -473,7 +484,7 @@ pub fn receive(conn: &mut Connection, r: &Report, context: Reception<'_>) -> rus
             params![host, r.report_id, now],
         )? == 1;
     if fresh {
-        add_events(&tx, &host, r, now)?;
+        add_events(&tx, &host, r, now, config)?;
         crate::web_usage::add(&tx, &host, r, now, config, &mut alert)?;
     }
     if let Some(config) = config {
@@ -609,7 +620,8 @@ pub fn unbind(c: &Connection, host: &str, expected: &str) -> rusqlite::Result<bo
 }
 
 /// Event sections: usage, activity and web are added to what is stored.
-fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> rusqlite::Result<()> {
+fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64,
+    config: Option<&crate::notify::Config>) -> rusqlite::Result<()> {
     let today = day_of(now);
     {
         let mut st = tx.prepare(
@@ -623,13 +635,19 @@ fn add_events(tx: &rusqlite::Transaction, host: &str, r: &Report, now: i64) -> r
 
     {
         let mut st = tx.prepare(
-            "INSERT INTO activity (hostname, user, ts, agent, process, cmdline, chain, tags, severity, count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO activity (hostname, user, ts, agent, process, cmdline, chain, tags, severity, count, score)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for a in &r.activity {
             // Clamp agent clocks that are far off.
             let ts = if (a.ts - now).abs() > 7 * 86400 { now } else { a.ts };
-            st.execute(params![host, a.user.clone().unwrap_or_default(), ts, a.agent, a.process, a.cmdline, a.chain, a.tags.join(", "), a.severity.rank(), a.count])?;
+            let tags = a.tags.join(", ");
+            let rating = crate::score::rate(&tags, a.severity.rank(), &a.cmdline, &a.chain);
+            st.execute(params![host, a.user.as_deref().unwrap_or_default(), ts, a.agent, a.process,
+                a.cmdline, a.chain, tags, a.severity.rank(), a.count, rating.score])?;
+            if let Some(config) = config {
+                config.command(tx, host, now, a, rating)?;
+            }
         }
     }
 
@@ -663,6 +681,7 @@ pub fn cleanup(conn: &Connection, now: i64, retention_days: i64) -> rusqlite::Re
     conn.execute("DELETE FROM dashboard_sessions WHERE expires <= ?1", [now])?;
     conn.execute("DELETE FROM station_refusals WHERE attempted_at < ?1", [cutoff])?;
     conn.execute("DELETE FROM station_events WHERE at < ?1", [cutoff])?;
+    conn.execute("DELETE FROM command_alerts WHERE next_at<=?1", [now])?;
     conn.execute("DELETE FROM activity WHERE ts < ?1", [cutoff])?;
     conn.execute("DELETE FROM usage WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM daily_summary WHERE day < ?1", [&cutoff_day])?;
@@ -700,7 +719,7 @@ pub fn delete_host_data(tx: &rusqlite::Transaction, host: &str) -> rusqlite::Res
     tx.execute("DELETE FROM webhook_queue WHERE batch_until IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM notification_events WHERE job=webhook_queue.id
     )", [])?;
-    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "web_use_daily", "web_upload_alerts", "user_ous", "finding_states", "webhook_queue", "hosts"] {
+    for table in ["installs", "findings", "mcp", "usage", "activity", "web", "web_use_daily", "web_upload_alerts", "command_alerts", "user_ous", "finding_states", "webhook_queue", "hosts"] {
         tx.execute(&format!("DELETE FROM {table} WHERE hostname=?1"), [host])?;
     }
     Ok(())

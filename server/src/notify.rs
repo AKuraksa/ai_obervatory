@@ -64,6 +64,7 @@ pub struct Config {
     destinations: Vec<Destination>,
     dashboard: String,
     min: i64,
+    command_score: i64,
     batch: i64,
     stop_delay: u32,
     offline_hours: u32,
@@ -166,6 +167,9 @@ impl Config {
             "info" => 0, "low" => 1, "medium" => 2, "high" => 3,
             _ => return Err("Neplatná úroveň AO_WEBHOOK_MIN."),
         };
+        let command_score = get("AO_NOTIFY_COMMAND_SCORE", "9").parse::<i64>().ok()
+            .filter(|score| (0..=10).contains(score))
+            .ok_or("AO_NOTIFY_COMMAND_SCORE vyžaduje celé číslo od 0 do 10.")?;
         let detail = match get("AO_NOTIFY_DETAIL", "hosts").as_str() {
             "counts" => Detail::Counts, "hosts" => Detail::Hosts, "users" => Detail::Users,
             _ => return Err("Neplatná úroveň AO_NOTIFY_DETAIL."),
@@ -184,7 +188,32 @@ impl Config {
             _ => return Err("AO_DAILY_DIGEST vyžaduje čas HH:MM."),
         };
         if destinations.is_empty() { return Ok(None); }
-        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, batch, stop_delay, offline_hours, detail, digest }))
+        Ok(Some(Self { destinations, dashboard: dashboard.trim_end_matches('/').into(), min, command_score, batch, stop_delay, offline_hours, detail, digest }))
+    }
+
+    pub fn command(&self, tx: &rusqlite::Transaction, host: &str, at: i64,
+        a: &proto::Activity, rating: crate::score::Rating) -> Result<()> {
+        if rating.score < self.command_score { return Ok(()); }
+        // Throttle by server receipt time, even across restarts, agents and users.
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&(a.process.len() as u64).to_le_bytes());
+        hash.update(a.process.as_bytes());
+        hash.update(a.cmdline.as_bytes());
+        let claimed = tx.prepare_cached("INSERT INTO command_alerts(hostname,fingerprint,next_at)
+            VALUES (?1,?2,?3) ON CONFLICT(hostname,fingerprint) DO UPDATE SET next_at=excluded.next_at
+            WHERE next_at<=?4")?.execute(params![host,hash.finish().as_ref(),at+3600,at])?;
+        if claimed == 0 { return Ok(()); }
+        let message = Message::Command {
+            at, score: rating.score, label: rating.label.into(), count: a.count.into(),
+            hostname: (self.detail != Detail::Counts).then(|| host.to_owned()),
+            user: a.user.as_ref().filter(|s| self.detail == Detail::Users && !s.is_empty())
+                .map(|s| s.chars().filter(|c| !c.is_control()).take(128).collect()),
+        };
+        for dest in &self.destinations {
+            let id = enqueue_message(tx, dest.channel.name(), host, at, &message)?;
+            tx.execute("UPDATE webhook_queue SET urgent=1 WHERE id=?1", [id])?;
+        }
+        Ok(())
     }
 
     pub fn schedule_stop(&self, tx: &rusqlite::Transaction, host: &str, at: i64) -> Result<()> {
@@ -390,7 +419,26 @@ fn digest(c: &mut Connection, config: &Config, at: i64) -> Result<()> {
             if rank > 0 { risks.add(row.get(0)?,proto::Severity::from_rank(rank),row.get(1)?); }
         }
     }
+    let (critical, high) = tx.query_row("SELECT COALESCE(SUM(count) FILTER(WHERE score>=9),0),
+        COALESCE(SUM(count) FILTER(WHERE score<9),0) FROM activity WHERE score>=7 AND ts>=?1 AND ts<?2",
+        [from,at], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    // The highest-scoring occurrence supplies the label. Never export raw
+    // arguments, arbitrary tags or station/user names in a daily digest.
+    let top_commands = tx.prepare("WITH ranked AS (
+        SELECT score, tags, severity, cmdline, chain, id,
+               ROW_NUMBER() OVER (cmd ORDER BY score DESC,ts DESC,id DESC) AS position,
+               SUM(count) OVER cmd AS total, MAX(ts) OVER cmd AS latest
+        FROM activity WHERE score>=7 AND ts>=?1 AND ts<?2
+        WINDOW cmd AS (PARTITION BY hostname,agent,process,cmdline)
+    ) SELECT score,tags,severity,cmdline,chain,total,latest FROM ranked WHERE position=1
+      ORDER BY score DESC,latest DESC,id DESC LIMIT 5")?
+        .query_map([from,at], |r| {
+            let text = |i: usize| r.get::<_,String>(i);
+            let rating = crate::score::rate(&text(1)?,r.get(2)?,&text(3)?,&text(4)?);
+            Ok(message::CommandSummary { score: r.get(0)?, label: rating.label.into(), count: r.get(5)?, last_seen: r.get(6)? })
+        })?.collect::<Result<Vec<_>>>()?;
     config.queue(&tx, "", at, Message::Digest {
+        critical, high, top_commands,
         risks: risks.sorted(),
         from, at, opened, resolved, short_lived: short, stale_hosts: cov.stale, missing_hosts: cov.missing,
     })?;

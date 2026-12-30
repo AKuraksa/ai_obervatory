@@ -255,6 +255,18 @@ async fn saved_values_apply_without_restart_and_are_audited() {
         let r = client.submit(&[("group", "webhook"), ("AO_WEBHOOK_URL", url.as_str())]);
         assert_eq!(r.status, 303);
         assert!(client.st.notifications.get().is_some());
+        let r = client.submit(&[("group", "notify"), ("AO_NOTIFY_COMMAND_SCORE", "7")]);
+        assert_eq!(r.status, 303);
+        assert_eq!(client.sql::<String>("SELECT value FROM settings WHERE key='AO_NOTIFY_COMMAND_SCORE'"), "7");
+        let report = serde_json::from_str(r#"{"hostname":"LAB","activity":[{"tags":["network-scan"],"count":1}]}"#).unwrap();
+        {
+            let config = client.st.notifications.get().unwrap();
+            let mut c = client.st.db.blocking_lock();
+            crate::db::ingest_with_notifications(&mut c,&report,"127.0.0.1",now(),false,Some(&config)).unwrap();
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM webhook_queue WHERE urgent=1",[],|row| row.get::<_,i64>(0)).unwrap(),1);
+            crate::db::delete_host(&mut c,"LAB").unwrap();
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM command_alerts",[],|row| row.get::<_,i64>(0)).unwrap(),0);
+        }
         crate::notify::start(client.st.clone());
         assert_eq!(client.send("POST", "/notifications/test", Some(&admin()), "", Some("")).status, 303);
         let queued = client.block_on(async { tokio::time::timeout(Duration::from_secs(10), messages.recv()).await });
@@ -271,7 +283,7 @@ async fn saved_values_apply_without_restart_and_are_audited() {
 
 #[tokio::test]
 async fn server_env_locks_its_group_and_wins() {
-    let env = [("AO_LDAP_URL", "ldaps://dc.demo.test"), ("AO_RETENTION_DAYS", "90"),
+    let env = [("AO_LDAP_URL", "ldaps://dc.demo.test"), ("AO_RETENTION_DAYS", "90"), ("AO_NOTIFY_COMMAND_SCORE","8"),
         ("AO_SLACK_WEBHOOK_URL", "https://hooks.slack.com/env-secret"), ("AO_DASHBOARD_URL", "https://127.0.0.1:8443")];
     let st = state(&env);
     {
@@ -279,6 +291,7 @@ async fn server_env_locks_its_group_and_wins() {
         c.execute_batch("INSERT INTO settings VALUES('AO_LDAP_DOMAIN','LAB,demo.test',1,'x');
             INSERT INTO settings VALUES('AO_RETENTION_DAYS','10',1,'x');
             INSERT INTO settings VALUES('AO_DASHBOARD_URL','https://127.0.0.1:9443',1,'x');
+            INSERT INTO settings VALUES('AO_NOTIFY_COMMAND_SCORE','10',1,'x');
             INSERT INTO settings VALUES('AO_WEBHOOK_MIN','low',1,'x');").unwrap();
         assert_eq!(st.settings.install_url(&c), "https://127.0.0.1:8443");
     }
@@ -288,6 +301,7 @@ async fn server_env_locks_its_group_and_wins() {
         assert_eq!(get("AO_LDAP_URL", ""), "ldaps://dc.demo.test");
         assert_eq!(get("AO_LDAP_DOMAIN", ""), "", "no mixing: AD comes entirely from server.env");
         assert_eq!(get("AO_RETENTION_DAYS", "180"), "90");
+        assert_eq!(get("AO_NOTIFY_COMMAND_SCORE", "9"), "8");
         assert_eq!(get("AO_WEBHOOK_MIN", "high"), "low", "options lock key by key");
     }
     with_state(st, |client| {
@@ -316,6 +330,7 @@ async fn invalid_save_is_rejected_and_changes_nothing() {
         for (form, error) in [
             (vec![("group", "data"), ("AO_RETENTION_DAYS", "3")], "7 až 3650"),
             (vec![("group", "security"), ("AO_SESSION_IDLE_SECONDS", "0")], "AO_SESSION_IDLE_SECONDS"),
+            (vec![("group", "notify"), ("AO_NOTIFY_COMMAND_SCORE", "11")], "AO_NOTIFY_COMMAND_SCORE"),
             (vec![("group", "notify"), ("AO_NOTIFY_BATCH", "-5")], "AO_NOTIFY_BATCH"),
             (vec![("group", "notify"), ("AO_DAILY_DIGEST", "25:99")], "AO_DAILY_DIGEST"),
             (vec![("group", "slack"), ("AO_SLACK_WEBHOOK_URL", "ftp://secret-sample")], "Slack vypnut"),

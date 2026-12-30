@@ -24,7 +24,7 @@ pub fn download(
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let from_hosts = query.get("from").is_some_and(|s| s == "hosts");
-    let full = !["days", "tool", "q", "ou", "min", "state", "admin", "agent"]
+    let full = !["days", "tool", "q", "ou", "min", "band", "state", "admin", "agent"]
         .iter()
         .any(|key| query.get(*key).is_some_and(|value| !value.is_empty()));
     let path = if full {
@@ -96,7 +96,7 @@ pub fn render(c: &Connection, kind: &str, v: &View) -> rusqlite::Result<String> 
         "findings" => "SELECT hostname, user, f.tool, severity, code, title, detail, source, datetime(first_seen,'unixepoch','localtime'), datetime(last_seen,'unixepoch','localtime'), active,export_state AS state,note,datetime(changed_at,'unixepoch','localtime') AS changed_at,mitigated_by,raw_severity,
             datetime(f.closed_at,'unixepoch','localtime') AS zmizelo,f.closed_at-f.opened_at AS 'trvání v sekundách'
             FROM export_findings f ORDER BY severity DESC, hostname COLLATE station",
-        "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count FROM activity ORDER BY ts DESC",
+        "activity" => "SELECT datetime(ts,'unixepoch','localtime'), hostname, user, agent, process, cmdline, chain, tags, severity, count, score FROM activity ORDER BY ts DESC",
         "usage" => "SELECT day, hostname, user, tool, seconds FROM usage WHERE ?4=0 OR tool IN (SELECT tool FROM matches) ORDER BY day DESC, hostname COLLATE station",
         "mcp" => "SELECT hostname, user, client, name, transport, command, args, url, tags, auto_approve, source FROM mcp ORDER BY hostname COLLATE station",
         "web_use" => "SELECT day, hostname, service, browser, domain, user, active_minutes, bytes_sent, bytes_received

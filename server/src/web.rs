@@ -400,10 +400,50 @@ fn findings_table(c: &Connection, v: &View) -> String {
     })
 }
 
+fn score_badge(score: i64) -> String {
+    let (class, label) = crate::score::band(score);
+    format!(r#"<span class="b {class}">{score} · {label}</span>"#)
+}
+
+// Compare against all retained history, even when the user has narrowed the
+// view. The id breaks ties between stations reporting the same second.
+fn first_badge(c: &Connection, process: &str, cmd: &str, earliest: &str) -> rusqlite::Result<&'static str> {
+    let first = c.prepare_cached("SELECT printf('%020d:%020d',ts,id)=?3 FROM main.activity
+        WHERE process=?1 AND substr(cmdline,1,80)=substr(?2,1,80) AND cmdline=?2
+        ORDER BY ts,id LIMIT 1")?.query_row([process,cmd,earliest], |r| r.get::<_,bool>(0))?;
+    Ok(if first { r#" <span class="tag" title="První výskyt v uložené historii firmy">nový</span>"# } else { "" })
+}
+
+fn top_commands(c: &Connection, v: &View) -> rusqlite::Result<String> {
+    let mut st = c.prepare(&format!("{} SELECT hostname,agent,process,cmdline,MAX(score),SUM(count),MAX(ts),
+        MIN(printf('%020d:%020d',ts,id)) FROM activity GROUP BY hostname,agent,process,cmdline
+        ORDER BY MAX(score) DESC,MAX(ts) DESC,MAX(id) DESC LIMIT 10", v.filters()))?;
+    let mut rows = st.query(v.bind())?;
+    let mut body = String::new();
+    while let Some(r) = rows.next()? {
+        let text = |i: usize| r.get::<_,String>(i);
+        let (host,agent,process,cmd) = (text(0)?,text(1)?,text(2)?,text(3)?);
+        let n: i64 = r.get(5)?;
+        let t = r.get(6)?;
+        let new = first_badge(c, &process, &cmd, &text(7)?)?;
+        let command = if cmd.is_empty() { &process } else { &cmd };
+        let preview = match command.char_indices().nth(64) {
+            Some((cut, _)) => format!("<details><summary><code>{}…</code></summary><code>{}</code></details>",
+                esc(&command[..cut]), esc(command)),
+            None => format!("<code>{}</code>", esc(command)),
+        };
+        let _ = write!(body, r#"<tr><td>{}</td><td>{preview} ×{n}{new}
+            <small>{} · <time title="{}">{}</time></small></td><td>{}<small>{}</small></td></tr>"#,
+            score_badge(r.get(4)?), esc(tool_name(&agent)), ago(t, v.now), ts(t), host_link(&host), esc(&process));
+    }
+    if body.is_empty() { return Ok(empty("Žádné záznamy.")); }
+    Ok(format!(r#"<div class="results" id="activity"><table><tr><th>Skóre</th><th>Příkaz · počet · naposledy</th><th>Stanice</th></tr>{body}</table></div>"#))
+}
+
 fn activity_table(c: &Connection, v: &View) -> String {
     let columns = &[
         ("time", "Poslední výskyt", "1"),
-        ("severity", "Riziko", "8"),
+        ("score", "Skóre", "8"),
         ("host", "Stanice", "2 COLLATE station"),
         ("user", "Uživatel", "3"),
         ("tool", "AI agent", "4"),
@@ -411,8 +451,8 @@ fn activity_table(c: &Connection, v: &View) -> String {
         ("tags", "Štítky", "7"),
         ("count", "Počet", "9"),
     ];
-    let group = "GROUP BY hostname,user,agent,process,chain,cmdline,tags,severity";
-    let mut sql = String::from("SELECT MAX(ts),hostname,user,agent,chain,cmdline,tags,severity,SUM(count) FROM activity");
+    let group = "GROUP BY hostname,user,agent,process,chain,cmdline,tags,score";
+    let mut sql = String::from("SELECT MAX(ts),hostname,user,agent,chain,cmdline,tags,score,SUM(count),process,MIN(printf('%020d:%020d',ts,id)) FROM activity");
     if v.first_activity_page() {
         // The first group beyond a full page gives a lower bound including
         // pagination lookahead. Include ties and fall back to all stations if
@@ -424,31 +464,23 @@ fn activity_table(c: &Connection, v: &View) -> String {
             ), ?1))", v.page_size());
     }
     let _ = write!(sql, " {group}");
-    let compact = [("severity", "Riziko", "8"), ("command", "Příkaz", "6"), ("host", "Stanice", "2 COLLATE station")];
-    let headers = if v.overview { &compact[..] } else { &columns[..] };
-    v.table(c, "activity", &sql, headers, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
+    v.table(c, "activity", &sql, columns, "1 DESC,MAX(id) DESC", "Žádné záznamy.", |r, body| {
         let (t, h, u, agent, chain, cmd, tg, s, n) = (
             r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
             r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?
         );
 
-        if v.overview {
-            let command = if cmd.is_empty() { &chain } else { &cmd };
-            let preview = match command.char_indices().nth(64) {
-                Some((cut, _)) => format!("<details><summary><code>{}…</code></summary><code>{}</code></details>",
-                    esc(&command[..cut]), esc(command)),
-                None => format!("<code>{}</code>", esc(command)),
-            };
-            let _ = write!(body, r#"<tr><td>{}</td><td>{preview} ×{n}
-                <small>{} · <time title="{}">{}</time></small></td><td>{}<small>{}</small></td></tr>"#,
-                sev(s), esc(tool_name(&agent)), ts(t), ago(t, v.now), host_link(&h), user_link(&u));
-            return Ok(());
+        let process: String = r.get(9)?;
+        let new = first_badge(c, &process, &cmd, &r.get::<_,String>(10)?)?;
+        let mut labels = tags(&tg);
+        if let Some(tag) = crate::score::legacy_tag(&tg, &cmd, &chain) {
+            let _ = write!(labels, "<small>Pro skóre jako {tag}</small>");
         }
         let _ = write!(
             body,
-            "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><div class=\"muted\">{}</div><code>{}</code></td><td>{}</td><td class=\"num\">×{n}</td></tr>",
-            ts(t), sev(s), host_link(&h), user_link(&u), esc(tool_name(&agent)), esc(&chain), esc(&cmd), tags(&tg)
+            "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><div class=\"muted\">{}</div><code>{}</code>{new}</td><td>{}</td><td class=\"num\">×{n}</td></tr>",
+            ts(t), score_badge(s), host_link(&h), user_link(&u), esc(tool_name(&agent)), esc(if chain.is_empty() { &process } else { &chain }), esc(&cmd), labels
         );
         Ok(())
     })
@@ -598,7 +630,11 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let ai_users = v.count(c, "SELECT COUNT(DISTINCT user) FROM installs WHERE user!='' AND category NOT IN ('model','host')");
     let ([new, accepted, reduced], high_hosts) = v.high_risks(c).unwrap_or_default();
     let mitigated = v.count(c, "SELECT COUNT(*) FROM finding_rows WHERE state='mitigated' AND control=0 AND last_seen>=?1");
-    let cmds = v.count(c, "SELECT COALESCE(SUM(count),0) FROM activity WHERE severity=3");
+    let (critical, high, stations): (i64,i64,i64) = c.query_row(&format!("{} SELECT
+        COALESCE(SUM(count) FILTER(WHERE score>=9),0), COALESCE(SUM(count) FILTER(WHERE score<9),0),
+        COUNT(DISTINCT hostname) FROM activity WHERE score>=7", v.filters()), v.bind(),
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap_or_default();
+    let affected = if stations == 1 { "na 1 stanici".into() } else { format!("na {stations} stanicích") };
 
     let mut b = format!(r#"<div class="overview"><div class="heading"><h1>Přehled</h1>{}</div>"#, agent_notice(c, v));
     b.push_str(&v.panel(c));
@@ -616,13 +652,13 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let filters = v.current_filters();
     let high_label = if high_hosts == 1 { "Vysoká rizika na 1 stanici".into() } else { format!("Vysoká rizika na {high_hosts} stanicích") };
     let alert = if new > 0 { "high" } else { "" };
-    let command_alert = if cmds > 0 { "high" } else { "" };
+    let command_alert = if stations > 0 { "high" } else { "" };
     let _ = write!(b, r#"<div class="availability {alert}">
         <a class="v" href="/findings{high_filters}&amp;state=active">{high_label}</a>
         <div class="l"><a href="/findings{high_filters}&amp;state=new">Nová {new}</a> ·
         <a href="/findings{high_filters}&amp;state=accepted_active">Přijatá {accepted}</a> ·
         <a href="/findings{high_filters}&amp;state=mitigated">Zmírněná {reduced}</a></div></div>
-        <a class="{command_alert}" href="/activity{high_filters}"><div class="v">{cmds}</div><div class="l">Vysoce rizikové příkazy</div></a>"#);
+        <a class="availability {command_alert}" href="/activity{high_filters}"><div class="v">Kritické {critical} · Vysoké {high}</div><div class="l">Příkazy {affected}</div></a>"#);
     let _ = write!(b, r#"<div class="availability"><a class="v" href="/hosts{all}&amp;state=online">Online {online} / {hosts}</a>
         <div class="l"><a href="/hosts{all}&amp;state=shutdown">Vypnuto {shutdown}</a> ·
         <a href="/hosts{all}&amp;state=stop">Agent zastaven {stopped}</a> ·
@@ -634,9 +670,9 @@ pub fn overview(c: &Connection, v: &View) -> String {
     let _ = write!(b, r#"<div class="grid2 attention"><div><div class="heading"><h2>Riziková nastavení</h2>
         <a href="/findings{filters}">Všechna rizika →</a></div>"#);
     b.push_str(&findings_table(c, v));
-    let _ = write!(b, r#"</div><div><div class="heading"><h2>Poslední příkazy</h2>
+    let _ = write!(b, r#"</div><div><div class="heading"><h2>10 nejvážnějších příkazů</h2>
         <a href="/activity{filters}">Všechny příkazy →</a></div>"#);
-    b.push_str(&activity_table(c, v));
+    b.push_str(&top_commands(c, v).unwrap_or_else(|_| empty("Chyba dotazu.")));
     b.push_str("</div></div>");
     let (short, link) = v.short_risks(c);
     let _ = write!(b, r#"<p><a href="/findings{link}">Rizika zapnutá a zase zrušená (7 dní)</a> · <strong>{short}</strong>
@@ -1165,7 +1201,7 @@ pub fn findings(c: &Connection, v: &View) -> String {
 
 pub fn activity(c: &Connection, v: &View) -> String {
     let b = format!(
-        "<h1>Příkazy spuštěné AI agenty</h1><p class=\"muted\">Procesy, které spustil AI agent (Claude Code, Codex, Cursor, MCP servery…). U editorů jako VS Code a Cursor se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel.</p>{}{}{}",
+        "<h1>Příkazy spuštěné AI agenty</h1><p class=\"muted\">Procesy, které spustil AI agent (Claude Code, Codex, Cursor, MCP servery…). U editorů jako VS Code a Cursor se zaznamenávají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. <a href=\"/catalog#score\">Jak se počítá skóre?</a> Značka „nový“ označuje první výskyt ve firmě v uložené historii.</p>{}{}{}",
         v.panel(c),
         csv_links(v, &[("activity","Příkazy")]),
         activity_table(c, v)
