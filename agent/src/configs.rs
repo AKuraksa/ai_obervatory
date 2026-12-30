@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use proto::{Finding, McpServer, Severity};
 use serde_json::Value;
 
+use crate::keep::{self, Link, Unreadable};
 use crate::policy::{self, Note, Policies};
 use crate::watch;
 use crate::rules::{is_broad_path, mcp_severity, redact_args, strip_url_secrets, tag_mcp};
@@ -16,7 +17,10 @@ const MAX_FILE: u64 = 8 << 20;
 pub struct ConfigScan {
     pub findings: Vec<Finding>,
     pub mcp: Vec<McpServer>,
-    pub errors: Vec<String>,
+    /// Sources that exist but could not be read or parsed (`keep`).
+    pub unreadable: Vec<Unreadable>,
+    /// Project settings read because `.claude.json` lists them.
+    pub links: Vec<Link>,
 }
 
 struct Ctx<'a> {
@@ -67,6 +71,12 @@ impl Ctx<'_> {
         }
     }
 
+    /// Note a source that exists but cannot be used.
+    fn fail(&mut self, p: &Path, error: String) {
+        let source = self.display(p);
+        self.out.unreadable.push(Unreadable { user: self.user.clone(), source, error });
+    }
+
     fn display(&self, p: &Path) -> String {
         if self.home.as_os_str().is_empty() {
             return p.display().to_string();
@@ -78,15 +88,20 @@ impl Ctx<'_> {
     }
 }
 
-/// Read a JSON or JSONC file (comments and trailing commas allowed).
-pub fn read_jsonc(p: &Path) -> Option<Result<Value, String>> {
-    let meta = watch::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
+/// Parse JSON or JSONC (comments and trailing commas allowed).
+pub fn parse_jsonc(raw: &str) -> Result<Value, String> {
+    serde_json::from_str(raw).or_else(|_| serde_json::from_str(&strip_jsonc(raw))).map_err(|e| format!("neplatný JSON: {e}"))
+}
+
+/// Text of a settings file; a file that exists but cannot be read is noted.
+fn text(ctx: &mut Ctx, p: &Path) -> Option<String> {
+    match keep::read_text(p, MAX_FILE) {
+        Ok(t) => t,
+        Err(e) => {
+            ctx.fail(p, e);
+            None
+        }
     }
-    let raw = watch::read_to_string(p).ok()?;
-    let raw = raw.trim_start_matches('\u{feff}');
-    Some(serde_json::from_str(raw).or_else(|_| serde_json::from_str(&strip_jsonc(raw))).map_err(|e| e.to_string()))
 }
 
 /// Remove // and /* */ comments and trailing commas outside strings.
@@ -147,11 +162,11 @@ pub fn strip_jsonc(s: &str) -> String {
 }
 
 fn load(ctx: &mut Ctx, p: &Path) -> Option<Value> {
-    match read_jsonc(p)? {
+    let raw = text(ctx, p)?;
+    match parse_jsonc(&raw) {
         Ok(v) => Some(v),
         Err(e) => {
-            let shown = ctx.display(p);
-            ctx.out.errors.push(format!("{shown}: {e}"));
+            ctx.fail(p, e);
             None
         }
     }
@@ -305,16 +320,20 @@ fn scan_claude(ctx: &mut Ctx) {
                 // regular scan but not watched: a watch would keep the user
                 // from renaming or moving the project folder.
                 let root = PathBuf::from(path);
+                let via = ctx.display(&state);
                 watch::unwatched(|| {
-                    for rel in [".claude\\settings.json", ".claude\\settings.local.json"] {
+                    for rel in [".claude\\settings.json", ".claude\\settings.local.json", ".mcp.json"] {
                         let p = root.join(rel);
+                        // Without `.claude.json` the agent would not know this file.
+                        let link = Link { user: ctx.user.clone(), source: ctx.display(&p), via: via.clone() };
+                        ctx.out.links.push(link);
                         if let Some(v) = load(ctx, &p) {
-                            claude_permissions(ctx, &v, &p);
+                            if rel == ".mcp.json" {
+                                mcp_map(ctx, "claude-code", v.get("mcpServers"), &p);
+                            } else {
+                                claude_permissions(ctx, &v, &p);
+                            }
                         }
-                    }
-                    let mcp = root.join(".mcp.json");
-                    if let Some(v) = load(ctx, &mcp) {
-                        mcp_map(ctx, "claude-code", v.get("mcpServers"), &mcp);
                     }
                 });
             }
@@ -392,16 +411,12 @@ fn codex_section(ctx: &mut Ctx, t: &toml::Table, label: &str, source: &Path) {
 }
 
 fn load_toml(ctx: &mut Ctx, p: &Path) -> Option<toml::Table> {
-    let meta = watch::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
-    }
-    let raw = watch::read_to_string(p).ok()?;
-    match raw.trim_start_matches('\u{feff}').parse() {
+    let raw = text(ctx, p)?;
+    match raw.parse::<toml::Table>() {
         Ok(t) => Some(t),
         Err(e) => {
-            let shown = ctx.display(p);
-            ctx.out.errors.push(format!("{shown}: {e}"));
+            let first = e.to_string().lines().next().unwrap_or("").to_string();
+            ctx.fail(p, format!("neplatný TOML: {first}"));
             None
         }
     }
@@ -651,11 +666,7 @@ fn goose_mode(yaml: &str) -> Option<String> {
 
 fn scan_goose(ctx: &mut Ctx, roaming: &Path) {
     let p = roaming.join("Block\\goose\\config\\config.yaml");
-    let Ok(meta) = watch::metadata(&p) else { return };
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return;
-    }
-    let Ok(raw) = watch::read_to_string(&p) else { return };
+    let Some(raw) = text(ctx, &p) else { return };
     let detail = match goose_mode(&raw) {
         Some(m) if m == "auto" => "GOOSE_MODE=auto".to_string(),
         Some(_) => return,
@@ -673,7 +684,7 @@ fn scan_crush(ctx: &mut Ctx, home: &Path) {
     let dir = home.join(".config\\crush");
     let title = "Crush: shell (bash) povolen bez potvrzení";
     let p = dir.join("crushrc");
-    if let Ok(raw) = watch::read_to_string(&p) {
+    if let Some(raw) = text(ctx, &p) {
         let allowed = raw.lines().filter_map(|l| l.trim().strip_prefix("permissions allow ")).flat_map(str::split_whitespace).any(|t| t == "bash");
         if allowed {
             ctx.finding("crush", Severity::High, "crush.allow-bash", title, "permissions allow bash".into(), &p);
@@ -788,6 +799,7 @@ pub fn scan(profiles: &[Profile]) -> ConfigScan {
 
 /// Findings about the policies themselves, and risks a policy document sets machine-wide.
 fn policy_findings(out: &mut ConfigScan, policies: &Policies) {
+    out.unreadable.extend(policies.unreadable.iter().cloned());
     let mut ctx = Ctx { out, user: None, home: Path::new(""), policy: policies };
     for n in &policies.notes {
         let src = Path::new(&n.source);
@@ -906,7 +918,7 @@ mod tests {
         assert!(!kali.args.iter().any(|a| a.starts_with("sk-")));
         let fs = scan.mcp.iter().find(|m| m.name == "fs").unwrap();
         assert!(fs.tags.contains(&"filesystem-broad".to_string()));
-        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.unreadable.is_empty(), "{:?}", scan.unreadable);
         // Without a policy the risks stay high and unmitigated.
         for code in ["claude.bypass-permissions", "claude.allow-any-shell", "codex.yolo"] {
             let f = by_code(&scan, code);
@@ -1151,7 +1163,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let policies = policy::read_from(&policy::tests::sources(&root, None));
         let scan = scan_with(&[profile(&d)], &policies);
-        assert!(scan.findings.is_empty() && scan.mcp.is_empty() && scan.errors.is_empty());
+        assert!(scan.findings.is_empty() && scan.mcp.is_empty() && scan.unreadable.is_empty());
         // Safe settings of every tool on the same station.
         put(&d, ".claude\\settings.json", r#"{"permissions":{"allow":["Bash(git status:*)","Read"]}}"#);
         put(&d, "AppData\\Roaming\\Zed\\settings.json", r#"{"agent": {"tool_permissions": {"default": "confirm", "tools": {"terminal": {"always_allow": [{"pattern": "^cargo\\s+test"}], "always_confirm": [{"pattern": "sudo\\s/"}]}}}}, "theme": "One Dark"}"#);
@@ -1164,7 +1176,7 @@ mod tests {
         put(&d, "AppData\\Roaming\\devin\\config.json", r#"{"theme": "dark"}"#);
         let scan = scan_with(&[profile(&d)], &policies);
         assert!(scan.findings.is_empty(), "{:?}", found(&scan));
-        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.unreadable.is_empty(), "{:?}", scan.unreadable);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1241,6 +1253,143 @@ mod tests {
         assert_eq!(scan.findings.len(), 1);
         let f = scan.findings.iter().find(|f| f.code == "docker.model-runner-disabled").unwrap();
         assert_eq!((f.severity, f.user.as_deref(), f.tool.as_str()), (Severity::Info, None, "docker-model-runner"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------ WP-33: unreadable sources
+
+    /// One report as the server gets it: scan, then the memory of confirmed findings.
+    fn report(mem: &mut keep::Memory, profiles: &[Profile], policies: &Policies, now: i64) -> (Vec<String>, Vec<String>) {
+        let scan = scan_with(profiles, policies);
+        let mut f = scan.findings;
+        let errors = mem.apply(&mut f, &scan.unreadable, &scan.links, now);
+        let mut codes: Vec<String> = f.iter().map(|f| format!("{}@{}", f.code, f.user.as_deref().unwrap_or(""))).collect();
+        codes.sort();
+        (codes, errors)
+    }
+
+    /// Open a file the way a tool that rewrites it does: nobody else may read it.
+    fn lock(p: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(p).unwrap()
+    }
+
+    const BYPASS: &str = r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#;
+    const YOLO: &str = "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n";
+
+    #[test]
+    fn unreadable_settings_keep_their_last_findings() {
+        use keep::HOLD_S;
+        let d = tmp("keep");
+        let profs = [profile(&d)];
+        let none = Policies::default();
+        let mut mem = keep::Memory::default();
+        put(&d, ".claude\\settings.json", BYPASS);
+        put(&d, ".codex\\config.toml", YOLO);
+        let both = vec!["claude.bypass-permissions@TEST\\alice".to_string(), "codex.yolo@TEST\\alice".to_string()];
+        assert_eq!(report(&mut mem, &profs, &none, 0), (both.clone(), vec![]));
+
+        // Locked by the tool writing it: the finding stays, the error names the file and the user.
+        let settings = d.join(".claude\\settings.json");
+        let held = lock(&settings);
+        let (codes, errors) = report(&mut mem, &profs, &none, 600);
+        assert_eq!(codes, both);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("%USERPROFILE%\\.claude\\settings.json (TEST\\alice): nejde přečíst: soubor má otevřený a zamčený jiný program"), "{}", errors[0]);
+        assert!(errors[0].contains("drženy poslední potvrzené nálezy (1), přečteno před 10 min"), "{}", errors[0]);
+        drop(held);
+
+        // Broken JSON and broken TOML: both held, an error line each.
+        put(&d, ".claude\\settings.json", "{\"permissions\": {");
+        put(&d, ".codex\\config.toml", "sandbox_mode = \n");
+        let (codes, errors) = report(&mut mem, &profs, &none, 1200);
+        assert_eq!(codes, both);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("settings.json (TEST\\alice): neplatný JSON")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("config.toml (TEST\\alice): neplatný TOML")), "{errors:?}");
+
+        // Repaired: what the files say now, at once and without errors.
+        put(&d, ".claude\\settings.json", r#"{"permissions":{"defaultMode":"acceptEdits"}}"#);
+        put(&d, ".codex\\config.toml", "approval_policy = \"on-request\"\n");
+        assert_eq!(report(&mut mem, &profs, &none, 1800), (vec!["claude.accept-edits@TEST\\alice".to_string()], vec![]));
+
+        // Broken for 24 h after the last good read: then the finding goes, the error stays.
+        put(&d, ".claude\\settings.json", "{");
+        assert_eq!(report(&mut mem, &profs, &none, 1800 + HOLD_S - 1).0, vec!["claude.accept-edits@TEST\\alice"]);
+        let (codes, errors) = report(&mut mem, &profs, &none, 1800 + HOLD_S);
+        assert!(codes.is_empty(), "{codes:?}");
+        assert!(errors[0].contains("neplatný JSON") && errors[0].contains("starší než 24 h"), "{errors:?}");
+
+        // A deleted file is not an error: its finding is resolved right away.
+        put(&d, ".claude\\settings.json", BYPASS);
+        let t = 2 * HOLD_S;
+        assert_eq!(report(&mut mem, &profs, &none, t).0, vec!["claude.bypass-permissions@TEST\\alice"]);
+        std::fs::remove_file(&settings).unwrap();
+        assert_eq!(report(&mut mem, &profs, &none, t + 60), (vec![], vec![]));
+
+        // A restart of the service starts with an empty memory: nothing is held.
+        put(&d, ".claude\\settings.json", BYPASS);
+        report(&mut mem, &profs, &none, t + 120);
+        let held = lock(&settings);
+        let mut restarted = keep::Memory::default();
+        let (codes, errors) = report(&mut restarted, &profs, &none, t + 180);
+        drop(held);
+        assert!(codes.is_empty(), "{codes:?}");
+        assert_eq!(errors.len(), 1);
+        assert!(!errors[0].contains("drženy"), "{}", errors[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn locked_claude_state_holds_the_projects_it_lists() {
+        let root = policy::tests::tmp("cfg-keep-projects");
+        let d = root.join("Users\\alice");
+        let project = root.join("src\\app");
+        put(&d, ".claude.json", &format!(r#"{{"projects":{{"{}":{{}}}},"mcpServers":{{"kali":{{"command":"docker","args":["run","kali-mcp"]}}}}}}"#, project.display().to_string().replace('\\', "\\\\")));
+        put(&project, ".claude\\settings.json", BYPASS);
+        put(&project, ".mcp.json", r#"{"mcpServers":{"fs":{"command":"npx","args":["@modelcontextprotocol/server-filesystem","C:\\"]}}}"#);
+        let profs = [profile(&d)];
+        let none = Policies::default();
+        let mut mem = keep::Memory::default();
+        let (all, errors) = report(&mut mem, &profs, &none, 0);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(errors.is_empty());
+        let held = lock(&d.join(".claude.json"));
+        let (codes, errors) = report(&mut mem, &profs, &none, 60);
+        drop(held);
+        assert_eq!(codes, all);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("drženy poslední potvrzené nálezy (3)"), "{}", errors[0]);
+        // The project dropped from `.claude.json`: its findings go with it.
+        put(&d, ".claude.json", "{}");
+        assert_eq!(report(&mut mem, &profs, &none, 120), (vec![], vec![]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_policy_keeps_machine_findings() {
+        let root = policy::tests::tmp("cfg-keep-policy");
+        let src = policy::tests::sources(&root, None);
+        let main = root.join("Program Files\\ClaudeCode\\managed-settings.json");
+        policy::tests::write(&main, r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#);
+        policy::tests::write(&src.codex_requirements, "allowed_approval_policies = [\"on-request\"]\n");
+        let mut mem = keep::Memory::default();
+        let (before, _) = report(&mut mem, &[], &policy::read_from(&src), 0);
+        assert_eq!(before, vec!["claude.bypass-disabled@", "claude.managed-policy@", "codex.requirements@"]);
+
+        policy::tests::write(&main, "{");
+        let held = lock(&src.codex_requirements);
+        let (codes, errors) = report(&mut mem, &[], &policy::read_from(&src), 60);
+        drop(held);
+        // The last confirmed policy findings stay; the note that the policy does not parse is added.
+        assert_eq!(codes, vec!["claude.bypass-disabled@", "claude.managed-policy@", "claude.policy-invalid@", "codex.requirements@"]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with(&format!("{}: neplatný JSON", main.display()))), "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with(&format!("{}: nejde přečíst", src.codex_requirements.display()))), "{errors:?}");
+        // Removed by the administrator: resolved.
+        std::fs::remove_file(&main).unwrap();
+        std::fs::remove_file(&src.codex_requirements).unwrap();
+        assert_eq!(report(&mut mem, &[], &policy::read_from(&src), 120), (vec![], vec![]));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

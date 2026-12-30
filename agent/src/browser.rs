@@ -29,6 +29,7 @@ use std::path::Path;
 
 use proto::{Finding, Severity};
 
+use crate::keep::{self, Unreadable};
 use crate::watch;
 use crate::win::Profile;
 
@@ -237,16 +238,25 @@ fn evaluate(eval: Evaluate, installed: bool, machine: &Values, users: &[(String,
     out
 }
 
-fn read_values(root: &winreg::RegKey, label: &str, path: &str, names: &[&'static str]) -> Values {
+/// Open a policy key: `Ok(None)` when it does not exist, `Err` when it exists but cannot be read.
+fn open(root: &winreg::RegKey, label: &str, path: &str) -> Result<Option<winreg::RegKey>, String> {
+    match watch::reg_open(root, label, path, winreg::enums::KEY_READ) {
+        Ok(k) => Ok(Some(k)),
+        Err(e) if keep::absent(&e) => Ok(None),
+        Err(e) => Err(keep::io_reason(&e)),
+    }
+}
+
+fn read_values(root: &winreg::RegKey, label: &str, path: &str, names: &[&'static str]) -> Result<Values, String> {
     let mut out = Values::new();
-    if let Ok(key) = watch::reg_open(root, label, path, winreg::enums::KEY_READ) {
+    if let Some(key) = open(root, label, path)? {
         for name in names {
             if let Ok(v) = key.get_value::<u32, _>(name) {
                 out.insert(name, v);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn firefox_value(value: &str) -> Option<u32> {
@@ -257,12 +267,12 @@ fn firefox_value(value: &str) -> Option<u32> {
     }
 }
 
-fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Values {
+fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Result<Values, String> {
     let mut values = Values::new();
     // A policy for another feature can still shadow a user or legacy policy.
     // Inspect key counts without collecting unrelated settings.
     for group in ["AIControls", "GenerativeAI"] {
-        let Ok(key) = watch::reg_open(root, label, &format!("{path}\\{group}"), winreg::enums::KEY_READ) else { continue };
+        let Some(key) = open(root, label, &format!("{path}\\{group}"))? else { continue };
         if key.query_info().is_ok_and(|info| info.sub_keys > 0 || info.values > 0) {
             values.insert(group, 1);
         }
@@ -275,7 +285,7 @@ fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Values {
         }
     }
     for (name, locked) in [("AIControls\\SidebarChatbot", "SidebarChatbotLocked"), ("AIControls\\Default", "DefaultLocked")] {
-        if let Ok(key) = watch::reg_open(root, label, &format!("{path}\\{name}"), winreg::enums::KEY_READ) {
+        if let Some(key) = open(root, label, &format!("{path}\\{name}"))? {
             if let Some(v) = key.get_value::<String, _>("Value").ok().and_then(|v| firefox_value(&v)) {
                 values.insert(name, v);
             }
@@ -284,14 +294,18 @@ fn read_firefox(root: &winreg::RegKey, label: &str, path: &str) -> Values {
             }
         }
     }
-    values
+    Ok(values)
 }
 
-pub fn scan(profiles: &[Profile]) -> Vec<Finding> {
+/// Policy findings, and the policy keys that exist but could not be read. A
+/// browser whose machine key cannot be read reports nothing for anyone (its
+/// last confirmed findings are held, see `keep`), a user key only for that user.
+pub fn scan(profiles: &[Profile]) -> (Vec<Finding>, Vec<Unreadable>) {
     use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS};
     let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
     let hku = winreg::RegKey::predef(HKEY_USERS);
     let mut out = Vec::new();
+    let mut failed = Vec::new();
     for (eval, key, names, exes, user_exe) in [
         (edge as Evaluate, EDGE_KEY, EDGE_POLICIES, EDGE_EXE, r"AppData\Local\Microsoft\Edge\Application\msedge.exe"),
         (chrome, CHROME_KEY, CHROME_POLICIES, CHROME_EXE, CHROME_USER_EXE),
@@ -301,13 +315,28 @@ pub fn scan(profiles: &[Profile]) -> Vec<Finding> {
         let read = |root: &winreg::RegKey, label: &str, path: &str| {
             if key == FIREFOX_KEY { read_firefox(root, label, path) } else { read_values(root, label, path, names) }
         };
-        let machine = read(&hklm, "HKLM", key);
-        let users: Vec<_> = profiles.iter().filter(|p| !p.sid.is_empty())
-            .map(|p| (p.user.clone(), read(&hku, "HKU", &format!("{}\\{key}", p.sid)))).collect();
+        let machine = match read(&hklm, "HKLM", key) {
+            Ok(v) => v,
+            Err(error) => {
+                failed.push(Unreadable { user: None, source: source(key, false), error: error.clone() });
+                // Every user's finding depends on the machine values too.
+                for p in profiles {
+                    failed.push(Unreadable { user: Some(p.user.clone()), source: source(key, true), error: error.clone() });
+                }
+                continue;
+            }
+        };
+        let mut users = Vec::new();
+        for p in profiles.iter().filter(|p| !p.sid.is_empty()) {
+            match read(&hku, "HKU", &format!("{}\\{key}", p.sid)) {
+                Ok(v) => users.push((p.user.clone(), v)),
+                Err(error) => failed.push(Unreadable { user: Some(p.user.clone()), source: source(key, true), error }),
+            }
+        }
         let installed = exes.iter().any(|p| Path::new(p).is_file()) || profiles.iter().any(|p| p.dir.join(user_exe).is_file()); // watch: not a setting
         out.extend(evaluate(eval, installed, &machine, &users));
     }
-    out
+    (out, failed)
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::keep::{self, Unreadable};
 use crate::watch;
 
 pub const CLAUDE_REGISTRY: &str = "HKLM\\SOFTWARE\\Policies\\ClaudeCode";
@@ -38,6 +39,8 @@ const MAX_DROPINS: usize = 100;
 pub struct Sources {
     /// Content of the `Settings` value under `CLAUDE_REGISTRY`, if present.
     pub claude_registry: Option<String>,
+    /// Why the key or value exists but could not be read.
+    pub claude_registry_error: Option<String>,
     /// `C:\Program Files\ClaudeCode`.
     pub claude_dir: PathBuf,
     /// `C:\ProgramData\ClaudeCode`, no longer read by Claude Code.
@@ -53,8 +56,13 @@ pub struct Sources {
 impl Sources {
     pub fn system() -> Self {
         let program_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        let (claude_registry, claude_registry_error) = match read_claude_registry() {
+            Ok(v) => (v, None),
+            Err(e) => (None, Some(e)),
+        };
         Sources {
-            claude_registry: read_claude_registry(),
+            claude_registry,
+            claude_registry_error,
             claude_dir: PathBuf::from("C:\\Program Files\\ClaudeCode"),
             claude_legacy_dir: Path::new(&program_data).join("ClaudeCode"),
             codex_requirements: Path::new(&program_data).join("OpenAI\\Codex\\requirements.toml"),
@@ -64,11 +72,24 @@ impl Sources {
     }
 }
 
-fn read_claude_registry() -> Option<String> {
+fn read_claude_registry() -> Result<Option<String>, String> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = watch::reg_open(&hklm, "HKLM", "SOFTWARE\\Policies\\ClaudeCode", KEY_READ | KEY_WOW64_64KEY).ok()?;
-    key.get_value::<String, _>("Settings").ok()
+    let key = match watch::reg_open(&hklm, "HKLM", "SOFTWARE\\Policies\\ClaudeCode", KEY_READ | KEY_WOW64_64KEY) {
+        Ok(k) => k,
+        Err(e) if keep::absent(&e) => return Ok(None),
+        Err(e) => return Err(keep::io_reason(&e)),
+    };
+    match key.get_value::<String, _>("Settings") {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if keep::absent(&e) => Ok(None),
+        Err(e) => Err(keep::io_reason(&e)),
+    }
+}
+
+/// The source name of the registry policy in findings.
+fn registry_source() -> String {
+    format!("{CLAUDE_REGISTRY} (Settings)")
 }
 
 /// The Claude Code managed settings that are in effect.
@@ -224,18 +245,26 @@ pub struct Policies {
     /// Only requirements an administrator deployed; a user-owned file is noted, not used.
     pub codex: Option<CodexRequirements>,
     pub notes: Vec<PolicyNote>,
+    /// Policy sources that exist but could not be read or parsed (`keep`).
+    pub unreadable: Vec<Unreadable>,
 }
 
 pub fn read() -> Policies {
     read_from(&Sources::system())
 }
 
-fn read_file(p: &Path) -> Option<String> {
-    let meta = watch::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
+fn fail(failed: &mut Vec<Unreadable>, source: String, error: String) {
+    failed.push(Unreadable { user: None, source, error });
+}
+
+fn read_file(p: &Path, failed: &mut Vec<Unreadable>) -> Option<String> {
+    match keep::read_text(p, MAX_FILE) {
+        Ok(t) => t,
+        Err(e) => {
+            fail(failed, p.display().to_string(), e);
+            None
+        }
     }
-    watch::read_to_string(p).ok().map(|s| s.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Later values win, arrays are combined without duplicates, objects merge key by key.
@@ -266,28 +295,32 @@ fn has_keys(v: &Value) -> bool {
     v.as_object().is_some_and(|m| !m.is_empty())
 }
 
-fn parse_claude(text: &str, source: &str, notes: &mut Vec<PolicyNote>) -> Option<Value> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(v) if v.is_object() => Some(v),
-        Ok(_) => {
-            notes.push(PolicyNote { tool: "claude-code", kind: Note::ClaudeInvalid, detail: format!("{source}: není objekt JSON"), source: source.into() });
-            None
-        }
-        Err(e) => {
-            notes.push(PolicyNote { tool: "claude-code", kind: Note::ClaudeInvalid, detail: format!("{source}: {e}"), source: source.into() });
-            None
-        }
-    }
+fn parse_claude(text: &str, source: &str, notes: &mut Vec<PolicyNote>, failed: &mut Vec<Unreadable>) -> Option<Value> {
+    let error = match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() => return Some(v),
+        Ok(_) => "není objekt JSON".to_string(),
+        Err(e) => e.to_string(),
+    };
+    notes.push(PolicyNote { tool: "claude-code", kind: Note::ClaudeInvalid, detail: format!("{source}: {error}"), source: source.into() });
+    fail(failed, source.into(), format!("neplatný JSON: {error}"));
+    None
 }
 
 /// `managed-settings.json` followed by `managed-settings.d\*.json` (alphabetical, no hidden files).
-fn claude_files(dir: &Path, notes: &mut Vec<PolicyNote>) -> Option<(String, Value)> {
+fn claude_files(dir: &Path, notes: &mut Vec<PolicyNote>, failed: &mut Vec<Unreadable>) -> Option<(String, Value)> {
     let mut files = Vec::new();
     let main = dir.join("managed-settings.json");
     if watch::is_file(&main) {
         files.push(main);
     }
-    if let Ok(rd) = watch::read_dir(&dir.join("managed-settings.d")) {
+    let dropin_dir = dir.join("managed-settings.d");
+    let listed = watch::read_dir(&dropin_dir);
+    if let Err(e) = &listed {
+        if !keep::absent(e) {
+            fail(failed, dropin_dir.display().to_string(), keep::io_reason(e));
+        }
+    }
+    if let Ok(rd) = listed {
         let mut dropins: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
@@ -303,8 +336,8 @@ fn claude_files(dir: &Path, notes: &mut Vec<PolicyNote>) -> Option<(String, Valu
     let mut used = Vec::new();
     for f in &files {
         let shown = f.display().to_string();
-        let Some(text) = read_file(f) else { continue };
-        if let Some(v) = parse_claude(&text, &shown, notes) {
+        let Some(text) = read_file(f, failed) else { continue };
+        if let Some(v) = parse_claude(&text, &shown, notes, failed) {
             merge(&mut doc, v);
             used.push(shown);
         }
@@ -312,12 +345,15 @@ fn claude_files(dir: &Path, notes: &mut Vec<PolicyNote>) -> Option<(String, Valu
     has_keys(&doc).then(|| (used.join(" + "), doc))
 }
 
-fn claude_policy(src: &Sources, notes: &mut Vec<PolicyNote>) -> Option<ClaudePolicy> {
+fn claude_policy(src: &Sources, notes: &mut Vec<PolicyNote>, failed: &mut Vec<Unreadable>) -> Option<ClaudePolicy> {
+    if let Some(e) = &src.claude_registry_error {
+        fail(failed, registry_source(), e.clone());
+    }
     let registry = src.claude_registry.as_deref().filter(|s| !s.trim().is_empty()).and_then(|text| {
-        let source = format!("{CLAUDE_REGISTRY} (Settings)");
-        parse_claude(text, &source, notes).filter(has_keys).map(|v| (source, v))
+        let source = registry_source();
+        parse_claude(text, &source, notes, failed).filter(has_keys).map(|v| (source, v))
     });
-    let files = claude_files(&src.claude_dir, notes);
+    let files = claude_files(&src.claude_dir, notes, failed);
     let merge_all = [registry.as_ref(), files.as_ref()]
         .iter()
         .flatten()
@@ -340,7 +376,8 @@ fn strings(v: Option<&toml::Value>) -> Option<Vec<String>> {
 
 pub fn read_from(src: &Sources) -> Policies {
     let mut notes = Vec::new();
-    let claude = claude_policy(src, &mut notes);
+    let mut failed = Vec::new();
+    let claude = claude_policy(src, &mut notes, &mut failed);
     if let Some(c) = &claude {
         let mut detail = match c.summary() {
             s if s.is_empty() => "bez klíčů, které omezují rizika".to_string(),
@@ -363,7 +400,7 @@ pub fn read_from(src: &Sources) -> Policies {
 
     let mut codex = None;
     let p = &src.codex_requirements;
-    if let Some(text) = read_file(p) {
+    if let Some(text) = read_file(p, &mut failed) {
         let shown = p.display().to_string();
         match text.parse::<toml::Table>() {
             Ok(t) => {
@@ -385,12 +422,17 @@ pub fn read_from(src: &Sources) -> Policies {
             }
             Err(e) => {
                 let first = e.to_string().lines().next().unwrap_or("").to_string();
-                notes.push(PolicyNote { tool: "codex-cli", kind: Note::CodexInvalid, detail: format!("{shown}: {first}"), source: shown });
+                notes.push(PolicyNote { tool: "codex-cli", kind: Note::CodexInvalid, detail: format!("{shown}: {first}"), source: shown.clone() });
+                fail(&mut failed, shown, format!("neplatný TOML: {first}"));
             }
         }
     }
-    if let Some(text) = read_file(&src.docker_admin) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+    if let Some(text) = read_file(&src.docker_admin, &mut failed) {
+        let parsed = serde_json::from_str::<Value>(&text);
+        if let Err(e) = &parsed {
+            fail(&mut failed, src.docker_admin.display().to_string(), format!("neplatný JSON: {e}"));
+        }
+        if let Ok(v) = parsed {
             let inference = v.get("enableInference");
             let locked = inference.and_then(|i| i.get("locked")).and_then(Value::as_bool) == Some(true);
             let off = inference.and_then(|i| i.get("value")).and_then(Value::as_bool) == Some(false);
@@ -400,7 +442,7 @@ pub fn read_from(src: &Sources) -> Policies {
             }
         }
     }
-    Policies { claude, codex, notes }
+    Policies { claude, codex, notes, unreadable: failed }
 }
 
 #[cfg(test)]
@@ -425,6 +467,7 @@ pub mod tests {
     pub fn sources(root: &Path, registry: Option<&str>) -> Sources {
         Sources {
             claude_registry: registry.map(str::to_string),
+            claude_registry_error: None,
             claude_dir: root.join("Program Files\\ClaudeCode"),
             claude_legacy_dir: root.join("ProgramData\\ClaudeCode"),
             codex_requirements: root.join("ProgramData\\OpenAI\\Codex\\requirements.toml"),

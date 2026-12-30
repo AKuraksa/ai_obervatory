@@ -15,6 +15,7 @@ mod dns;
 mod doh;
 mod etw;
 mod inventory;
+mod keep;
 #[macro_use]
 mod log;
 mod net;
@@ -89,14 +90,19 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
     phases.mark("instalace");
     let cfg = configs::scan(&profiles);
     phases.mark("konfigurace");
-    findings.extend(cfg.findings);
-    findings.extend(browser::scan(&profiles));
+    // Settings files and policies: a source that cannot be read keeps its last
+    // confirmed findings for a while instead of reporting them resolved.
+    let (mut settings, browser_unreadable) = browser::scan(&profiles);
+    settings.extend(cfg.findings);
+    let mut unreadable = cfg.unreadable;
+    unreadable.extend(browser_unreadable);
+    let mut errors = keep::memory().lock().unwrap_or_else(|e| e.into_inner()).apply(&mut settings, &unreadable, &cfg.links, now());
+    findings.extend(settings);
     findings.extend(doh::scan(&profiles));
     let (extensions, extension_findings) = webext::scan(&profiles);
     installs.extend(extensions);
     findings.extend(extension_findings);
     phases.mark("prohlížeče");
-    let mut errors = cfg.errors;
     errors.extend(dropped_notes(dropped));
     if !win::is_elevated_or_system() {
         errors.push("agent neběží jako SYSTEM, ostatní profily nemusely být čitelné".into());
@@ -2307,27 +2313,27 @@ mod loop_tests {
     }
 
     /// Manual: `cargo test --release -- --ignored --nocapture watch_cost`. Scans
-    /// this station for real (read only, reports go to 127.0.0.1) plus a
-    /// synthetic profile, idles 60 s, then a separate process writes the
-    /// synthetic settings 1000 times a minute for 60 s.
+    /// 20 synthetic profiles with risky settings and synthetic policies only
+    /// (`synthetic_build`, nothing of this station is read; reports go to
+    /// 127.0.0.1), idles 60 s, then a separate process writes one synthetic
+    /// settings file 1000 times a minute for 60 s.
     #[test]
     #[ignore = "manual measurement, about two minutes"]
     fn watch_cost_measurement() {
-        let st = Station::new("cost", &["alice"]);
-        let home = st.home("alice");
-        let settings = home.join(".claude\\settings.json");
+        let users: Vec<String> = std::iter::once("alice".to_string()).chain((1..20).map(|i| format!("user{i}"))).collect();
+        let st = Station::new("cost", &users.iter().map(String::as_str).collect::<Vec<_>>());
+        for u in users.iter().skip(1) {
+            let home = st.home(u);
+            put_file(&home.join(".claude\\settings.json"), BYPASS);
+            put_file(&home.join(".codex\\config.toml"), "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n");
+            put_file(&home.join(".claude.json"), r#"{"mcpServers":{"kali":{"command":"docker","args":["run","kali-mcp"]}}}"#);
+        }
+        let settings = st.home("alice").join(".claude\\settings.json");
         put_file(&settings, r#"{"theme":"dark"}"#);
         let (port, requests) = fake_server();
         let mut o = opts(st.spool.clone(), port);
         o.watch = true;
-        o.build = Arc::new(move |p: &Pending, period: u64| {
-            let mut r = full_report(p, period);
-            let prof = win::Profile { user: "TEST\\alice".into(), dir: home.clone(), sid: String::new() };
-            let cfg = configs::scan_with(&[prof], &policy::Policies::default());
-            r.findings.extend(cfg.findings);
-            r.mcp_servers.extend(cfg.mcp);
-            r
-        });
+        o.build = synthetic_build(st.profiles.clone(), st.root.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let runner = std::thread::spawn(move || agent_loop(&s, o));

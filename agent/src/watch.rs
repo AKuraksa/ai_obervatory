@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn scanners_read_only_through_watch_helpers() {
         let forbidden = ["std::fs::", "fs::read", "File::open", "open_subkey", ".exists()", ".is_dir()", ".is_file()", "read_dir("];
-        for (name, src) in [("configs.rs", include_str!("configs.rs")), ("policy.rs", include_str!("policy.rs")), ("browser.rs", include_str!("browser.rs"))] {
+        for (name, src) in [("configs.rs", include_str!("configs.rs")), ("policy.rs", include_str!("policy.rs")), ("browser.rs", include_str!("browser.rs")), ("keep.rs", include_str!("keep.rs"))] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for (i, line) in code.lines().enumerate() {
                 let line = line.trim();

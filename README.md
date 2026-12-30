@@ -349,7 +349,7 @@ Verze má tvar `3.0.0-beta.1+<commit>.<čas commitu UTC>`, u necommitnutých zm�
 
 - **Stanice**: stav (Online, Vypnuto, Agent zastaven, Nedostupná) a od kdy platí, OU, verze agenta, štítky „bez klíče“ a „nešifrováno“, počet AI nástrojů. Detail stanice ukazuje inventář, nálezy, MCP servery, dobu běhu, webové AI s prohlížečem, čas startu Windows, historii stavů za 7 dní a vazbu klíče. Dole je **Smazat data stanice…** (nevratné, agent při dalším hlášení založí nový záznam). Ve Stanicích je i stažení agenta a skriptů.
 - **Pokrytí** ukazuje stanice bez hlášení déle než 24 hodin nebo 7 dní. Uvádí i prohlížeče, kde není vypnuté DNS přes HTTPS (DoH) a mohou chybět údaje o webových AI. Po nahrání exportu počítačů z AD (CSV, příkaz je na stránce) ukáže procento pokrytí a počítače bez agenta.
-- **Rizika**: nález otevřete kliknutím na název. Detail vysvětlí riziko a postup nápravy s ukázkou. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Nález, který v hlášení chybí, server označí jako vyřešený, při návratu ho znovu otevře. Přijetí platí i po dočasném zmizení. Vyřešené nálezy jsou šedě za aktivními, volba **Jen aktivní** je skryje. Žádoucí nastavení najdete volbou **Vše včetně info**.
+- **Rizika**: nález otevřete kliknutím na název. Detail vysvětlí riziko a postup nápravy s ukázkou. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Nález, který v hlášení chybí, server označí jako vyřešený, při návratu ho znovu otevře. Když agent soubor nastavení nebo politiku v registru nemůže přečíst (soubor zamkl jiný program, chybí práva) nebo má neplatný formát, pošle nálezy z posledního úspěšného čtení beze změny a v detailu stanice pod **Upozornění agenta** uvede zdroj a chybu. Nález tak není vyřešený jen kvůli chybě čtení. Nejdéle 24 hodin od posledního úspěšného čtení, pak nálezy pustí a chyba zůstane. Smazaný soubor, nebo soubor přečtený bez rizika, nález ukončí hned. Paměť drží jen běžící služba: po jejím restartu (a při ručním `ao-agent send`) se nic nedrží. Přijetí platí i po dočasném zmizení. Vyřešené nálezy jsou šedě za aktivními, volba **Jen aktivní** je skryje. Žádoucí nastavení najdete volbou **Vše včetně info**.
 - **Příkazy agentů**: ve výchozím stavu střední a vyšší závažnost, opakované příkazy sloučené s počtem, dlouhý příkaz lze rozbalit.
 - **Katalog rizik**: vysvětlení všech nálezů a štítků příkazů a MCP.
 - **Webové AI** ukazují aktivní minuty, odeslané a přijaté MB podle služby, prohlížeče a uživatele. Největší odesílatelé jsou nahoře. Při souběhu se minuty jednotlivých domén a prohlížečů sčítají. Denní přehled je i v detailu uživatele a stanice. Den určuje čas hlášení převedený na místní čas serveru. Pokud čas chybí nebo se odchyluje o víc než sedm dní, použije se den přijetí. Export `web_use.csv` uvádí přesné počty bajtů a minut za den, stanici, účet, prohlížeč a doménu. Původní `web.csv` zachovává vzorky DNS se sloupcem `browsers`.
@@ -470,7 +470,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 299 testů prošlo (136 agent, 12 protokol, 145 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 311 testů prošlo (148 agent, 12 protokol, 145 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -509,6 +509,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Admin práva na serveru | Migrace nad existující databází, neznámé relace, všechny tři režimy, výjimky a jejich vypršení, odhlášení a opětovné přihlášení, odebrání členství, 30 dní bez relace a lokální webhook. Ve VM neověřeno. |
 | SHA-256 programu v `ao-agent status` a v hlášení | test a ruční `status` na vývojové stanici. Hlášení: test pole v protokolu a výpočtu v agentovi, ve VM neověřeno |
 | Práva správce v agentovi | rozhodnutí podle syntetických tokenů (i deny-only s UAC) a členů skupiny, limit 200, nálezy UAC, správce domény podle RID 512/518/519 (i z jiné domény, ne na řadiči), štítek *elevated*, staré JSON. Ruční `scan` na vývojové stanici (správce přes doménovou skupinu, s UAC). Token relace pod SYSTEM, povýšený proces a vypnuté UAC ve VM neověřeny |
+| Nečitelný soubor nastavení nebo politika | zamčený soubor (otevřený bez sdílení), neplatný JSON a TOML, smazaný a opravený soubor, vypršení 24 h, restart služby, projekty z `.claude.json`, politika Claude Code a Codexu. Ve VM neověřeno |
 | Reprodukovatelné sestavení ve Windows | dvě sestavení jednoho commitu v různých složkách dala shodných všech 7 souborů. Na jiném počítači a pod jiným účtem neověřeno |
 
 ### Zatím neověřeno
