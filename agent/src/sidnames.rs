@@ -91,11 +91,14 @@ mod tests {
     fn slow_lookups_do_not_hold_up_the_scan_and_are_cached_later() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
+        // The slow lookup hangs until the test lets it go, however busy the machine is.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Arc::new(Mutex::new(hold));
         let lookup = move |sid: &str| {
             counter.fetch_add(1, Ordering::SeqCst);
             match sid {
                 "S-slow" => {
-                    std::thread::sleep(Duration::from_millis(600));
+                    let _ = hold.lock().unwrap().recv();
                     Some("FIRMA\\pomaly".to_string())
                 }
                 "S-gone" => None,
@@ -105,24 +108,34 @@ mod tests {
         let cache = Cache::default();
         let list = sids(&["S-a", "S-slow", "S-gone"]);
 
+        // The scan waits for the budget, not for the hanging lookup. The budget is
+        // long enough for the quick lookup threads on a busy machine.
+        let budget = Duration::from_secs(1);
         let started = Instant::now();
-        let first = cache.resolve(&list, Duration::from_millis(200), lookup.clone());
-        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        let first = cache.resolve(&list, budget, lookup.clone());
+        assert!(started.elapsed() < budget + Duration::from_secs(2), "{:?}", started.elapsed());
         assert_eq!(first.get("S-a").map(String::as_str), Some("FIRMA\\S-a"));
         assert!(!first.contains_key("S-slow") && !first.contains_key("S-gone"));
 
-        // The slow lookup finished in the background; the next scan gets it at once.
-        std::thread::sleep(Duration::from_millis(700));
+        // The slow lookup finishes in the background; the next scan gets it from the
+        // cache without waiting (a long budget would show if it waited).
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while matches!(cache.map.lock().unwrap().get("S-slow"), Some(Entry::Pending)) {
+            assert!(Instant::now() < until, "slow lookup never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let long = Duration::from_secs(10);
         let started = Instant::now();
-        let second = cache.resolve(&list, Duration::from_millis(200), lookup.clone());
-        assert!(started.elapsed() < Duration::from_millis(100));
+        let second = cache.resolve(&list, long, lookup.clone());
+        assert!(started.elapsed() < long / 2, "{:?}", started.elapsed());
         assert_eq!(second.get("S-slow").map(String::as_str), Some("FIRMA\\pomaly"));
         assert!(!second.contains_key("S-gone"));
         // Each SID was looked up once: a failure is not retried within the hour.
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         // No SIDs return at once.
         let started = Instant::now();
-        assert!(Cache::default().resolve(&[], Duration::from_secs(5), |_| None).is_empty());
-        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(Cache::default().resolve(&[], long, |_| None).is_empty());
+        assert!(started.elapsed() < long / 2, "{:?}", started.elapsed());
     }
 }

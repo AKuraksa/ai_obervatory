@@ -1303,13 +1303,13 @@ mod console_tests {
     /// `loop_tests::stop_with_a_hanging_server_keeps_the_batch_and_a_restart_resends_it`.
     #[test]
     fn console_events_stop_the_loop_within_limits() {
-        // Ctrl+C and Ctrl+Break stop without waiting.
+        // Ctrl+C and Ctrl+Break stop without waiting (waiting would take all of CLOSE_WAIT).
         for event in [0, 1] {
             let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
             let t = Instant::now();
             assert!(handle(event, &stop, &done, CLOSE_WAIT));
             assert!(stop.load(Ordering::SeqCst));
-            assert!(t.elapsed() < Duration::from_millis(100));
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         }
         // A loop that never finishes does not hold the handler past its limit.
         let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -1392,15 +1392,61 @@ mod loop_tests {
         serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
     }
 
+    /// Upper limit for helper waits only (a report arrives, the loop takes in an
+    /// answer, the watcher is armed). Limits that check a requirement stay in the tests.
+    const SETTLE: Duration = Duration::from_secs(30);
+
+    /// Read timeout of the fake servers: they stop reading as soon as the body
+    /// is complete, so a long one only helps a request that arrives slowly.
+    const SERVER_READ: Duration = Duration::from_secs(10);
+
+    /// Wait until `cond` holds, at most `SETTLE`.
+    fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+        let until = Instant::now() + SETTLE;
+        while !cond() {
+            assert!(Instant::now() < until, "still waiting after {SETTLE:?}: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn status_at(spool: &std::path::Path) -> status::AgentStatus {
+        status::load(&status::path_next_to(spool)).unwrap_or_default()
+    }
+
+    /// Wait until the loop has taken in the server's answer and written status.json.
+    fn wait_status(spool: &std::path::Path, what: &str, cond: impl Fn(&status::AgentStatus) -> bool) {
+        wait_for(what, || cond(&status_at(spool)));
+    }
+
+    /// When status.json was last written; the loop writes it after every answer.
+    fn status_written(spool: &std::path::Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(status::path_next_to(spool)).and_then(|m| m.modified()).ok()
+    }
+
     /// Answers every request with `{"ok":true}` and sends it to the channel.
     fn fake_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+        let (port, timed) = timed_fake_server();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (_, req) in timed {
+                if tx.send(req).is_err() {
+                    return;
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    /// `fake_server` that also notes when each request was read, so a delayed
+    /// receiver does not change the measured spacing.
+    fn timed_fake_server() -> (u16, std::sync::mpsc::Receiver<(Instant, String)>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (tx, rx): (Sender<String>, _) = channel();
+        let (tx, rx): (Sender<(Instant, String)>, _) = channel();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut s) = conn else { return };
-                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                s.set_read_timeout(Some(SERVER_READ)).unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
                 loop {
@@ -1419,7 +1465,7 @@ mod loop_tests {
                         }
                     }
                 }
-                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                let _ = tx.send((Instant::now(), String::from_utf8_lossy(&buf).into_owned()));
                 let body = r#"{"ok":true}"#;
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
@@ -1442,7 +1488,7 @@ mod loop_tests {
                 let answer = answers[n.min(answers.len() - 1)];
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                    s.set_read_timeout(Some(SERVER_READ)).unwrap();
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 8192];
                     let done = |buf: &[u8]| {
@@ -1509,13 +1555,12 @@ mod loop_tests {
         assert!(first.boot_time > 1_500_000_000 && first.boot_time <= now(), "{}", first.boot_time);
         assert_eq!(first.installs.len(), 1);
         // The state was confirmed, so it is not repeated.
-        std::thread::sleep(Duration::from_millis(600));
+        wait_status(&path, "start state confirmed", |h| h.last_state == proto::state::START);
         let status_path = status::path_next_to(&path);
-        assert_eq!(status::load(&status_path).unwrap().last_state, proto::state::START);
 
         let asked = Instant::now();
         stop.store(true, Ordering::SeqCst);
-        let (at, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no stop report");
+        let (at, last) = requests.recv_timeout(SETTLE).expect("no stop report");
         assert!(at - asked < Duration::from_secs(2), "stop report after {:?}", at - asked);
         runner.join().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(5), "stop took {:?}", asked.elapsed());
@@ -1537,12 +1582,13 @@ mod loop_tests {
         let o = state_opts(&path, port);
         let signals = o.signals.clone();
         let (stop, runner) = run(o);
-        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        let (_, first) = requests.recv_timeout(SETTLE).expect("no start report");
         assert_eq!((first.state.as_str(), first.activity.len()), ("start", 1));
-        std::thread::sleep(Duration::from_millis(600));
+        wait_status(&path, "refusal taken in", |h| h.failures >= 1);
         signals.shutting_down();
         stop.store(true, Ordering::SeqCst);
-        let (_, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no shutdown report");
+        // The loop itself bounds the shutdown report (`STOP_SEND`); this only waits for it.
+        let (_, last) = requests.recv_timeout(SETTLE).expect("no shutdown report");
         runner.join().unwrap();
         assert_eq!(last.state, proto::state::SHUTDOWN);
         assert_eq!(last.report_id, first.report_id, "the undelivered batch keeps its id");
@@ -1564,15 +1610,15 @@ mod loop_tests {
             agent_loop(&s, o);
             d.store(true, Ordering::SeqCst);
         });
-        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
-        std::thread::sleep(Duration::from_millis(600));
+        let (_, first) = requests.recv_timeout(SETTLE).expect("no start report");
+        wait_status(&path, "refusal taken in", |h| h.failures >= 1);
         // Closing the console: the handler returns only after the loop is done.
         let asked = Instant::now();
         assert!(console::handle(2, &stop, &done, console::CLOSE_WAIT));
         assert!(done.load(Ordering::SeqCst), "handler returned before the spool was written");
         let took = asked.elapsed();
         assert!(took < STOP_BUDGET + Duration::from_millis(800), "stop took {took:?}, budget {STOP_BUDGET:?}");
-        let (_, last) = requests.recv_timeout(Duration::from_secs(3)).expect("no stop report");
+        let (_, last) = requests.recv_timeout(SETTLE).expect("no stop report");
         assert_eq!(last.state, proto::state::STOP);
         runner.join().unwrap();
         let kept = spool::load(&path);
@@ -1587,13 +1633,9 @@ mod loop_tests {
         // After a restart the same batch goes out again under the same id, then the spool is gone.
         let (port, requests) = scripted_server(vec![Some(200)]);
         let (stop, runner) = run(state_opts(&path, port));
-        let (_, again) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        let (_, again) = requests.recv_timeout(SETTLE).expect("no start report");
         assert_eq!((again.report_id.as_str(), again.activity[0].cmdline.as_str()), (first.report_id.as_str(), "whoami /all"));
-        let until = Instant::now() + Duration::from_secs(5);
-        while path.exists() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!path.exists(), "spool not removed after delivery");
+        wait_for("spool removed after delivery", || !path.exists());
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         assert!(!path.exists(), "nothing left, so stop must not write a spool");
@@ -1606,9 +1648,9 @@ mod loop_tests {
         // A marker left over from an earlier, failed install is removed at start.
         std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
         let (stop, runner) = run(state_opts(&path, port));
-        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        requests.recv_timeout(SETTLE).expect("no start report");
         assert!(!upgrade_marker(&path).exists(), "stale marker not removed at start");
-        std::thread::sleep(Duration::from_millis(600));
+        wait_status(&path, "start state confirmed", |h| h.last_state == proto::state::START);
         // `install` of a new version, just before it stops the service.
         std::fs::write(upgrade_marker(&path), now().to_string()).unwrap();
         stop.store(true, Ordering::SeqCst);
@@ -1616,13 +1658,15 @@ mod loop_tests {
         assert!(requests.recv_timeout(Duration::from_millis(500)).is_err(), "no stop report during an upgrade");
 
         // A marker older than five minutes is ignored: the stop report goes out.
+        // The new run writes a fresh status.json before its start report, so this
+        // waits for its own confirmation, not the one left by the first run.
         let (stop, runner) = run(state_opts(&path, port));
-        requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
-        std::thread::sleep(Duration::from_millis(600));
+        requests.recv_timeout(SETTLE).expect("no start report");
+        wait_status(&path, "start state confirmed", |h| h.last_state == proto::state::START);
         std::fs::write(upgrade_marker(&path), (now() - 10 * 60).to_string()).unwrap();
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
-        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).expect("no stop report").1.state, proto::state::STOP);
+        assert_eq!(requests.recv_timeout(SETTLE).expect("no stop report").1.state, proto::state::STOP);
         assert!(upgrade_pending(&path, now() - 10 * 60 + 1) && !upgrade_pending(&path, now()));
         assert!(!upgrade_pending(&tmp_spool("state-no-marker"), now()));
     }
@@ -1634,7 +1678,8 @@ mod loop_tests {
         let mut o = state_opts(&path, port);
         o.first_report = Duration::from_secs(60);
         let (stop, runner) = run(o);
-        std::thread::sleep(Duration::from_millis(400));
+        // The loop has started (it writes status.json first), the scan is a minute away.
+        wait_for("loop started", || status_written(&path).is_some());
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         // An empty inventory would clear the station on a server that ignores `state`.
@@ -1651,9 +1696,9 @@ mod loop_tests {
         o.wall_ms = Box::new(move || wall_ms() + off.load(Ordering::SeqCst));
         let signals = o.signals.clone();
         let (stop, runner) = run(o);
-        let (_, first) = requests.recv_timeout(Duration::from_secs(5)).expect("no start report");
+        let (_, first) = requests.recv_timeout(SETTLE).expect("no start report");
         assert_eq!(first.state, proto::state::START);
-        std::thread::sleep(Duration::from_millis(600));
+        wait_status(&path, "start state confirmed", |h| h.last_state == proto::state::START);
 
         // A minute is ordinary clock correction: nothing is sent.
         offset.fetch_add(60_000, Ordering::SeqCst);
@@ -1661,27 +1706,31 @@ mod loop_tests {
 
         // A virtual machine restored from a snapshot: the clock jumps ahead, also backwards.
         for jump in [10 * 60_000, -3 * 3_600_000] {
+            let written = status_written(&path);
             let at = Instant::now();
             offset.fetch_add(jump, Ordering::SeqCst);
-            let (got, r) = requests.recv_timeout(Duration::from_secs(5)).expect("no resume report");
+            let (got, r) = requests.recv_timeout(SETTLE).expect("no resume report");
             assert!(got - at < Duration::from_secs(2), "resume report after {:?}", got - at);
             assert_eq!(r.state, proto::state::RESUME, "jump {jump}");
             assert_eq!(r.installs.len(), 1, "a resume report is a full one");
             assert_ne!(r.report_id, first.report_id);
-            std::thread::sleep(Duration::from_millis(600));
+            // The answer is taken in before the next jump (the state stays `resume`).
+            wait_for("resume answer taken in", || status_written(&path) != written);
+            assert_eq!(status_at(&path).last_state, proto::state::RESUME);
         }
 
         // Woken from sleep.
+        let written = status_written(&path);
         signals.resumed();
-        let (_, r) = requests.recv_timeout(Duration::from_secs(5)).expect("no report after the power event");
+        let (_, r) = requests.recv_timeout(SETTLE).expect("no report after the power event");
         assert_eq!(r.state, proto::state::RESUME);
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(status::load(&status::path_next_to(&path)).unwrap().last_state, proto::state::RESUME);
+        wait_for("resume answer taken in", || status_written(&path) != written);
+        assert_eq!(status_at(&path).last_state, proto::state::RESUME);
         assert!(requests.try_recv().is_err(), "one report per resume");
 
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
-        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).expect("no stop report").1.state, proto::state::STOP);
+        assert_eq!(requests.recv_timeout(SETTLE).expect("no stop report").1.state, proto::state::STOP);
     }
 
     #[test]
@@ -1898,14 +1947,12 @@ mod loop_tests {
 
     fn put_file(p: &std::path::Path, text: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        // Write and rename, like an editor saves; retried if a scan has the file open.
-        for _ in 0..50 {
-            if std::fs::write(p, text).is_ok() {
-                return;
-            }
+        // Retried while a scan has the file open.
+        let until = Instant::now() + SETTLE;
+        while let Err(e) = std::fs::write(p, text) {
+            assert!(Instant::now() < until, "cannot write {}: {e}", p.display());
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("cannot write {}", p.display());
     }
 
     /// Scan of synthetic profiles and policies only, nothing of the real station.
@@ -1959,15 +2006,8 @@ mod loop_tests {
 
         /// Wait until the watcher covers more than `than` places.
         fn watched_more_than(&self, than: usize) -> usize {
-            let until = Instant::now() + Duration::from_secs(10);
-            loop {
-                let n = self.status().watched;
-                if n > than {
-                    return n;
-                }
-                assert!(Instant::now() < until, "watcher still covers {n} places");
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            wait_for(&format!("watcher covers more than {than} places"), || self.status().watched > than);
+            self.status().watched
         }
     }
 
@@ -1983,7 +2023,7 @@ mod loop_tests {
         let st = Station::new("toggle", &["alice"]);
         let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(4));
-        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        let first = body(&requests.recv_timeout(SETTLE).expect("no first report"));
         assert!(first.findings.is_empty(), "{:?}", codes(&first));
         st.watched_more_than(0);
 
@@ -1991,7 +2031,7 @@ mod loop_tests {
         let settings = st.home("alice").join(".claude\\settings.json");
         let on = Instant::now();
         put_file(&settings, BYPASS);
-        let r = body(&requests.recv_timeout(Duration::from_secs(6)).expect("change not reported"));
+        let r = body(&requests.recv_timeout(SETTLE).expect("change not reported"));
         let took = on.elapsed();
         assert!(took < Duration::from_secs(5), "reported after {took:?}");
         assert_eq!(codes(&r), vec!["claude.bypass-permissions@TEST\\alice"]);
@@ -1999,13 +2039,14 @@ mod loop_tests {
         assert_ne!(r.report_id, first.report_id);
         std::thread::sleep(Duration::from_secs(3).saturating_sub(on.elapsed()));
         put_file(&settings, ASK);
-        let r = body(&requests.recv_timeout(Duration::from_secs(10)).expect("removal not reported"));
+        let r = body(&requests.recv_timeout(SETTLE).expect("removal not reported"));
         assert!(r.findings.is_empty(), "{:?}", codes(&r));
         assert!(st.status().last_extra > 0);
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         // Only the stop report follows, with the last scan's findings and no new scan.
-        let last = body(&requests.try_recv().expect("no stop report"));
+        // It was sent last, so nothing can follow it.
+        let last = body(&requests.recv_timeout(SETTLE).expect("no stop report"));
         assert_eq!(last.state, proto::state::STOP);
         assert!(last.findings.is_empty(), "{:?}", codes(&last));
         assert!(requests.try_recv().is_err(), "no more reports expected");
@@ -2015,19 +2056,19 @@ mod loop_tests {
     fn storm_of_changes_gives_at_most_one_extra_report_per_gap() {
         let gap = Duration::from_secs(5);
         let st = Station::new("storm", &["alice"]);
-        let (port, requests) = fake_server();
+        let (port, requests) = timed_fake_server();
         let (stop, runner) = st.start(port, gap);
-        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        body(&requests.recv_timeout(SETTLE).expect("no first report").1);
         st.watched_more_than(0);
 
         // About 1000 writes a minute for 12 s, alternating a risky and a safe mode.
         let settings = st.home("alice").join(".claude\\settings.json");
-        // Note arrival times while the storm runs.
+        // Collect while the storm runs; the server noted the arrival times.
         let got = Arc::new(Mutex::new(Vec::<(Instant, Report)>::new()));
         let sink = got.clone();
         let collector = std::thread::spawn(move || {
-            while let Ok(req) = requests.recv_timeout(Duration::from_secs(12)) {
-                sink.lock().unwrap().push((Instant::now(), body(&req)));
+            while let Ok((at, req)) = requests.recv_timeout(Duration::from_secs(12)) {
+                sink.lock().unwrap().push((at, body(&req)));
             }
         });
         let started = Instant::now();
@@ -2060,7 +2101,7 @@ mod loop_tests {
         put_file(&settings, r#"{"permissions":{"defaultMode":"bypassPermissions"},"theme":"dark"}"#);
         let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(4));
-        let first = body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        let first = body(&requests.recv_timeout(SETTLE).expect("no first report"));
         assert_eq!(codes(&first), vec!["claude.bypass-permissions@TEST\\alice"]);
         let before = st.watched_more_than(0);
 
@@ -2079,7 +2120,7 @@ mod loop_tests {
         st.watched_more_than(before);
 
         put_file(&bob.join(".codex\\config.toml"), "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n");
-        let r = body(&requests.recv_timeout(Duration::from_secs(6)).expect("change in the new profile not reported"));
+        let r = body(&requests.recv_timeout(SETTLE).expect("change in the new profile not reported"));
         assert_eq!(codes(&r), vec!["claude.bypass-permissions@TEST\\alice", "codex.yolo@TEST\\bob"]);
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
@@ -2094,7 +2135,7 @@ mod loop_tests {
         }
         let (port, requests) = fake_server();
         let (stop, runner) = st.start(port, Duration::from_secs(30));
-        body(&requests.recv_timeout(Duration::from_secs(10)).expect("no first report"));
+        body(&requests.recv_timeout(SETTLE).expect("no first report"));
         st.watched_more_than(30);
         // Keep writing while the service stops.
         let writing = Arc::new(AtomicBool::new(true));
