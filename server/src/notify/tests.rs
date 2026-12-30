@@ -1,5 +1,86 @@
 mod station;
 
+#[tokio::test]
+async fn command_threshold_one_per_host_per_hour_and_exact_delivery_count() {
+    let (url,mut messages) = receiver(false).await;
+    let config = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_BATCH","600")]);
+    let st = state(Some(config.clone()));
+    let at = crate::now();
+    {
+        let mut c = st.db.lock().await;
+        let mut r: proto::Report = serde_json::from_value(json!({"hostname":"lab","report_id":"first",
+            "activity":[
+                {"process":"test","cmdline":"private-a","tags":["security-tamper"],"count":12,"user":"private-user"},
+                {"process":"test","cmdline":"private-a","tags":["credentials"],"count":1,"agent":"other"},
+                {"process":"test","cmdline":"private-b","tags":["ad-recon"],"severity":"high","count":1},
+                {"process":"test","cmdline":"private-c","tags":["credentials"],"count":1}
+            ]})).unwrap();
+        let mut send = |r: &proto::Report, when, cfg: &Config| {
+            db::ingest_with_notifications(&mut c,r,"127.0.0.1",when,false,Some(cfg)).unwrap()
+        };
+        assert!(send(&r,at,&config)); // A and C
+        assert!(!send(&r,at+3600,&config)); // retried batch
+        r.activity.truncate(1);
+        r.report_id.clear();
+        r.hostname = "LAB".into();
+        assert!(send(&r,at+3599,&config));
+        r.hostname = "other".into();
+        assert!(send(&r,at+3599,&config)); // different station
+        r.hostname = "lab".into();
+        assert!(send(&r,at+3600,&config)); // exact boundary
+        r.activity[0].cmdline = "private-b".into();
+        r.activity[0].tags = vec!["ad-recon".into()];
+        let lower = configured(&[("AO_WEBHOOK_URL",&url),("AO_NOTIFY_COMMAND_SCORE","8")]);
+        assert!(send(&r,at+3601,&lower));
+        let jobs = |when| c.query_row("SELECT COUNT(*) FROM webhook_queue WHERE urgent=1 AND due=?1 AND created_at=due",
+            [when],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!([jobs(at),jobs(at+3599),jobs(at+3600),jobs(at+3601)],[2,1,1,1]);
+    }
+    assert_eq!(queued(&st).await,5);
+    for (i,(score,host)) in [(9,"LAB"),(10,"LAB"),(9,"OTHER"),(9,"LAB"),(8,"LAB")].into_iter().enumerate() {
+        assert!(dispatch_at(&st,0,3,(at+3610+i as i64*5)*1000).await.unwrap());
+        let body = messages.try_recv().unwrap();
+        assert_eq!(body["type"],"command");
+        assert_eq!(body["score"],score);
+        assert_eq!(body["hostname"],host);
+        assert!(!body.to_string().contains("private"));
+    }
+    assert_eq!(queued(&st).await,0);
+    assert!(!dispatch_at(&st,0,3,(at+3800)*1000).await.unwrap());
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn command_digest_limits_and_orders_five_groups_without_private_text() {
+    use chrono::TimeZone;
+    let config = config("http://127.0.0.1:8081/hook","json","08:00");
+    let at = Local.with_ymd_and_hms(2020,12,15,8,0,0).single().unwrap().timestamp();
+    let mut c = db::open(":memory:").unwrap();
+    let mut r: proto::Report = serde_json::from_value(json!({"hostname":"private-host","activity":[]})).unwrap();
+    for (i,tag) in ["network-scan","ad-recon","encoded-exec","remote-exec","credentials","security-tamper",
+        "privilege","credentials","credentials"].into_iter().enumerate() {
+        let ts = match i { 7 => at, 8 => at-86401, _ => at-100+i as i64 };
+        r.activity.push(serde_json::from_value(json!({"ts":ts,"cmdline":format!("private-{i}"),
+            "tags":[tag],"count":2,"process":"test","user":"private-user"})).unwrap());
+    }
+    r.activity.push(serde_json::from_value(json!({"ts":at-1,"cmdline":"private-4","process":"test",
+        "tags":["network-scan"],"count":3})).unwrap());
+    db::ingest(&mut c,&r,"127.0.0.1",at).unwrap();
+    digest(&mut c,&config,at).unwrap();
+    let payload: String = c.query_row("SELECT payload FROM webhook_queue",[],|r| r.get(0)).unwrap();
+    assert!(!payload.contains("private"));
+    let msg: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(msg["high"],11);
+    assert_eq!(msg["critical"],4);
+    let top = msg["top_commands"].as_array().unwrap();
+    assert_eq!(top.iter().map(|x| x["score"].as_i64().unwrap()).collect::<Vec<_>>(),[10,9,8,8,7]);
+    assert_eq!(top[0]["label"],"credentials");
+    assert_eq!(top[0]["count"],5);
+    let slack = configured(&[("AO_SLACK_WEBHOOK_URL","http://127.0.0.1:8081/hook")]);
+    let rendered = serde_json::from_str::<Message>(&payload).unwrap().render(&slack,&slack.destinations[0]);
+    assert!(rendered[0]["text"].as_str().unwrap().contains("10/10 · credentials · ×5"));
+}
+
 use super::*;
 use crate::test_support::{listen, serve_local, AUTH};
 use super::delivery::{client, deliver};

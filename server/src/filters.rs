@@ -9,6 +9,16 @@ use crate::availability::STATES;
 
 pub type Query = HashMap<String, String>;
 
+// Command bands are independent of the four finding severity levels.
+// Preserve existing ?min= links as lower bounds, ?band= selects one band.
+const BANDS: &[(&str, &str, &str)] = &[
+    ("info", "Informativní · 0–2", " AND score BETWEEN 0 AND 2"),
+    ("low", "Nízké · 3–4", " AND score BETWEEN 3 AND 4"),
+    ("medium", "Střední · 5–6", " AND score BETWEEN 5 AND 6"),
+    ("high", "Vysoké · 7–8", " AND score BETWEEN 7 AND 8"),
+    ("critical", "Kritické · 9–10", " AND score BETWEEN 9 AND 10"),
+];
+
 const PERIODS: [(i64, &str); 5] = [
     (0, "Celé období"), (1, "24 hodin"), (7, "7 dní"), (30, "30 dní"), (90, "90 dní"),
 ];
@@ -149,6 +159,7 @@ pub struct View {
     status: String,
     controls: &'static str,
     min: i64,
+    band: Option<usize>,
     text: String,
     table: String,
     sort: String,
@@ -163,6 +174,12 @@ impl View {
         let get = |key| query.get(key).map(String::as_str).unwrap_or("").trim();
         let number = |key| get(key).parse::<i64>().ok();
         let default_min = match path { "/findings" if get("state") == "mitigated" => 0, "/activity" | "/" => 2, "/findings" => 1, _ => 0 };
+        let minimum = if path == "/activity" {
+            match get("band") {
+                "all" => Some(0), "from-low" => Some(1), "from-medium" => Some(2), "from-high" => Some(3),
+                _ => None,
+            }
+        } else { None };
         let days = number("days").filter(|d| PERIODS.iter().any(|(n,_)| n == d)).unwrap_or(0);
         let since = if days == 0 { 0 } else { now - days * 86400 };
         let day = if days == 0 { String::new() } else {
@@ -204,8 +221,9 @@ impl View {
                 ("/", _) => "open",
                 _ => "active",
             }.into(),
+            band: if path == "/activity" { BANDS.iter().position(|b| b.0 == get("band")) } else { None },
             min: if matches!(path, "/web"|"/mcp") { 0 } else {
-                number("min").filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
+                minimum.or_else(|| number("min")).filter(|m| (0..=3).contains(m)).unwrap_or(default_min)
             },
             text: if text.len() <= 512 && !text.contains(['\0','\u{fffd}']) { text.into() } else { String::new() },
             sort: get("sort").into(), desc: get("dir") == "desc", table: get("table").into(),
@@ -229,7 +247,15 @@ impl View {
         let mut sql = String::from(FILTERS);
         sql.push_str("activity AS NOT MATERIALIZED (SELECT * FROM main.activity WHERE ts>=?1");
         if !self.ou.is_empty() { sql.push_str(" AND hostname IN ou_hosts"); }
-        if self.min > 0 { sql.push_str(" AND severity>=?4"); }
+        sql.push_str(match self.band {
+            Some(i) => BANDS[i].2,
+            None => match self.min {
+                1 => " AND score>=3",
+                2 => " AND score>=5",
+                3 => " AND score>=7",
+                _ => "",
+            },
+        });
         if !self.tool.is_empty() { sql.push_str(" AND agent=?3"); }
         if !self.host.is_empty() { sql.push_str(" AND hostname=?6"); }
         if !self.account.is_empty() { sql.push_str(" AND user=?7"); }
@@ -293,6 +319,9 @@ impl View {
 
     pub fn base(&self, min: i64) -> String {
         let mut s = format!("?days={}&amp;tool={}&amp;min={min}&amp;q={}", self.days, enc(&self.tool), enc(&self.text));
+        if min == self.min {
+            if let Some(i) = self.band { let _ = write!(s, "&amp;band={}", BANDS[i].0); }
+        }
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
         if !self.status.is_empty() { let _ = write!(s, "&amp;state={}", self.status); }
@@ -323,7 +352,7 @@ impl View {
     }
 
     pub fn csv_query(&self) -> String {
-        if self.days == 0 && self.min == 0 && self.ou.is_empty() && self.tool.is_empty()
+        if self.days == 0 && self.min == 0 && self.band.is_none() && self.ou.is_empty() && self.tool.is_empty()
             && self.text.is_empty() && self.status.is_empty() && self.admin == -2
             && self.agent_filter == AgentFilter::All && self.path != "/findings" {
             return String::new();
@@ -338,6 +367,7 @@ impl View {
         // A stale bookmark or malformed search must not silently expand the export.
         let get = |key| q.get(key).map(String::as_str).unwrap_or("").trim();
         if get("tool") != v.tool || get("q") != v.text || q.get("ou").is_some_and(|ou| *ou != v.ou)
+            || (!get("band").is_empty() && v.band.is_none() && !(path == "/activity" && matches!(get("band"), "all" | "from-low" | "from-medium" | "from-high")))
             || (!get("days").is_empty() && get("days").parse().ok() != Some(v.days))
             || (!get("min").is_empty() && get("min").parse().ok() != Some(v.min))
             || (!get("state").is_empty() && get("state") != v.status && get("state") != v.state)
@@ -352,6 +382,7 @@ impl View {
     pub fn csv_scope(&self) -> String {
         if self.full_export() { return "all".into(); }
         let mut scope = format!("days-{}_min-{}", self.days, self.min);
+        if let Some(i) = self.band { scope = format!("days-{}_band-{}", self.days, BANDS[i].0); }
         if self.station_export() { scope.push_str("_hosts"); }
         for (key, value) in [("ou", &self.ou), ("tool", &self.tool), ("q", &self.text)] {
             if value.is_empty() { continue; }
@@ -408,9 +439,19 @@ impl View {
             }
             s.push_str("</select></label>");
         }
-        if !matches!(self.path.as_str(), "/web"|"/mcp") {
+        if self.path == "/activity" {
+            s.push_str(r#"<label>Pásmo skóre<select name="band">"#);
+            for (i,(key,label)) in [(0,("all","Všechna · 0–10")),(1,("from-low","Od nízkého · 3–10")),
+                (2,("from-medium","Od středního · 5–10")),(3,("from-high","Od vysokého · 7–10"))] {
+                option(&mut s, key, label, self.band.is_none() && self.min == i);
+            }
+            for (i, &(key, label, _)) in BANDS.iter().enumerate() {
+                option(&mut s, key, label, self.band == Some(i));
+            }
+            s.push_str("</select></label>");
+        } else if !matches!(self.path.as_str(), "/web"|"/mcp") {
             s.push_str(r#"<label>Závažnost<select name="min">"#);
-            for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Jen vysoká")] {
+            for (n, label) in [(0,"Vše včetně info"),(1,"Od nízké"),(2,"Od střední"),(3,"Vysoká a vyšší")] {
                 option(&mut s, &n.to_string(), label, self.min == n);
             }
             s.push_str("</select></label>");
@@ -441,11 +482,11 @@ impl View {
         }
         let _ = write!(s, r#"<label class="search">Hledat<input type="search" name="q" value="{}" placeholder="Stanice, uživatel, příkaz"></label><button>Filtrovat</button><a href="{reset}">Zrušit filtry</a>"#, esc(&self.text));
         if self.path == "/activity" {
-            let (min, label) = if self.min == 0 { (2, "jen od střední") } else { (0, "zobrazit i info") };
+            let (min, label) = if self.min == 0 && self.band.is_none() { (2, "jen od středního") } else { (0, "zobrazit i info") };
             let _ = write!(s, r#"<a href="{}">{label}</a>"#, self.base(min));
         }
         s.push_str("</form>");
-        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U vyřešených nálezů rozhoduje čas zmizení. Bez omezení období ukazujeme zmizení za 30 dní. U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost se vztahuje na rizika a příkazy.</details>"#);
+        s.push_str(r#"<details class="help"><summary>Jak fungují filtry?</summary>U vyřešených nálezů rozhoduje čas zmizení. Bez omezení období ukazujeme zmizení za 30 dní. U inventáře a MCP rozhoduje čas posledního hlášení, u doby běhu a DNS kalendářní dny. Oddělení vybírá stanice včetně podřízených OU. Závažnost filtruje nálezy a odpovídající pásma skóre příkazů. Vysoká zahrnuje i kritické příkazy.</details>"#);
         if self.overview {
             let custom = self.days != 0 || !self.tool.is_empty() || !self.ou.is_empty() || !self.text.is_empty() || self.min != 2;
             let (open, title) = if custom {

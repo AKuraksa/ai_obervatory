@@ -153,8 +153,10 @@ pub static GROUPS: &[Group] = &[
         whole: false,
         channel: None,
         fields: &[
-            with(field("AO_WEBHOOK_MIN", "Minimální závažnost", Kind::Choice(&[
+            with(field("AO_WEBHOOK_MIN", "Minimální závažnost nálezu", Kind::Choice(&[
                 ("high", "Vysoká"), ("medium", "Střední"), ("low", "Nízká"), ("info", "Informativní")])), "high", ""),
+            with(field("AO_NOTIFY_COMMAND_SCORE", "Okamžité upozornění na příkaz od skóre", Kind::Number), "9",
+                "0 až 10. Stejný příkaz na stanici nejvýš jednou za hodinu. Hodnota 0 zahrne všechny příkazy."),
             with(field("AO_NOTIFY_DETAIL", "Podrobnosti zpráv", Kind::Choice(&[
                 ("hosts", "Počty a stanice"), ("counts", "Rizika a počty bez jmen"), ("users", "Počty, stanice a uživatelé")])),
                 "hosts", "Zprávy procházejí cloudem chatovací služby."),

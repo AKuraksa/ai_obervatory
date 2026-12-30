@@ -48,6 +48,14 @@ pub(super) struct Counts {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct CommandSummary {
+    pub score: i64,
+    pub label: String,
+    pub count: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(super) enum Message {
     Findings {
@@ -65,7 +73,20 @@ pub(super) enum Message {
         #[serde(skip_serializing_if = "Option::is_none")]
         users: Option<Vec<String>>,
     },
+    Command {
+        at: i64, score: i64, label: String, count: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
     Digest {
+        #[serde(default)]
+        critical: i64,
+        #[serde(default)]
+        high: i64,
+        #[serde(default)]
+        top_commands: Vec<CommandSummary>,
         from: i64, at: i64, opened: i64, resolved: i64, short_lived: i64,
         stale_hosts: usize, missing_hosts: usize,
         #[serde(default)]
@@ -159,6 +180,15 @@ impl Message {
                 url.push_str("/findings");
             }
         }
+        if let Self::Command { hostname, user, score, .. } = &mut self {
+            if config.detail != Detail::Users { *user = None; }
+            if config.detail == Detail::Counts { *hostname = None; }
+            let (band, _) = crate::score::band(*score);
+            url.push_str(&format!("/activity?band={band}&sort=score&dir=desc"));
+            if let Some(host) = hostname {
+                url.push_str(&format!("&q={}", crate::web::enc(host)));
+            }
+        }
         if let Self::StationKey { hostname, .. } = &mut self {
             if config.detail == Detail::Counts { *hostname = None; }
             if let Some(host) = hostname {
@@ -190,10 +220,18 @@ impl Message {
                 } else { "Nové a znovu otevřené nálezy" };
                 (title,text,risks,users.unwrap_or_default())
             }
-            Self::Digest { opened, resolved, short_lived, stale_hosts, missing_hosts, risks, .. } =>
-                ("Denní souhrn AI Observatory",
-                 format!("Nové a znovu otevřené {opened} · vyřešené {resolved} · z toho krátkodobé {short_lived}\n\nStanice bez hlášení déle než 24 h · {stale_hosts}\n\nZ AD dosud bez hlášení · {missing_hosts}"),
-                 risks, Vec::new()),
+            Self::Command { hostname, user, score, label, count, .. } => {
+                let mut text = format!("Skóre {score}/10 · {label} · ×{count}");
+                if let Some(host) = hostname { text.push_str(&format!("\n\nStanice {host}")); }
+                ("Rizikový příkaz AI agenta", text, Vec::new(), user.into_iter().collect())
+            }
+            Self::Digest { opened, resolved, short_lived, stale_hosts, missing_hosts, risks, critical, high, top_commands, .. } => {
+                let mut text = format!("Nové a znovu otevřené {opened} · vyřešené {resolved} · z toho krátkodobé {short_lived}\n\nStanice bez hlášení déle než 24 h · {stale_hosts}\n\nZ AD dosud bez hlášení · {missing_hosts}\n\nPříkazy · kritické {critical} · vysoké {high}");
+                for cmd in top_commands {
+                    text.push_str(&format!("\n{}/10 · {} · ×{} · {}", cmd.score, cmd.label, cmd.count, crate::web::ts(cmd.last_seen)));
+                }
+                ("Denní souhrn AI Observatory", text, risks, Vec::new())
+            }
             Self::StationKey { hostname, text, .. } => {
                 let body = match hostname { Some(h) => format!("{h} · {text}"), None => text };
                 ("Hlášení odmítnuto", body, Vec::new(), Vec::new())

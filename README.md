@@ -218,7 +218,7 @@ Bez nastaveného kanálu server nic neposílá. Kanály nastavte v **Nastavení 
 | Slack | Aktivujte [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/), zvolte **Add New Webhook to Workspace**, vyberte kanál a adresu vložte do `AO_SLACK_WEBHOOK_URL`. |
 | Discord | V nastavení serveru otevřete [Integrace a webhooky](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks), vytvořte webhook a jeho URL vložte do `AO_DISCORD_WEBHOOK_URL`. |
 | Teams | V [Teams Workflows](https://learn.microsoft.com/en-us/connectors/teams/#when-a-teams-webhook-request-is-received) vytvořte tok, který přijme POST bez přihlašování a zveřejní Adaptive Card. Adresu uložte do `AO_TEAMS_WEBHOOK_URL`. |
-| Obecný JSON | `AO_WEBHOOK_URL` dostane POST typu `findings`, `digest`, `station_key` nebo `test`. Pro WhatsApp použijte vlastní bránu k WhatsApp Business API, server účty ani šablony nespravuje. |
+| Obecný JSON | `AO_WEBHOOK_URL` dostane POST typu `findings`, `command`, `digest`, `station_key` nebo `test`. Pro WhatsApp použijte vlastní bránu k WhatsApp Business API, server účty ani šablony nespravuje. |
 
 Volby v `server.env` (odkomentujte jen vybrané řádky):
 
@@ -233,6 +233,7 @@ AO_NOTIFY_DETAIL=hosts
 AO_NOTIFY_BATCH=60
 AO_NOTIFY_STOP_DELAY=600
 AO_WEBHOOK_MIN=high
+AO_NOTIFY_COMMAND_SCORE=9
 # AO_NOTIFY_OFFLINE_HOURS=8
 # AO_DAILY_DIGEST=08:00
 # AO_DASHBOARD_URL=https://SERVER:8080
@@ -241,11 +242,12 @@ AO_WEBHOOK_MIN=high
 | Volba | Význam |
 |---|---|
 | `AO_WEBHOOK_MIN` | Nejnižší závažnost nálezu ve zprávě: `info`, `low`, `medium`, výchozí `high`. Žádoucí nastavení, politiky prohlížečů a zmírněné nálezy se neposílají. |
+| `AO_NOTIFY_COMMAND_SCORE` | Okamžité upozornění na příkaz od zadaného skóre včetně (0–10, výchozí 9). V **Nastavení → Upozornění** lze práh změnit bez restartu. Hodnota v `server.env` má přednost. Stejný proces a příkazový řádek na téže stanici vyvolají nejvýš jednu zprávu za 60 minut na každý zapnutý kanál, i po restartu. Rozhoduje čas příjmu. Zpráva nečeká na sloučení, dodržuje limity kanálu. |
 | `AO_NOTIFY_DETAIL` | `counts` jen počty, bez jmen stanic a uživatelů. Výchozí `hosts` přidá až deset stanic. `users` přidá i uživatele. Obsah nastavení, detaily nálezů, příkazy ani poznámky se neposílají nikdy. Zpřísnění platí i pro zprávy ve frontě. |
 | `AO_NOTIFY_BATCH` | Okno slučování v sekundách, výchozí 60. První událost okno otevře, další ho neprodlužují, po jeho konci odejde jedna společná zpráva. `0` slučování vypne. Okno přežije restart. |
 | `AO_NOTIFY_STOP_DELAY` | Jak dlouho počkat s upozorněním **Agent zastaven** (vysoká závažnost), výchozí 600 s. Přijde-li mezitím start, běžné hlášení nebo vypnutí počítače, upozornění se zruší, takže restart při aktualizaci zprávu nevyvolá. `0` = hned. |
 | `AO_NOTIFY_OFFLINE_HOURS` | Po kolika hodinách ve stavu **Nedostupná** poslat jedno upozornění za výpadek (střední závažnost, tedy s `AO_WEBHOOK_MIN=medium` nebo nižší). Výchozí `0` = vypnuto. |
-| `AO_DAILY_DIGEST` | Denní souhrn v čase `HH:MM` podle serveru. Bez jmen stanic a uživatelů obsahuje přehled druhů rizik, součty nových, znovu otevřených, vyřešených a krátkodobých nálezů a počty stanic bez hlášení déle než 24 hodin a počítačů z AD, které se neohlásily. |
+| `AO_DAILY_DIGEST` | Denní souhrn v čase `HH:MM` podle serveru. Bez jmen stanic a uživatelů obsahuje přehled druhů rizik, součty nových, znovu otevřených, vyřešených a krátkodobých nálezů a počty stanic bez hlášení déle než 24 hodin a počítačů z AD, které se neohlásily. U příkazů uvádí počet vysokých a kritických spuštění a až pět nejvážnějších z těchto pásem se skóre, hlavním štítkem, počtem a posledním časem. |
 | `AO_DASHBOARD_URL` | Adresa nástěnky v odkazech a v instalačních příkazech ve **Stanice → Stáhnout agenta**. Po uložení v Nastavení stačí stránku znovu načíst. Pro příkazy použijte HTTPS s IP nebo plným jménem serveru a případně portem, bez cesty. Bez nastavené adresy se použije `AO_LISTEN` a jméno serveru. |
 
 **Doručování.** V **Nastavení → Stav upozornění** (`/notifications`) vidíte u každého kanálu frontu, poslední doručení, poslední chybu a počet zahozených zpráv. Každý kanál drží pořadí zpráv a výpadek jednoho neblokuje ostatní. Telegram dostane nejvýš jednu zprávu za 3 s, ostatní za 1 s. Po chybě server čeká 5 s, 30 s, 2 min, 10 min, 30 min a dál vždy hodinu. U HTTP 429 respektuje [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3), u Telegramu [retry_after](https://core.telegram.org/bots/api#responseparameters). Po třetí trvalé chybě 4xx (kromě 408 a 429) zprávu zahodí. Zpráva starší 24 hodin propadne.
@@ -372,7 +374,7 @@ journalctl -u ai-observatory -n 20 --no-pager
 
 ### Přehled
 
-- **Souhrnné počty** a pod nimi riziková nastavení a poslední příkazy s názvy stanic. Vysoká aktivní rizika jsou rozdělená na nová, přijatá a zmírněná politikou podle původní závažnosti. Stanice s více nálezy se do počtu zasažených stanic započte jednou. Odkazy otevřou odpovídající seznamy.
+- **Souhrnné počty** a pod nimi riziková nastavení a deset nejvážnějších příkazů ve výběru. Dlaždice sčítá kritická a vysoká spuštění a počítá dotčené stanice bez duplicit. V tabulce se stejná stanice, AI agent, proces a příkazový řádek sloučí do jednoho řádku s nejvyšším skóre, celkovým počtem a posledním časem. Vysoká aktivní rizika jsou rozdělená na nová, přijatá a zmírněná politikou podle původní závažnosti. Stanice s více nálezy se do počtu zasažených stanic započte jednou. Odkazy otevřou odpovídající seznamy.
 - **Online X / Y**: stanice s hlášením mladším než dva intervaly plus 5 minut (bez známého intervalu 35 minut). Hlášení o vypnutí nebo zastavení platí do dalšího hlášení. Po limitu bez rozloučení je stanice **Nedostupná**. Kliknutím na **Online**, **Vypnuto**, **Agent zastaven** nebo **Nedostupná** otevřete seznam stanic v tomto stavu.
 - **Krátkodobá rizika**: nálezy kratší než 24 hodin ukončené za posledních 7 dní (např. zapnutý a hned vypnutý `bypassPermissions`).
 - **AI v prohlížečích** má dvě části:
@@ -385,11 +387,25 @@ journalctl -u ai-observatory -n 20 --no-pager
 - **Stanice**: stav (Online, Vypnuto, Agent zastaven, Nedostupná) a od kdy platí, OU, verze agenta, štítky „bez klíče“ a „nešifrováno“, počet AI nástrojů. Detail stanice ukazuje inventář, nálezy, MCP servery, dobu běhu, webové AI s prohlížečem, čas startu Windows, historii stavů za 7 dní a vazbu klíče. Dole je **Smazat data stanice…** (nevratné, agent při dalším hlášení založí nový záznam). Ve Stanicích je i stažení agenta a skriptů.
 - **Pokrytí** ukazuje stanice bez hlášení déle než 24 hodin nebo 7 dní. Uvádí i prohlížeče, kde není vypnuté DNS přes HTTPS (DoH) a mohou chybět údaje o webových AI. Po importu CSV z AD porovnává dva podíly ze stejného seznamu ve vybrané OU. Evidované pokrytí zahrnuje stanice s alespoň jedním hlášením, čerstvé jen ty s kontaktem za posledních 24 hodin. Stanice mimo import se do podílů nezapočítají.
 - **Rizika**: nález otevřete kliknutím na název. Detail vysvětlí riziko a postup nápravy s ukázkou. Riziko lze přijmout s poznámkou nebo vrátit mezi nové. Nález, který v hlášení chybí, server označí jako vyřešený, při návratu ho znovu otevře. Když agent soubor nastavení nebo politiku v registru nemůže přečíst (soubor zamkl jiný program, chybí práva) nebo má neplatný formát, pošle nálezy z posledního úspěšného čtení beze změny a v detailu stanice pod **Upozornění agenta** uvede zdroj a chybu. Nález tak není vyřešený jen kvůli chybě čtení. Nejdéle 24 hodin od posledního úspěšného čtení, pak nálezy pustí a chyba zůstane. Smazaný soubor, nebo soubor přečtený bez rizika, nález ukončí hned. Paměť drží jen běžící služba: po jejím restartu (a při ručním `ao-agent send`) se nic nedrží. Přijetí platí i po dočasném zmizení. Vyřešené nálezy jsou šedě za aktivními, volba **Jen aktivní** je skryje. Žádoucí nastavení najdete volbou **Vše včetně info**.
-- **Příkazy agentů**: ve výchozím stavu střední a vyšší závažnost, opakované příkazy sloučené s počtem, dlouhý příkaz lze rozbalit.
-- **Katalog rizik**: vysvětlení všech nálezů a štítků příkazů a MCP.
+- **Příkazy agentů** zobrazují ve výchozím stavu skóre od 5. Vyberte jednotlivé pásmo nebo dolní hranici a řaďte podle skóre. Dlouhý příkaz na Přehledu lze rozbalit.
+- **Katalog rizik** uvádí váhy štítků příkazů a vysvětluje nálezy a štítky příkazů a MCP.
 - **Webové AI** ukazují aktivní minuty, odeslané a přijaté MB podle služby, prohlížeče a uživatele. Největší odesílatelé jsou nahoře. Při souběhu se minuty jednotlivých domén a prohlížečů sčítají. Denní přehled je i v detailu uživatele a stanice. Den určuje čas hlášení převedený na místní čas serveru. Pokud čas chybí nebo se odchyluje o víc než sedm dní, použije se den přijetí. Export `web_use.csv` uvádí přesné počty bajtů a minut za den, stanici, účet, prohlížeč a doménu. Původní `web.csv` zachovává vzorky DNS se sloupcem `browsers`.
 
-**CSV** zahrnuje všechny stránky výběru. Odkazy přenášejí hledání, období, OU, nástroj a příslušné filtry závažnosti a stavu. Příkazy se exportují po jednotlivých uložených záznamech. Přímá adresa bez filtrů, například `/export/activity.csv`, stáhne úplná data včetně informačních záznamů. Název souboru i audit rozlišují úplný export (`all`) a výběr. `days-0` znamená celé období, `min-2` závažnost od střední. Místo hledaného textu se ukládá krátký otisk `q-`, aby se do názvu ani auditu nedostaly části příkazů.
+**Skóre příkazů 0–10** počítá server při příjmu a při první migraci pro celou uloženou historii. Migrace sama nevyvolá okamžitá upozornění. Závažnost nálezů nastavení zůstává na stupnici 0–3.
+
+| Skóre | Pásmo | Výchozí zobrazení a upozornění |
+|---|---|---|
+| 0–2 | Informativní | Po změně filtru |
+| 3–4 | Nízké | Po změně filtru |
+| 5–6 | Střední | Přehled a Příkazy |
+| 7–8 | Vysoké | Navíc denní souhrn, pokud je zapnutý |
+| 9–10 | Kritické | Navíc okamžitá zpráva, pokud je nastavený kanál |
+
+Základ je nejvyšší váha štítku. Neznámý štítek dostane podle původní závažnosti 0, 2, 4 nebo 7 bodů. Za `elevated` a `in-dangerous-mode` se přičte po jednom bodu. Další dva body se přičtou jen jednou, pokud se objeví `download` spolu s `encoded-exec`, `agent-encoded` nebo `credentials`, případně `remote-exec` spolu s `network-scan` nebo `ad-recon`. Strop je 10. Například samotné `network-scan` má 7 bodů, s `remote-exec` má 10.
+
+U starších hlášení server rozpozná obal Claude Code s proměnnou `$__claudeCodeScript` a jejím spuštěním přes `Invoke-Expression` jako `agent-shell` (0). Maskovaný `-EncodedCommand ***` s přímým rodičem `claude.exe` u `powershell.exe` hodnotí jako `agent-encoded` (4). Ostatní rizikové štítky zůstávají v platnosti. Značka **nový** označuje první výskyt procesu s daným příkazovým řádkem v uchované historii celé firmy a skóre nemění.
+
+**CSV** zahrnuje všechny stránky výběru. Odkazy přenášejí hledání, období, OU, nástroj a příslušné filtry závažnosti a stavu. Příkazy se exportují po jednotlivých uložených záznamech včetně sloupce `score` a respektují vybrané pásmo. Přímá adresa bez filtrů, například `/export/activity.csv`, stáhne úplná data včetně informačních záznamů. Název souboru i audit rozlišují úplný export (`all`) a výběr. `days-0` znamená celé období, `min-2` závažnost od střední. Místo hledaného textu se ukládá krátký otisk `q-`, aby se do názvu ani auditu nedostaly části příkazů.
 
 Na 300 stanicích a 360 000 záznamech příkazů se stránky načítají zhruba za 0,01–0,5 s a vykreslování nebrzdí příjem hlášení (měřeno na syntetických datech). Formuláře odmítají požadavky z cizího původu podle hlaviček `Sec-Fetch-Site` a `Origin`.
 
@@ -507,7 +523,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 317 testů prošlo (148 agent, 12 protokol, 151 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 324 testů prošlo (148 agent, 12 protokol, 158 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -541,7 +557,8 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Webové AI podle prohlížeče, politiky Brave a Firefoxu | přiřazení dotazů, souběh prohlížečů, migrace, CSV, pravidla přednosti politik. Ve VM zbývá ověřit, že ETW přiřadí dotaz procesu prohlížeče, a shodu s `brave://policy` a `about:policies` |
 | Provoz prohlížečů, AI rozšíření, webové aplikace, DoH | aktivní minuty a práh pro kartu na pozadí, minuta rozdělená mezi dvě dávky, spool, adresy jen z čerstvých odpovědí DNS, rozložení dat síťové události, práce na paket (~0,1 µs v release), shody jen s katalogem, politiky rozšíření a DoH. Ruční `scan` na vývojové stanici: tři nálezy DoH bez politiky, žádné rozšíření z katalogu (žádné tam není). Tvar `userPermissions` v `extensions.json` ověřen na skutečném profilu Firefoxu. Stav měření v `ao-agent status`. Skutečné síťové ETW, QUIC, DoH, zátěž CPU a RAM ve VM neověřeny |
 | Rozšíření editorů (Codex, Claude Code) | rozlišení podle cesty na vzorcích z vývojové stanice |
-| Výkon nástěnky | 300 stanic a 360 000 příkazů na syntetických datech |
+| Skóre příkazů | Přepočet historie ze schématu 24, kompatibilita obalů, pásma, CSV, Přehled a denní souhrn na syntetických datech. Přesný počet okamžitých upozornění ověřen s místním příjemcem. |
+| Výkon nástěnky | 300 stanic a 360 000 syntetických příkazů. Medián tří vykreslení Přehledu 0,50 s a výchozí stránky Příkazy 0,24 s ve vývojovém sestavení. |
 | Podpis a `-RequireSignature` / `-SignerThumbprint` | podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. `signtool`, `osslsigncode`, časové razítko a certifikát důvěryhodné CA neověřeny |
 | SBOM | všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem |
 | SHA-256 programu v `ao-agent status`, hlášení a nástěnce | Ruční `status` na vývojové stanici. Testy výpočtu v agentovi, migrace, detailu stanice a filtru přes HTTP včetně výměny souboru se stejnou verzí. Ve VM neověřeno. |

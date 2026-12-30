@@ -47,6 +47,21 @@ fn explain(a: &Advice) -> String {
 pub fn catalog() -> String {
     let mut b = String::from(r#"<h1>Katalog rizik</h1><p>Rozbalte název pro vysvětlení a doporučený postup. Stejný štítek může mít u příkazu a MCP jiný význam.</p>"#);
     for (heading, entries) in [("Nálezy", advice::FINDINGS), ("Štítky příkazů", advice::COMMAND_TAGS), ("Štítky MCP", advice::MCP_TAGS)] {
+        if heading == "Štítky příkazů" {
+            b.push_str(r#"<h2 id="score">Skóre příkazu · 0–10</h2>
+                <p>Rozhoduje nejvyšší váha. Neznámý štítek přebírá 0, 2, 4 nebo 7 bodů podle závažnosti řádku.
+                Za <code>elevated</code> a <code>in-dangerous-mode</code> přičteme po bodu.
+                Za jednu nebo více nebezpečných kombinací přičteme 2 body. Výsledek je nejvýš 10.</p>
+                <p>Kombinace tvoří <code>download</code> s <code>encoded-exec</code>, <code>agent-encoded</code>
+                nebo <code>credentials</code> a <code>remote-exec</code> s <code>network-scan</code> nebo <code>ad-recon</code>.</p>
+                <div class="results"><table><tr><th>Váha</th><th>Štítky příkazů</th></tr>"#);
+            for weight in 0..=10 {
+                let labels = crate::score::WEIGHTS.iter().filter(|(_, w)| *w == weight)
+                    .map(|(key, _)| format!("<code>{key}</code>")).collect::<Vec<_>>().join(", ");
+                let _ = write!(b, "<tr><td>{weight}</td><td>{labels}</td></tr>");
+            }
+            b.push_str("</table></div>");
+        }
         let _ = write!(b, r#"<h2>{heading}</h2><div class="results"><table><tr><th>Kód</th><th>Název a doporučení</th></tr>"#);
         for a in entries {
             let label = if crate::db::informational(a.key) { " · informace" } else { "" };

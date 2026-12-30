@@ -33,6 +33,7 @@ mod web;
 mod web_usage;
 mod filters;
 mod risks;
+mod score;
 mod history;
 mod notify;
 mod availability;
@@ -977,7 +978,12 @@ mod tests {
         let html = risks::detail(&c, 2).unwrap().unwrap();
         assert!(html.contains("vysvětlení zatím není") && html.contains("&lt;future&gt;") && !html.contains("<script>"));
         let catalog = risks::catalog();
-        assert_eq!(catalog.matches("<table>").count(), 3);
+        assert_eq!(catalog.matches("<table>").count(), 4);
+        for &(tag, weight) in score::WEIGHTS {
+            let start = format!("<tr><td>{weight}</td><td>");
+            let row = catalog.split_once(&start).unwrap().1.split_once("</tr>").unwrap().0;
+            assert!(row.contains(&format!("<code>{tag}</code>")), "{tag} = {weight}");
+        }
         for a in advice::FINDINGS.iter().chain(advice::COMMAND_TAGS).chain(advice::MCP_TAGS) {
             assert!(catalog.contains(&web::esc(a.title)) && catalog.contains(&web::esc(a.fix)));
         }
@@ -1159,10 +1165,10 @@ mod tests {
             INSERT INTO hosts(hostname, first_seen, last_seen)
             SELECT printf('LAB%03d',i),1784448000,1800000000 FROM n;
             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<359999)
-            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score)
             SELECT printf('LAB%03d',i%300),printf('user%d',i%300),1800000000-i*43,
                 printf('agent%d',i/300%6),'demo.exe',printf('demo --item %d',i/300%53),
-                'agent > demo','',CASE WHEN i/300%10=0 THEN 3 ELSE 0 END,1 FROM n;
+                'agent > demo','',CASE WHEN i/300%10=0 THEN 3 ELSE 0 END,1,CASE WHEN i/300%10=0 THEN 7 ELSE 0 END FROM n;
         ").unwrap();
         for path in ["/", "/hosts", "/users", "/host", "/activity", "/activity?days=7", "/activity?tool=agent2", "/activity?min=0"] {
             let mut times = Vec::new();
@@ -1212,7 +1218,7 @@ mod tests {
         let c = fixture();
         c.execute_batch("UPDATE hosts SET computer_ou='Org/IT/Dev' WHERE hostname='LAB-PC01';
             UPDATE hosts SET computer_ou='Org/HR' WHERE hostname='LAB-PC02';
-            UPDATE activity SET severity=0 WHERE hostname='LAB-PC02';").unwrap();
+            UPDATE activity SET severity=0,score=0 WHERE hostname='LAB-PC02';").unwrap();
         for filter in ["min=0&q=NMAP+-sn", "min=0&days=1", "min=0&ou=Org%2FIT", "min=0&tool=claude-code", "min=3"] {
             let v = filtered(&c, &format!("/activity?{filter}&page=7"));
             let csv = export::render(&c,"activity",&v).unwrap();
@@ -1319,11 +1325,64 @@ mod tests {
     }
 
     #[test]
+    fn exact_score_bands_apply_to_the_page_and_csv_independently_of_severity() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<10)
+            INSERT INTO activity(hostname,ts,agent,process,cmdline,chain,tags,severity,count,score)
+            SELECT 'LAB',1000-i,'demo','proc',printf('item-%02d',i),'','',0,1,i FROM n").unwrap();
+        for (band,range) in [("info",0..=2),("low",3..=4),("medium",5..=6),("high",7..=8),
+            ("critical",9..=10),("from-medium",5..=10),("all",0..=10)] {
+            let v = filtered(&c,&format!("/activity?band={band}"));
+            let html = web::activity(&c,&v);
+            let csv = export::render(&c,"activity",&v).unwrap();
+            assert!(csv.lines().next().unwrap().ends_with("\"score\""));
+            assert!(html.contains(&format!("value=\"{band}\" selected")), "{band}");
+            if !matches!(band, "all" | "from-medium") {
+                assert!(v.csv_query().contains(&format!("band={band}")));
+                assert!(v.csv_scope().contains(&format!("band-{band}")));
+            }
+            for n in 0..=10 {
+                let cmd = format!("item-{n:02}");
+                assert_eq!(html.contains(&cmd), range.contains(&n),"{band} {cmd}");
+                assert_eq!(csv.contains(&cmd), range.contains(&n),"{band} {cmd}");
+            }
+        }
+        let sorted = web::activity(&c,&filtered(&c,"/activity?sort=score&dir=desc"));
+        assert!(sorted.find("item-10").unwrap() < sorted.find("item-05").unwrap());
+        assert!(!sorted.contains("item-04"));
+        let invalid = filters::Query::from([("band".into(),"bogus".into())]);
+        assert!(View::csv_view(&c,&invalid,"/activity",now()).is_none());
+    }
+
+    #[test]
+    fn overview_ranks_groups_counts_runs_and_marks_only_the_first_company_occurrence() {
+        let c = db::open(":memory:").unwrap();
+        c.execute_batch("INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score) VALUES
+            ('LAB1','a',100,'demo','p','common','chain a','',0,2,10),
+            ('LAB1','b',120,'demo','p','common','chain b','other',0,3,7),
+            ('LAB2','a',110,'demo','p','common','','',0,5,8),
+            ('LAB1','a',130,'demo','other','common','','',0,1,7),
+            ('LAB1','a',150,'other','p','common','','',0,1,8),
+            ('LAB1','a',200,'demo','p','latest','','',0,1,5)").unwrap();
+        let html = web::overview(&c,&filtered(&c,"/"));
+        assert!(html.contains("Kritické 2 · Vysoké 10") && html.contains("na 2 stanicích"));
+        assert_eq!(html.matches("<code>common</code>").count(),4);
+        assert!(html.find("10 · kritické").unwrap() < html.find("8 · vysoké").unwrap());
+        assert!(html.find("<code>common</code>").unwrap() < html.find("<code>latest</code>").unwrap());
+        assert!(html.contains(&format!(">{}</time>",web::ts(120))));
+        assert!(html.contains("<code>common</code> ×5"));
+        assert_eq!(html.matches(">nový</span>").count(),3);
+        let other = web::overview(&c,&filtered(&c,"/?q=LAB2"));
+        assert!(!other.contains(">nový</span>"));
+        assert!(other.contains("Kritické 0 · Vysoké 5") && other.contains("na 1 stanici"));
+    }
+
+    #[test]
     fn severity_defaults_and_grouped_counts() {
         let c = fixture();
-        c.execute_batch("UPDATE activity SET severity=0 WHERE agent='demo';
-            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
-            SELECT hostname,user,ts-60,agent,process,cmdline,chain,tags,severity,2 FROM activity").unwrap();
+        c.execute_batch("UPDATE activity SET severity=0,score=0 WHERE agent='demo';
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score)
+            SELECT hostname,user,ts-60,agent,process,cmdline,chain,tags,severity,2,score FROM activity").unwrap();
         let html = web::activity(&c, &filtered(&c, "/activity"));
         assert!(html.contains("zobrazit i info") && !html.contains("other-command"));
         assert_eq!(html.matches("nmap -sn").count(), 1);
@@ -1398,18 +1457,17 @@ mod tests {
     }
 
     #[test]
-    fn overview_and_activity_paginate_commands_and_preserve_filters() {
+    fn overview_limits_to_ten_and_activity_paginates_and_preserves_filters() {
         let c = db::open(":memory:").unwrap();
         // Reverse chronological order differs from descending host order.
         c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<26)
-            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
-            SELECT printf('LAB-%02d',i),'alice',1000-i,'demo','test','demo','','',2,1 FROM n").unwrap();
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score)
+            SELECT printf('LAB-%02d',i),'alice',1000-i,'demo','test','demo','','',2,1,5 FROM n").unwrap();
         let first = web::overview(&c, &filtered(&c, "/"));
-        assert_eq!(first.matches("/host/LAB-").count(), 5);
-        assert!(first.contains("/host/LAB-00") && !first.contains("/host/LAB-05"));
-        assert!(first.contains("table=activity&amp;page=2#activity"));
-        let second = web::overview(&c, &filtered(&c, "/?table=activity&page=2"));
-        assert!(second.contains("/host/LAB-05") && !second.contains("/host/LAB-04"));
+        assert_eq!(first.matches("/host/LAB-").count(), 10);
+        assert!(first.contains("/host/LAB-00") && !first.contains("/host/LAB-10"));
+        assert!(!first.contains("table=activity&amp;page=2#activity"));
+        assert_eq!(first.matches(">nový</span>").count(), 0, "the first occurrence is on LAB-26");
         let full = web::activity(&c, &filtered(&c, "/activity"));
         assert_eq!(full.matches("/host/LAB-").count(), 25);
 
@@ -1428,10 +1486,10 @@ mod tests {
         let c = db::open(":memory:").unwrap();
         c.execute_batch("
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<160)
-            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
-            SELECT printf('LAB%03d',i),'alice',1000,'demo','test','demo','','',2,1 FROM n;
-            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count)
-            VALUES('LAB001','alice',50,'demo','test','demo','','',2,9);
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score)
+            SELECT printf('LAB%03d',i),'alice',1000,'demo','test','demo','','',2,1,5 FROM n;
+            INSERT INTO activity(hostname,user,ts,agent,process,cmdline,chain,tags,severity,count,score)
+            VALUES('LAB001','alice',50,'demo','test','demo','','',2,9,5);
         ").unwrap();
         let page = web::activity(&c, &filtered(&c, "/activity"));
         assert!(page.contains("×10") && page.contains("page=2"));

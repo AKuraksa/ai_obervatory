@@ -29,13 +29,14 @@ pub(super) fn render(c: &Connection, config: Option<&Config>, sent: bool, authen
         hours => format!("Po {hours} h"),
     };
     let _ = write!(html, r#"<dl class="facts">
-        <div><dt>Minimální závažnost</dt><dd>{level}</dd></div>
+        <div><dt>Minimální závažnost nálezu</dt><dd>{level}</dd></div>
+        <div><dt>Příkazy od skóre</dt><dd>{}</dd></div>
         <div><dt>Podrobnosti zpráv</dt><dd>{detail}</dd></div>
         <div><dt>Okno pro slučování</dt><dd>{} s</dd></div>
         <div><dt>Prodleva při zastavení agenta</dt><dd>{} s</dd></div>
         <div><dt>Nedostupná stanice</dt><dd>{offline}</dd></div>
         <div><dt>Denní souhrn podle času serveru</dt><dd>{digest}</dd></div></dl>
-        <h2>Zapnuté kanály</h2>"#, config.batch, config.stop_delay);
+        <h2>Zapnuté kanály</h2>"#, config.command_score, config.batch, config.stop_delay);
     if sent {
         html.push_str(r#"<p class="banner" role="status">Zkušební zpráva byla zařazena do fronty všech zapnutých kanálů. Pro kontrolu doručení obnovte stránku.</p>"#);
     }

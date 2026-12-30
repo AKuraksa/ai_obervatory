@@ -247,6 +247,7 @@ code,.mono {font:13px/1.5 ui-monospace,"Cascadia Code",Consolas,monospace; overf
 #findings .resolved .b {background:var(--tag-bg); color:var(--tag-ink)}
 .tag {margin:1px 3px 1px 0; border-radius:6px}
 .b.medium {color:var(--med-ink); background:var(--med-bg)}
+.b.critical {color:var(--high-ink); background:var(--high-bg); box-shadow:inset 0 0 0 1px currentColor; font-weight:700}
 .b.high {color:var(--high-ink); background:var(--high-bg)}
 .b.low {color:var(--low-ink); background:var(--low-bg)}
 .b.ok {color:var(--ok-ink); background:var(--ok-bg)}
