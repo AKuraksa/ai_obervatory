@@ -287,6 +287,8 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY(hostname, day, domain, browser),
         FOREIGN KEY(hostname, day, domain) REFERENCES web(hostname, day, domain) ON DELETE CASCADE
      ) WITHOUT ROWID;",
+    // Older stations have no binary fingerprint to compare.
+    "ALTER TABLE hosts ADD COLUMN agent_sha256 TEXT NOT NULL DEFAULT '';",
 ];
 
 // Optional access paths, independent of the schema version and safe on existing files.

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use chrono::TimeZone;
 use rusqlite::Connection;
-use crate::filters::View;
+use crate::filters::{AgentFilter, View};
 
 use proto::{tool_name, Severity};
 use crate::charts::{bar_chart, Orientation};
@@ -688,24 +688,35 @@ pub fn overview(c: &Connection, v: &View) -> String {
     layout("Přehled", "/", &b)
 }
 
-/// Global count. The link deliberately starts with clean filters and the same 30-day window.
+/// Global counts. Links start with clean filters and the same 30-day window.
 fn agent_notice(c: &Connection, v: &View) -> String {
     let Some(version) = &v.available_agent else { return String::new() };
-    let Ok(count) = c.query_row(
-        "SELECT COUNT(*) FROM hosts WHERE agent_version != ?1 AND last_seen >= ?2",
-        rusqlite::params![version, v.now - 30 * 86400], |r| r.get::<_, i64>(0),
-    ) else { return empty("Počet stanic s jinou verzí se nepodařilo načíst.") };
-    if count == 0 { return String::new() }
-    format!(r#"<a class="notice" href="/hosts?days=30&amp;agent=other"><strong>{count}</strong> Jiná verze agenta <span>· posledních 30 dní</span> →</a>"#)
+    let Ok((versions, binaries)) = c.query_row(
+        "SELECT COUNT(*) FILTER(WHERE agent_version!=?1),
+                COUNT(*) FILTER(WHERE agent_sha256!='' AND agent_sha256!=?2)
+         FROM hosts WHERE last_seen>=?3",
+        rusqlite::params![version, v.available_sha256, v.now - 30 * 86400],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ) else { return empty("Počty stanic s odlišným agentem se nepodařilo načíst.") };
+    let mut links = String::new();
+    for (count, filter, label) in [(versions, "other", "Jiná verze agenta"), (binaries, "binary", "Jiná binárka než nabízená")] {
+        if count > 0 {
+            let _ = write!(links, r#"<a class="notice" href="/hosts?days=30&amp;agent={filter}"><strong>{count}</strong> {label} <span>· posledních 30 dní</span> →</a>"#);
+        }
+    }
+    links
 }
 
 fn transport(https: bool) -> &'static str {
     if https { "HTTPS" } else { r#"<span class="b medium">HTTP · nešifrováno</span>"# }
 }
 
-fn downloads(available: Option<&str>, install: Option<&(String, String)>) -> String {
+fn downloads(v: &View) -> String {
     let mut setup = String::new();
-    if let Some((url, pin)) = install {
+    if let Some(sha) = &v.available_sha256 {
+        let _ = write!(setup, r#"<p>SHA-256 souboru ao-agent.exe <code>{}</code></p>"#, esc(sha));
+    }
+    if let Some((url, pin)) = &v.tls_install {
         // Only interpolate a plain DNS name or IP and optional port in shell examples.
         let address = url.strip_prefix("https://").map(|s| s.trim_end_matches('/'))
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)))
@@ -715,7 +726,7 @@ fn downloads(available: Option<&str>, install: Option<&(String, String)>) -> Str
             <pre>.\Install-AOAgent.ps1 -Server https://{address} -Pin {pin}</pre>
             <pre>.\ao-agent.exe install --server https://{address} --token TOKEN --pin {pin}</pre>"#);
     }
-    let Some(version) = available else {
+    let Some(version) = &v.available_agent else {
         return format!(r#"<p class="muted">Agent ke stažení není k dispozici. Na serveru spusťte <code>bash build.sh update</code>.</p>{setup}"#);
     };
     format!(r#"<details class="downloads"><summary>Stáhnout agenta <code>{}</code></summary>
@@ -741,9 +752,10 @@ pub fn hosts(c: &Connection, v: &View) -> String {
     let available = v.available_agent.as_deref();
     let panel = v.panel(c);
     let mut b = format!(r#"<div class="heading"><h1>Stanice</h1>{}</div>{}{panel}"#,
-        agent_notice(c, v), if crate::auth::show_controls() { downloads(available, v.tls_install.as_ref()) } else { String::new() });
-    if v.other_agent && available.is_none() {
-        b.push_str(&empty("Bez dostupné verze nelze porovnat agenty. Zrušte filtry pro zobrazení všech stanic."));
+        agent_notice(c, v), if crate::auth::show_controls() { downloads(v) } else { String::new() });
+    if (v.agent_filter == AgentFilter::OtherVersion && available.is_none())
+        || (v.agent_filter == AgentFilter::OtherBinary && v.available_sha256.is_none()) {
+        b.push_str(&empty("Bez dostupné verze nebo otisku nelze porovnat agenty. Zrušte filtry pro zobrazení všech stanic."));
         return layout("Stanice", "/hosts", &b);
     }
     let now = v.now;
@@ -763,7 +775,7 @@ pub fn hosts(c: &Connection, v: &View) -> String {
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=3),
                 (SELECT COUNT(*) FROM findings f WHERE f.hostname=h.hostname AND f.active=1 AND f.state='new' AND f.control=0 AND f.severity=2),
                 h.computer_ou,h.computer_dn,h.https,h.station_fingerprint IS NOT NULL,
-                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname),h.status,h.since
+                (SELECT COUNT(*) FROM station_refusals s WHERE s.hostname=h.hostname),h.status,h.since,h.agent_sha256
                FROM hosts h";
     let table = v.table(c, "hosts", sql, columns, "9 DESC,10 DESC,8 DESC,1 COLLATE station", "Žádné odpovídající záznamy.", |r, body| {
         let (h, dom, os, ver, ip, last, sess, ntools, high, med) = (
@@ -784,11 +796,15 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         let badge = match available {
             _ if ver.is_empty() => r#"<span class="b medium">Neuvedena</span>"#,
             Some(a) if a != ver => r#"<span class="b medium">Jiná verze</span>"#,
-            Some(_) => r#"<span class="b ok">Shodná</span>"#,
+            Some(_) => r#"<span class="b ok">Shodná verze</span>"#,
             None => "",
         };
+        let sha: String = r.get(17)?;
+        let binary = if !sha.is_empty() && v.available_sha256.as_ref().is_some_and(|offered| offered != &sha) {
+            r#"<span class="b medium">Jiná binárka</span>"#
+        } else { "" };
         let _ = write!(body, r#"<tr><td><b>{}</b><div class="muted">{}</div></td><td>{status}</td>
-            <td>{}</td><td>{badge}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
+            <td>{}</td><td>{badge} {binary}<div class="mono">{}</div></td><td>{}<div class="muted">{}</div>{channel}{key}</td>
             <td>{users}</td><td>{risk}</td><td class="num">{ntools}</td>
             <td>{}<div class="muted">{}</div></td></tr>"#,
             host_link(&h), esc(&dom), department(&r.get::<_, String>(10)?, &r.get::<_, String>(11)?), esc(&ver), ago(last, now), ts(last),
@@ -799,7 +815,11 @@ pub fn hosts(c: &Connection, v: &View) -> String {
         <a href="/export/hosts.csv">Stanice</a><a href="/export/users.csv">OU uživatelů</a><a href="/export/installs.csv">Inventář</a>
         <a href="/export/findings.csv">Rizika</a><a href="/export/activity.csv">Příkazy</a>
         <a href="/export/usage.csv">Doba běhu</a></div></details>"#;
-    let title = if v.other_agent { "Stanice s jinou nebo neuvedenou verzí" } else { "Seznam stanic" };
+    let title = match v.agent_filter {
+        AgentFilter::All => "Seznam stanic",
+        AgentFilter::OtherVersion => "Stanice s jinou nebo neuvedenou verzí",
+        AgentFilter::OtherBinary => "Stanice s odlišnou binárkou agenta",
+    };
     let _ = write!(b, r#"<div class="heading"><h2>{title}</h2>{export}</div>{table}"#);
     layout("Stanice", "/hosts", &b)
 }
@@ -957,13 +977,18 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
     let h = v.host.as_str();
     let now = v.now;
     let row = c.query_row(
-        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn, https FROM hosts WHERE hostname=?1",
+        "SELECT domain, os, agent_version, ip, first_seen, last_seen, sessions, profiles, errors, reports, computer_ou, computer_dn, https, agent_sha256 FROM hosts WHERE hostname=?1",
         [h],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?,
-                r.get::<_, String>(10)?, r.get::<_, String>(11)?, r.get::<_, bool>(12)?)),
+                r.get::<_, String>(10)?, r.get::<_, String>(11)?, r.get::<_, bool>(12)?, r.get::<_, String>(13)?)),
     ).ok()?;
-    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn, https) = row;
+    let (dom, os, ver, ip, first, last, sess, profs, errs, reports, ou, dn, https, sha) = row;
+    let fingerprint = if sha.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div>SHA-256: <code title="{}">{}…</code></div>"#, esc(&sha), esc(&proto::station::short(&sha)))
+    };
     let (status, since, boot_time, recorded) = v.station_status(c).ok()?;
     let badge = status_badge(&status, since);
     let boot = ts(boot_time);
@@ -976,7 +1001,7 @@ pub fn host(c: &Connection, v: &View) -> Option<String> {
          <div><dt>Stav stanice</dt><dd>{badge}</dd></div><div><dt>Poslední spuštění Windows</dt><dd>{boot}</dd></div>
          <div><dt>Oddělení/OU</dt><dd>{}</dd></div><div><dt>Doména</dt><dd>{}</dd></div><div><dt>Systém</dt><dd>{}</dd></div><div><dt>IP</dt><dd>{}</dd></div>
          <div><dt>Přihlášeni</dt><dd>{}</dd></div><div><dt>Profily</dt><dd>{}</dd></div>
-         <div><dt>Verze agenta</dt><dd>{}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
+         <div><dt>Verze agenta</dt><dd>{}{fingerprint}</dd></div><div><dt>První hlášení</dt><dd>{}</dd></div>
          <div><dt>Poslední hlášení</dt><dd>{} ({}) · {channel}</dd></div><div><dt>Počet hlášení</dt><dd>{reports}</dd></div></dl>"#,
         department(&ou, &dn), esc(&dom), esc(&os), esc(&ip),
         sessions.iter().map(|s| format!("{} <span class=\"muted\">({})</span>", user_link(&s.user), esc(&s.state))).collect::<Vec<_>>().join(", "),

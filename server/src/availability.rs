@@ -54,12 +54,20 @@ pub fn record(tx: &Transaction, host: &str, report: &proto::Report, now: i64, ip
     } else {
         Some(if state == REGULAR { START } else { state })
     };
-    tx.execute("INSERT INTO hosts(hostname,first_seen,last_seen,ip,https,reports,state,interval_s,boot_time,state_since)
-        VALUES (?1,?2,?2,?3,?4,1,?5,?6,?7,?2)
+    // Final reports also identify the running binary, even without a new scan.
+    let sha = &report.agent_sha256;
+    let fingerprint = if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        sha.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    tx.execute("INSERT INTO hosts(hostname,first_seen,last_seen,ip,https,reports,state,interval_s,boot_time,state_since,agent_sha256)
+        VALUES (?1,?2,?2,?3,?4,1,?5,?6,?7,?2,?9)
         ON CONFLICT(hostname) DO UPDATE SET last_seen=?2,ip=?3,https=?4,reports=reports+1,
             state=?5,interval_s=?6,boot_time=?7,missing_recorded=0,offline_notified=0,
+            agent_sha256=excluded.agent_sha256,
             state_since=CASE WHEN ?8 THEN ?2 ELSE COALESCE(state_since,last_seen) END",
-        params![host,now,ip,https,state,report.interval_s,report.boot_time,transition.is_some()])?;
+        params![host,now,ip,https,state,report.interval_s,report.boot_time,transition.is_some(),fingerprint])?;
     if let Some(kind) = transition {
         event(tx, host, now, kind)?;
     }
