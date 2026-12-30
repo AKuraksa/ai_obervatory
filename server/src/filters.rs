@@ -81,7 +81,8 @@ station_status AS (
 ),
 hosts AS (
     SELECT * FROM station_status WHERE (?15='' OR status=?15)
-    AND (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11) AND (
+    AND (?12='' OR hostname IN ou_hosts) AND last_seen>=?1 AND (?11 IS NULL OR agent_version!=?11)
+    AND (?16 IS NULL OR (agent_sha256!='' AND agent_sha256!=?16)) AND (
         (?3='' AND (?4=0 OR ?10=1) AND (?5='' OR instr(lower(hostname),lower(?5))
           OR EXISTS (SELECT 1 FROM json_each(sessions) WHERE instr(lower(value->>'user'),lower(?5)))
           OR EXISTS (SELECT 1 FROM json_each(profiles) WHERE instr(lower(value),lower(?5)))))
@@ -89,6 +90,13 @@ hosts AS (
     )
 ),
 ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AgentFilter {
+    All,
+    OtherVersion,
+    OtherBinary,
+}
 
 pub struct View {
     pub now: i64,
@@ -98,7 +106,8 @@ pub struct View {
     pub can_unbind: bool,
     pub tls_install: Option<(String, String)>,
     pub available_agent: Option<String>,
-    pub other_agent: bool,
+    pub available_sha256: Option<String>,
+    pub agent_filter: AgentFilter,
     days: i64,
     since: i64,
     day: String,
@@ -137,7 +146,12 @@ impl View {
             can_unbind: false,
             tls_install: None,
             available_agent: None,
-            other_agent: path == "/hosts" && get("agent") == "other",
+            available_sha256: None,
+            agent_filter: match (path, get("agent")) {
+                ("/hosts", "other") => AgentFilter::OtherVersion,
+                ("/hosts", "binary") => AgentFilter::OtherBinary,
+                _ => AgentFilter::All,
+            },
             now, days, since, day, overview: path == "/", path: path.into(), host: String::new(), id: String::new(),
             account: if path == "/user" { query.get("name").cloned().unwrap_or_default() } else { String::new() },
             ou: query.get("ou").map(|s| s.chars().take(512).collect()).unwrap_or_default(),
@@ -162,10 +176,12 @@ impl View {
     }
 
     // ?1–?5 are common filters, ?6–?8 constrain details, ?9–?10 are for KPIs.
-    // ?11 excludes the offered build when listing stations with a different version.
-    fn bind(&self) -> [&dyn ToSql; 15] {
-        let exclude: &dyn ToSql = if self.other_agent { &self.available_agent } else { &rusqlite::types::Null };
-        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id, &self.now, &self.overview, exclude, &self.ou, &self.state, &self.controls, &self.status]
+    // ?11 and ?16 exclude the offered version or binary, respectively.
+    fn bind(&self) -> [&dyn ToSql; 16] {
+        let version: &dyn ToSql = if self.agent_filter == AgentFilter::OtherVersion { &self.available_agent } else { &rusqlite::types::Null };
+        let sha: &dyn ToSql = if self.agent_filter == AgentFilter::OtherBinary { &self.available_sha256 } else { &rusqlite::types::Null };
+        [&self.since, &self.day, &self.tool, &self.min, &self.text, &self.host, &self.account, &self.id,
+            &self.now, &self.overview, version, &self.ou, &self.state, &self.controls, &self.status, sha]
     }
 
     // Omit inactive predicates so SQLite can seek directly by host, user or agent.
@@ -232,8 +248,10 @@ impl View {
         if !self.ou.is_empty() { let _ = write!(s, "&amp;ou={}", enc(&self.ou)); }
         if matches!(self.path.as_str(), "/findings" | "/host" | "/user") { let _ = write!(s, "&amp;state={}", self.state); }
         if !self.status.is_empty() { let _ = write!(s, "&amp;state={}", self.status); }
-        if self.other_agent {
-            s.push_str("&amp;agent=other");
+        match self.agent_filter {
+            AgentFilter::OtherVersion => s.push_str("&amp;agent=other"),
+            AgentFilter::OtherBinary => s.push_str("&amp;agent=binary"),
+            AgentFilter::All => {}
         }
         if self.path == "/user" {
             let _ = write!(s, "&amp;name={}", enc(&self.account));
@@ -291,9 +309,12 @@ impl View {
             s.push_str("</select></label>");
         }
         if self.path == "/hosts" && self.available_agent.is_some() {
-            s.push_str(r#"<label>Verze agenta<select name="agent">"#);
-            option(&mut s, "", "Všechny", !self.other_agent);
-            option(&mut s, "other", "Jiná verze", self.other_agent);
+            s.push_str(r#"<label class="agent-filter">Agent<select name="agent">"#);
+            option(&mut s, "", "Všechny", self.agent_filter == AgentFilter::All);
+            option(&mut s, "other", "Jiná verze agenta", self.agent_filter == AgentFilter::OtherVersion);
+            if self.available_sha256.is_some() {
+                option(&mut s, "binary", "Jiná binárka než nabízená", self.agent_filter == AgentFilter::OtherBinary);
+            }
             s.push_str("</select></label>");
         }
         let _ = write!(s, r#"<label class="search">Hledat<input type="search" name="q" value="{}" placeholder="Stanice, uživatel, příkaz"></label><button>Filtrovat</button><a href="{reset}">Zrušit filtry</a>"#, esc(&self.text));

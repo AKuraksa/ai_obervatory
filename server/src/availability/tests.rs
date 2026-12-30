@@ -22,6 +22,33 @@ fn detail(c: &Connection, now: i64) -> View {
 }
 
 #[test]
+fn binary_fingerprint_migrates_and_tracks_the_last_accepted_report() {
+    let mut c = crate::test_support::schema(20);
+    c.execute("INSERT INTO hosts(hostname,first_seen,last_seen,agent_version) VALUES('LAB',1,?1,'old')",[T]).unwrap();
+    db::migrate(&mut c).unwrap();
+    db::migrate(&mut c).unwrap();
+    let stored = |c: &Connection| c.query_row("SELECT agent_sha256 FROM hosts WHERE hostname='LAB'",
+        [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(stored(&c), "");
+    let old = web::host(&c,&detail(&c,T)).unwrap();
+    assert!(old.contains("old") && !old.contains("SHA-256:"));
+
+    send(&mut c,T+1,json!({"hostname":"lab","agent_sha256":"AB".repeat(32)}));
+    assert_eq!(stored(&c), "ab".repeat(32));
+    let sha = "cd".repeat(32);
+    send(&mut c,T+2,json!({"hostname":"lab","state":"stop","agent_sha256":sha}));
+    assert_eq!(stored(&c), sha);
+    let page = web::host(&c,&detail(&c,T+2)).unwrap();
+    assert!(page.contains(&format!(r#"SHA-256: <code title="{sha}">cdcd cdcd cdcd cdcd…</code>"#)));
+    send(&mut c,T+3,json!({"hostname":"lab"}));
+    assert_eq!(stored(&c), "");
+    for bad in ["a".repeat(63), "g".repeat(64), "ab".repeat(33)] {
+        send(&mut c,T+4,json!({"hostname":"lab","agent_sha256":bad}));
+        assert_eq!(stored(&c), "");
+    }
+}
+
+#[test]
 fn legacy_upgrade_preserves_hosts_and_uses_35_minutes() {
     let mut c = crate::test_support::schema(16);
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();

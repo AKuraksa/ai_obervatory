@@ -85,6 +85,31 @@ impl AppState {
         let v = v.trim();
         (!v.is_empty() && v.len() < 100).then(|| v.to_string())
     }
+
+    // Read the actual download, including any signature. A replacement can
+    // have the same version. Keep disk I/O off the async and SQLite workers.
+    async fn offered_agent(self: &Arc<Self>) -> (Option<String>, Option<String>) {
+        let st = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let version = st.available_agent();
+            let sha = version.as_ref().and_then(|_| file_sha256(&st.agent_dir.join("ao-agent.exe")).ok());
+            (version, sha)
+        }).await.unwrap_or_default()
+    }
+}
+
+fn file_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    use ring::digest::{Context, SHA256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Context::new(&SHA256);
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        digest.update(&buf[..n]);
+    }
+    Ok(proto::station::hex(digest.finish().as_ref()))
 }
 
 type Shared = Arc<AppState>;
@@ -197,9 +222,10 @@ async fn page(st: &Shared, render: impl FnOnce(&Connection) -> String + Send + '
 }
 
 async fn p_overview(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    let available = st.available_agent();
+    let (available, sha) = st.offered_agent().await;
     page(&st, move |c| {
         let mut v = View::new(c, &q, "/", now());
+        v.available_sha256 = sha;
         v.available_agent = available;
         web::overview(c, &v)
     }).await
@@ -229,7 +255,7 @@ async fn p_coverage_import(State(st): State<Shared>, Extension(actor): Extension
 }
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
-    let available = st.available_agent();
+    let (available, sha) = st.offered_agent().await;
     let state = st.clone();
     page(&st, move |c| {
         let mut v = View::new(c, &q, "/hosts", now());
@@ -237,6 +263,7 @@ async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> R
             v.tls_install = state.tls_pin.as_ref().map(|pin| (state.settings.install_url(c), pin.clone()));
         }
         v.available_agent = available;
+        v.available_sha256 = sha;
         web::hosts(c, &v)
     }).await
 }
@@ -1458,6 +1485,55 @@ mod downloads {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn binary_filter_compares_the_actual_download_across_same_version_replacements() {
+        use crate::test_support::{http_client, listen, scripts, AUTH};
+        let dir = std::env::temp_dir().join(format!("ao-sha-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("ao-agent.exe");
+        std::fs::write(&exe, b"abc").unwrap();
+        std::fs::write(dir.join("ao-agent.version"), "new").unwrap();
+        let mut st = scripts(":memory:");
+        Arc::get_mut(&mut st).unwrap().agent_dir = dir.clone();
+        let base = listen(&st).await;
+        tokio::task::spawn_blocking(move || {
+            let client = http_client();
+            let page = |path: &str| client.get(&format!("{base}{path}")).set("Authorization", AUTH)
+                .call().unwrap().into_string().unwrap();
+            let original = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            let replacement = vec![b'x'; 70_000];
+            let other = proto::station::hex(&proto::station::sha256(&replacement));
+            for (host, version, sha) in [("SAME","new",original), ("DIFF","new",&other), ("LEGACY","old","")] {
+                let mut report = serde_json::json!({"hostname":host,"agent_version":version});
+                if !sha.is_empty() { report["agent_sha256"] = sha.into(); }
+                let ack = client.post(&format!("{base}/api/v1/report"))
+                    .set("Authorization","Bearer test-token-1234567890")
+                    .send_string(&report.to_string()).unwrap().into_string().unwrap();
+                assert!(serde_json::from_str::<Ack>(&ack).unwrap().ok);
+                assert!(!ack.contains("agent_sha256"));
+            }
+            let link = r#"href="/hosts?days=30&amp;agent=binary"><strong>1</strong>"#;
+            assert!(page("/").contains(link));
+            let all = page("/hosts");
+            assert!(all.contains(link) && all.contains(&format!("SHA-256 souboru ao-agent.exe <code>{original}</code>")));
+            assert!(all.contains("/host/LEGACY") && all.contains("/host/SAME") && all.contains("/host/DIFF"));
+            let mismatches = || page("/hosts?days=30&agent=binary");
+            let filtered = mismatches();
+            assert!(filtered.contains(">Shodná verze</span>") && filtered.contains(">Jiná binárka</span>"));
+            assert!(filtered.contains(r#"value="binary" selected"#) && filtered.contains("Jiná binárka než nabízená"));
+            assert!(filtered.contains("/host/DIFF") && !filtered.contains("/host/SAME") && !filtered.contains("/host/LEGACY"));
+            assert!(page("/host/DIFF").contains(&format!(r#"title="{other}""#)));
+            std::fs::write(&exe, replacement).unwrap();
+            let changed = mismatches();
+            assert!(changed.contains(&other) && changed.contains("/host/SAME") && !changed.contains("/host/DIFF"));
+            std::fs::remove_file(exe).unwrap();
+            let unavailable = mismatches();
+            assert!(unavailable.contains("nelze porovnat") && !unavailable.contains("/host/"));
+            assert!(!page("/hosts").contains("agent=binary"));
+        }).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn version_notice_links_to_exact_recent_hosts() {
         let mut c = db::open(":memory:").unwrap();
@@ -1489,26 +1565,30 @@ mod downloads {
     }
 
     #[test]
-    fn version_filter_survives_search_sorting_and_pagination() {
+    fn agent_filters_survive_search_sorting_and_pagination() {
         let c = db::open(":memory:").unwrap();
         c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<26)
             INSERT INTO hosts(hostname,agent_version,first_seen,last_seen)
             SELECT printf('LAB%02d',i),'old',1,1 FROM n;
             INSERT INTO hosts(hostname,agent_version,first_seen,last_seen) VALUES ('LAB00','new',1,1),('OTHER','old',1,1)").unwrap();
-        let render = |page: &str| {
+        c.execute("UPDATE hosts SET agent_sha256=?1 WHERE agent_version='old'", ["aa".repeat(32)]).unwrap();
+        let render = |agent: &str, page: &str| {
             let query = filters::Query::from([
-                ("agent".into(), "other".into()), ("q".into(), "LAB".into()), ("sort".into(), "host".into()),
+                ("agent".into(), agent.into()), ("q".into(), "LAB".into()), ("sort".into(), "host".into()),
                 ("dir".into(), "desc".into()), ("page".into(), page.into()),
             ]);
             let mut v = View::new(&c, &query, "/hosts", 10);
             v.available_agent = Some("new".into());
+            v.available_sha256 = Some("bb".repeat(32));
             web::hosts(&c, &v)
         };
-        let first = render("1");
-        assert!(first.contains("q=LAB&amp;agent=other&amp;table=hosts&amp;sort=host&amp;dir=desc&amp;page=2"));
-        let next = render("2");
-        assert_eq!(next.matches("/host/").count(), 1);
-        assert!(next.contains("/host/LAB01"));
+        for filter in ["other", "binary"] {
+            let first = render(filter, "1");
+            assert!(first.contains(&format!("q=LAB&amp;agent={filter}&amp;table=hosts&amp;sort=host&amp;dir=desc&amp;page=2")));
+            let next = render(filter, "2");
+            assert_eq!(next.matches("/host/").count(), 1);
+            assert!(next.contains("/host/LAB01"));
+        }
     }
 
     #[tokio::test]
