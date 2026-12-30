@@ -110,10 +110,36 @@ static COMMAND_RULES: &[Rule] = &[
     },
 ];
 
-/// Every tag `tag_command` can produce (for the advice coverage test).
+/// Claude Code's own shell launcher (see `is_claude_shell_wrapper`).
+pub const AGENT_SHELL: &str = "agent-shell";
+/// `-EncodedCommand` started directly by the AI agent process.
+pub const AGENT_ENCODED: &str = "agent-encoded";
+/// A text search tool whose pattern names a risky command.
+pub const MENTIONS: &str = "mentions";
+/// The command descends from an agent started with a dangerous flag.
+pub const IN_DANGEROUS_MODE: &str = "in-dangerous-mode";
+const ENCODED_EXEC: &str = "encoded-exec";
+
+/// Tags a text search tool only mentions in its pattern; see `tag_spawned`.
+const MENTION_ONLY: &[&str] = &["network-scan", "ad-recon", "remote-exec", "credentials", "security-tamper", ENCODED_EXEC];
+
+/// Catalog ids of Claude Code (CLI and IDE extension), whose shells the launcher wraps.
+const CLAUDE_CODE: &[&str] = &["claude-code", "ext-claude-code"];
+
+/// Every tag `tag_spawned` and the watcher can produce (for the advice coverage test).
 #[cfg(test)]
 pub fn command_rule_tags() -> Vec<&'static str> {
-    COMMAND_RULES.iter().map(|r| r.tag).collect()
+    let mut tags: Vec<&str> = COMMAND_RULES.iter().map(|r| r.tag).collect();
+    tags.extend([AGENT_SHELL, AGENT_ENCODED, MENTIONS, IN_DANGEROUS_MODE]);
+    tags
+}
+
+fn tag_severity(tag: &str) -> Severity {
+    match tag {
+        AGENT_ENCODED => Severity::Medium,
+        MENTIONS => Severity::Low,
+        _ => COMMAND_RULES.iter().find(|r| r.tag == tag).map_or(Severity::Info, |r| r.severity),
+    }
 }
 
 /// Flags that switch an agent into "do anything without asking" mode.
@@ -155,18 +181,301 @@ pub fn contains_word(hay: &str, needle: &str) -> bool {
     false
 }
 
-/// Tags and the highest severity for a spawned process.
+/// Tags of the command rules whose needles occur in `text`, in rule order.
+fn rule_tags(text: &str) -> Vec<String> {
+    let hay = text.to_lowercase();
+    COMMAND_RULES.iter().filter(|r| r.needles.iter().any(|n| contains_word(&hay, n))).map(|r| r.tag.to_string()).collect()
+}
+
+fn max_severity(tags: &[String]) -> Severity {
+    tags.iter().map(|t| tag_severity(t)).max().unwrap_or(Severity::Info)
+}
+
+/// Tags and the highest severity of a command line by the rule table alone.
+#[cfg(test)]
 pub fn tag_command(process: &str, cmdline: &str) -> (Vec<String>, Severity) {
-    let hay = format!("{} {}", process.to_lowercase(), cmdline.to_lowercase());
-    let mut tags = Vec::new();
-    let mut sev = Severity::Info;
-    for rule in COMMAND_RULES {
-        if rule.needles.iter().any(|n| contains_word(&hay, n)) {
-            tags.push(rule.tag.to_string());
-            sev = sev.max(rule.severity);
+    let tags = rule_tags(&format!("{process} {cmdline}"));
+    let sev = max_severity(&tags);
+    (tags, sev)
+}
+
+/// Where a spawned process sits under its AI agent.
+pub struct Origin<'a> {
+    /// Catalog id of the nearest watched AI tool above the process.
+    pub agent: &'a str,
+    /// The AI tool process is the direct parent.
+    pub parent_is_agent: bool,
+}
+
+/// Tags and the highest severity for a process spawned under an AI agent.
+///
+/// On top of the rule table:
+/// - Claude Code's shell launcher, and nothing else in the command, is `agent-shell` (info).
+/// - A PowerShell `-EncodedCommand` is decoded here and its text goes through
+///   the rule table. The text stays in this function: it is not returned,
+///   logged or stored, and the reported command line keeps `***`
+///   (`redact_cmdline`). Started directly by the agent it is `agent-encoded`,
+///   otherwise, and whenever it cannot be decoded, `encoded-exec`.
+/// - A text search tool (grep, rg, findstr, git grep, git log -S/-G) only
+///   mentions what it searches for: the high-risk tags become `mentions`.
+pub fn tag_spawned(process: &str, cmdline: &str, origin: &Origin) -> (Vec<String>, Severity) {
+    let exe = exe_name(process);
+    if CLAUDE_CODE.contains(&origin.agent) && matches!(exe.as_str(), "cmd" | "powershell" | "pwsh") && is_claude_shell_wrapper(cmdline) {
+        return (vec![AGENT_SHELL.into()], Severity::Info);
+    }
+    let mut tags = match encoded_argument(&exe, cmdline) {
+        Some((outer, payload)) => {
+            let mut tags = rule_tags(&format!("{process} {outer}"));
+            let decoded = decode_powershell(payload).map(|text| rule_tags(&text));
+            let marker = if decoded.is_some() && origin.parent_is_agent { AGENT_ENCODED } else { ENCODED_EXEC };
+            tags.extend(decoded.unwrap_or_default());
+            tags.push(marker.into());
+            tags
+        }
+        None => rule_tags(&format!("{process} {cmdline}")),
+    };
+    if is_text_search(&exe, cmdline) {
+        let before = tags.len();
+        tags.retain(|t| !MENTION_ONLY.contains(&t.as_str()));
+        if tags.len() < before {
+            tags.push(MENTIONS.into());
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    tags.retain(|t| seen.insert(t.clone()));
+    let sev = max_severity(&tags);
     (tags, sev)
+}
+
+/// Lowercase file name of an executable without `.exe`, quotes and path.
+fn exe_name(path: &str) -> String {
+    let name = path.trim_matches(['"', '\'']).rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
+}
+
+fn is_powershell(token: &str) -> bool {
+    matches!(exe_name(token).as_str(), "powershell" | "pwsh")
+}
+
+/// A PowerShell parameter name (`-x` or `/x`) without its prefix, lowercase.
+fn ps_param(token: &str) -> Option<String> {
+    let t = token.trim_matches(['"', '\'']);
+    let name = t.strip_prefix('-').or_else(|| t.strip_prefix('/'))?;
+    (!name.is_empty()).then(|| name.to_lowercase())
+}
+
+/// `-EncodedCommand` and the abbreviations PowerShell accepts (`-e`, `-enc`, `-ec`).
+fn is_encoded_flag(token: &str) -> bool {
+    ps_param(token).is_some_and(|p| p == "ec" || "encodedcommand".starts_with(&p))
+}
+
+/// `-Command` or `-File`: what follows belongs to the script, not to powershell.exe.
+fn ends_ps_params(token: &str) -> bool {
+    ps_param(token).is_some_and(|p| "command".starts_with(&p) || "file".starts_with(&p))
+}
+
+/// The base64 argument of `-EncodedCommand` and the command line without the
+/// flag and its argument. Only parameters of a PowerShell executable count:
+/// `grep -e x` is not an encoded command.
+fn encoded_argument<'a>(exe: &str, cmdline: &'a str) -> Option<(String, &'a str)> {
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let mut in_ps = exe == "powershell" || exe == "pwsh";
+    for (i, t) in tokens.iter().enumerate() {
+        if is_powershell(t) {
+            in_ps = true;
+        } else if in_ps && is_encoded_flag(t) {
+            let payload = tokens.get(i + 1)?.trim_matches(['"', '\'']);
+            let outer: Vec<&str> = tokens.iter().enumerate().filter(|(j, _)| *j != i && *j != i + 1).map(|(_, t)| *t).collect();
+            return Some((outer.join(" "), payload));
+        } else if in_ps && ends_ps_params(t) {
+            in_ps = false;
+        }
+    }
+    None
+}
+
+/// Largest `-EncodedCommand` argument decoded; Windows command lines end at 32 767 characters.
+const MAX_ENCODED: usize = 32 * 1024;
+
+/// The script of `-EncodedCommand`: base64 of UTF-16LE text.
+fn decode_powershell(payload: &str) -> Option<String> {
+    let bytes = decode_base64(payload)?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Standard base64, padding optional.
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    if s.len() > MAX_ENCODED {
+        return None;
+    }
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // One leftover character cannot be a whole byte.
+    (bits < 6).then_some(out)
+}
+
+/// A process that searches text: its arguments are a pattern, not a command.
+/// Shells are never search tools, even with grep inside (`bash -c "grep …"`).
+fn is_text_search(exe: &str, cmdline: &str) -> bool {
+    match exe {
+        "grep" | "egrep" | "fgrep" | "rg" | "findstr" | "ag" | "ack" => true,
+        "git" => git_searches(cmdline),
+        _ => false,
+    }
+}
+
+/// `git grep`, or `git log` with a pickaxe (`-S`, `-G`) or `--grep`.
+fn git_searches(cmdline: &str) -> bool {
+    let tokens: Vec<&str> = cmdline.split_whitespace().map(|t| t.trim_matches(['"', '\''])).collect();
+    // The subcommand follows the git executable and its global options.
+    let start = tokens.iter().position(|t| exe_name(t) == "git").map_or(0, |i| i + 1);
+    let mut i = start;
+    while let Some(t) = tokens.get(i) {
+        if matches!(*t, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    match tokens.get(i).copied() {
+        Some("grep") => true,
+        Some("log") => tokens[i + 1..].iter().any(|t| t.starts_with("-S") || t.starts_with("-G") || t.starts_with("--grep")),
+        _ => false,
+    }
+}
+
+/// Statements of Claude Code's shell launcher script, as Claude Code 2.1 writes it.
+const LAUNCHER_HEAD: &str = "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT";
+const LAUNCHER_STEPS: &[&str] = &[
+    "$env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT = $null",
+    "try { if ($PSVersionTable.PSVersion.Major -ge 7) { $ErrorView = 0 } } catch {}",
+];
+const LAUNCHER_TAIL: &str = "Invoke-Expression -Command $__claudeCodeScript";
+
+/// Claude Code runs every shell command through a fixed launcher: PowerShell
+/// reads the real script from an environment variable and runs it with
+/// `Invoke-Expression`, optionally inside `cmd /c` that sets UTF-8 (`chcp 65001`)
+/// and sends the output to the task file. The real command is a separate
+/// process (or a cmdlet in this PowerShell, which is not visible). The value of
+/// the variable is never read. Anything beyond this exact shape is not the
+/// launcher.
+pub fn is_claude_shell_wrapper(cmdline: &str) -> bool {
+    let Some((exe, rest)) = split_exe(cmdline.trim()) else { return false };
+    match exe_name(exe).as_str() {
+        "powershell" | "pwsh" => launcher_args(rest),
+        "cmd" => cmd_launcher(rest),
+        _ => false,
+    }
+}
+
+/// The executable (quoted or not) and the rest of a command line.
+fn split_exe(s: &str) -> Option<(&str, &str)> {
+    let (exe, rest) = match s.strip_prefix('"') {
+        Some(q) => {
+            let end = q.find('"')?;
+            (&q[..end], &q[end + 1..])
+        }
+        None => s.split_at(s.find(char::is_whitespace).unwrap_or(s.len())),
+    };
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((exe, rest))
+}
+
+/// `/q /d /s /c "[chcp 65001 >nul &] <launcher> [> "<task>.output" 2>&1]"`.
+fn cmd_launcher(rest: &str) -> bool {
+    let mut rest = rest.trim_start();
+    loop {
+        let (tok, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        match tok.to_lowercase().as_str() {
+            "/q" | "/d" | "/s" => rest = after.trim_start(),
+            "/c" => {
+                rest = after.trim();
+                break;
+            }
+            _ => return false,
+        }
+    }
+    let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else { return false };
+    let mut inner = inner.trim();
+    // Code page first: `"...\chcp.com" 65001 >nul &` (or `&&`).
+    if let Some((_, after)) = split_exe(inner).filter(|(exe, _)| matches!(exe_name(exe).as_str(), "chcp" | "chcp.com")) {
+        let Some(after) = after.trim_start().strip_prefix("65001 >nul") else { return false };
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix("&&").or_else(|| after.strip_prefix('&')) else { return false };
+        inner = after.trim_start();
+    }
+    // Output to the task file: `> "...\tasks\<id>.output" 2>&1`.
+    if let Some(head) = inner.strip_suffix("2>&1") {
+        let head = head.trim_end();
+        let Some(head) = head.strip_suffix('"') else { return false };
+        let Some(at) = head.rfind(" > \"") else { return false };
+        let target = &head[at + 4..];
+        if !target.to_lowercase().ends_with(".output") || target.contains(['"', '&', '|', '<', '>', '^', '%', '!']) {
+            return false;
+        }
+        inner = head[..at].trim_end();
+    }
+    match split_exe(inner) {
+        Some((exe, rest)) if is_powershell(exe) => launcher_args(rest),
+        _ => false,
+    }
+}
+
+/// `[-NoProfile] [-NonInteractive] [-NoLogo] [-ExecutionPolicy Bypass] -Command "<launcher script>"`.
+fn launcher_args(rest: &str) -> bool {
+    let mut rest = rest.trim();
+    loop {
+        let (tok, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        let after = after.trim_start();
+        match tok.to_lowercase().as_str() {
+            "-noprofile" | "-noninteractive" | "-nologo" => rest = after,
+            "-executionpolicy" => {
+                let (value, next) = after.split_at(after.find(char::is_whitespace).unwrap_or(after.len()));
+                if !value.eq_ignore_ascii_case("bypass") {
+                    return false;
+                }
+                rest = next.trim_start();
+            }
+            "-command" | "-c" => {
+                rest = after;
+                break;
+            }
+            _ => return false,
+        }
+    }
+    let Some(script) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else { return false };
+    if script.contains('"') {
+        return false;
+    }
+    let same = |a: &str, b: &str| {
+        a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase))
+    };
+    let statements: Vec<&str> = script.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let [head, steps @ .., tail] = statements.as_slice() else { return false };
+    same(head, LAUNCHER_HEAD) && same(tail, LAUNCHER_TAIL) && steps.iter().all(|s| LAUNCHER_STEPS.iter().any(|k| same(s, k)))
 }
 
 /// Dangerous launch flags of an AI agent's own command line.
@@ -297,9 +606,23 @@ pub fn redact_cmdline(cmd: &str) -> String {
     };
     let mut out: Vec<String> = Vec::new();
     let mut mask_next = false;
+    // Parameters of a PowerShell executable; the `-EncodedCommand` script is always masked.
+    let mut in_ps = false;
     for raw in cmd.split_whitespace() {
         let token = raw.trim_matches(['"', '\'', '`']);
         let lower = token.to_lowercase();
+        if !mask_next {
+            if is_powershell(token) {
+                in_ps = true;
+            } else if in_ps && is_encoded_flag(token) {
+                out.push(raw.to_string());
+                in_ps = false;
+                mask_next = true;
+                continue;
+            } else if in_ps && ends_ps_params(token) {
+                in_ps = false;
+            }
+        }
         if mask_next {
             // Keep the scheme word of an Authorization header, mask what follows.
             if lower == "bearer" || lower == "basic" {
@@ -397,6 +720,144 @@ mod tests {
         }
         // Ordinary git is quiet.
         assert_eq!(tag_command("git.exe", "git status --porcelain"), (vec![], Severity::Info));
+    }
+
+    const PS: &str = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe";
+    const LAUNCHER: &str = "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT = $null; \
+        try { if ($PSVersionTable.PSVersion.Major -ge 7) { $ErrorView = 0 } } catch {}; Invoke-Expression -Command $__claudeCodeScript";
+
+    fn ps_launcher(script: &str) -> String {
+        format!("\"{PS}\"  -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script}\" ")
+    }
+
+    fn cmd_launcher(ps: &str) -> String {
+        format!(
+            r#"C:\WINDOWS\System32\cmd.exe /q /d /s /c ""C:\WINDOWS\System32\chcp.com" 65001 >nul & {} > "C:\Users\uzivatel\AppData\Local\Temp\claude\0a1b\2c3d\tasks\x1y2z3.output" 2>&1""#,
+            ps.trim()
+        )
+    }
+
+    const CLAUDE: Origin = Origin { agent: "ext-claude-code", parent_is_agent: false };
+
+    fn tags_of(process: &str, cmd: &str, origin: &Origin) -> (Vec<String>, Severity) {
+        tag_spawned(process, cmd, origin)
+    }
+
+    #[test]
+    fn claude_code_launcher_is_agent_shell() {
+        let ps = ps_launcher(LAUNCHER);
+        let expected = (vec![AGENT_SHELL.to_string()], Severity::Info);
+        assert_eq!(tags_of("powershell.exe", &ps, &CLAUDE), expected);
+        assert_eq!(tags_of("cmd.exe", &cmd_launcher(&ps), &CLAUDE), expected);
+        let cli = Origin { agent: "claude-code", parent_is_agent: true };
+        assert_eq!(tags_of("powershell.exe", &ps_launcher("$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; Invoke-Expression -Command $__claudeCodeScript"), &cli), expected);
+        assert_eq!(tags_of("cmd.exe", "cmd.exe /d /s /c \"chcp 65001 >nul && powershell -NoProfile -Command \"$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; Invoke-Expression -Command $__claudeCodeScript\"\"", &cli), expected);
+
+        // Anything more is an ordinary command: here Invoke-Expression and the scan.
+        let extra = [
+            ps_launcher(&LAUNCHER.replace("Invoke-Expression", "arp -a; Invoke-Expression")),
+            ps_launcher(&format!("{LAUNCHER}; arp -a")),
+            format!("{} -WindowStyle Hidden", ps_launcher(LAUNCHER).trim()),
+            cmd_launcher(&ps_launcher(LAUNCHER)).replace("65001 >nul &", "65001 >nul & arp -a &"),
+            cmd_launcher(&format!("{} & arp -a", ps_launcher(LAUNCHER).trim())),
+            cmd_launcher(&ps_launcher(LAUNCHER)).replace(".output", ".ps1"),
+        ];
+        for cmd in &extra {
+            let process = if cmd.starts_with("C:\\WINDOWS\\System32\\cmd") { "cmd.exe" } else { "powershell.exe" };
+            let (tags, sev) = tags_of(process, cmd, &CLAUDE);
+            assert!(!tags.contains(&AGENT_SHELL.to_string()) && tags.contains(&ENCODED_EXEC.to_string()), "{cmd}: {tags:?}");
+            assert_eq!(sev, Severity::High, "{cmd}");
+        }
+        // The launcher shape under another agent is not Claude Code's launcher.
+        let codex = Origin { agent: "codex-cli", parent_is_agent: false };
+        assert!(tags_of("powershell.exe", &ps, &codex).0.contains(&ENCODED_EXEC.to_string()));
+    }
+
+    /// `-EncodedCommand` argument: UTF-16LE in base64, as PowerShell expects it.
+    fn encode(script: &str) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn encoded_commands_are_decoded_and_tagged_by_content() {
+        let direct = Origin { agent: "claude-code", parent_is_agent: true };
+        let nested = Origin { agent: "claude-code", parent_is_agent: false };
+        let innocent = format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {}", encode("Get-ChildItem -Path . | Select-Object Name"));
+        assert_eq!(tags_of("powershell.exe", &innocent, &direct), (vec!["shell".to_string(), AGENT_ENCODED.to_string()], Severity::Medium));
+        assert_eq!(tags_of("powershell.exe", &innocent, &nested), (vec!["shell".to_string(), ENCODED_EXEC.to_string()], Severity::High));
+
+        let bad = format!("powershell -enc {}", encode("arp -a; Get-ADComputer -Filter * | Select Name"));
+        let (tags, sev) = tags_of("powershell.exe", &bad, &direct);
+        for t in ["network-scan", "ad-recon", AGENT_ENCODED] {
+            assert!(tags.contains(&t.to_string()), "{tags:?}");
+        }
+        assert!(!tags.contains(&ENCODED_EXEC.to_string()), "{tags:?}");
+        assert_eq!(sev, Severity::High);
+        // Abbreviations PowerShell accepts, also inside cmd /c.
+        for flag in ["-e", "-ec", "-EncodedCommand", "/enc"] {
+            let cmd = format!("cmd.exe /c powershell.exe {flag} {}", encode("Test-NetConnection 10.0.0.5 -Port 445"));
+            let (tags, _) = tags_of("cmd.exe", &cmd, &nested);
+            assert!(tags.contains(&"network-scan".to_string()) && tags.contains(&ENCODED_EXEC.to_string()), "{flag}: {tags:?}");
+        }
+        // Not decodable: encoded-exec, also from the agent itself.
+        for payload in ["@@not-base64@@", "QQ", &"A".repeat(MAX_ENCODED + 4)] {
+            let (tags, sev) = tags_of("powershell.exe", &format!("powershell -EncodedCommand {payload}"), &direct);
+            assert_eq!((tags.last().map(String::as_str), sev), (Some(ENCODED_EXEC), Severity::High), "{tags:?}");
+        }
+        // `-e` of another program, or inside the script, is no encoded command.
+        assert!(encoded_argument("grep", "grep -e foo file.txt").is_none());
+        assert!(encoded_argument("powershell", "powershell -Command git log -e x").is_none());
+        assert_eq!(decode_powershell(&encode("ěščř ok")).as_deref(), Some("ěščř ok"));
+    }
+
+    #[test]
+    fn search_tools_only_mention_what_they_look_for() {
+        let o = Origin { agent: "claude-code", parent_is_agent: false };
+        let mentions = (vec![MENTIONS.to_string()], Severity::Low);
+        assert_eq!(tags_of("grep.exe", r#"grep -rn "arp -a" src/rules.rs"#, &o), mentions);
+        assert_eq!(tags_of("git.exe", "git grep -n Get-ADComputer -- agent", &o), mentions);
+        assert_eq!(tags_of("git.exe", "git -C repo --no-pager log -S\"nltest /dclist\" --oneline", &o), mentions);
+        assert_eq!(tags_of("git.exe", "git log -G mimikatz", &o), mentions);
+        assert_eq!(tags_of("findstr.exe", "findstr /s /i \"Invoke-Command psexec\" *.ps1", &o), mentions);
+        assert_eq!(tags_of("rg.exe", "rg -l \"Set-MpPreference\"", &o), mentions);
+        // Other tags of the pattern stay.
+        assert_eq!(tags_of("grep.exe", "grep -n \"curl -fsS\" build.sh", &o), (vec!["download".to_string()], Severity::Medium));
+        // Plain git, and other git commands that only name the same words, are not searches.
+        assert_eq!(tags_of("git.exe", "git commit -m \"detect arp -a\"", &o).1, Severity::High);
+        // A shell running grep is judged as a shell, quotes do not lower anything.
+        for (process, cmd) in [
+            ("bash.exe", r#"bash -c "grep -rn 'arp -a' src""#),
+            ("powershell.exe", r#"powershell -Command "Select-String -Pattern 'arp -a' -Path *.rs""#),
+            ("curl.exe", r#"curl -s -X POST https://api.example.test/v1 -d '{"cmd":"arp.exe"}'"#),
+        ] {
+            let (tags, sev) = tags_of(process, cmd, &o);
+            assert!(tags.contains(&"network-scan".to_string()) && !tags.contains(&MENTIONS.to_string()), "{cmd}: {tags:?}");
+            assert_eq!(sev, Severity::High, "{cmd}");
+        }
+        // Real scans from an agent.
+        for (process, cmd) in [("arp.exe", "arp -a"), ("powershell.exe", "powershell -Command \"Test-NetConnection 10.0.0.1 -Port 3389\"")] {
+            assert_eq!(tags_of(process, cmd, &o).1, Severity::High, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn encoded_script_never_reaches_the_report() {
+        // A short payload with '/' and '+' does not look like a key, the flag masks it.
+        for cmd in ["powershell.exe -NoProfile -EncodedCommand ab/c+d==", "cmd /c \"powershell -e \"QQBy/A==\"\""] {
+            let r = redact_cmdline(cmd);
+            assert!(r.contains("***") && !r.contains("/c+d") && !r.contains("QQBy"), "{r}");
+        }
+        assert_eq!(redact_cmdline("grep -e pattern file"), "grep -e pattern file");
+        assert_eq!(redact_cmdline("powershell -Command git log -e x"), "powershell -Command git log -e x");
     }
 
     #[test]

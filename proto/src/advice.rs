@@ -773,7 +773,9 @@ pub static COMMAND_TAGS: &[Advice] = &[
         "encoded-exec",
         "Spuštění zakódovaného nebo staženého kódu",
         "Agent spustil PowerShell se zakódovaným příkazem (`-EncodedCommand`), `Invoke-Expression` nebo stažením a okamžitým spuštěním skriptu. \
-         Obsah příkazu tak není na první pohled vidět, a proto tuto techniku často používá malware.",
+         Obsah příkazu tak není na první pohled vidět, a proto tuto techniku často používá malware. \
+         Zakódovaný příkaz `ao-agent` na stanici dekóduje a jeho obsah ohodnotí (další štítky u záznamu), samotný text nikam neposílá. \
+         Tento štítek dostane, když ho spustil shell nebo jiný proces mezi agentem a PowerShellem, nebo když dekódovat nejde.",
         "Prověřte, co se spustilo (příkaz v záznamu, PowerShell protokol na stanici). Zapněte přes GPO protokolování bloků skriptů PowerShellu \
          (Script Block Logging) a pravidla ASR v Defenderu proti zastřeným skriptům.",
         r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f"#,
@@ -836,6 +838,40 @@ pub static COMMAND_TAGS: &[Advice] = &[
         "Příkaz běžel povýšeně, s plnými právy správce. Mohl tedy měnit systém, služby a politiky celé stanice, ne jen soubory uživatele.",
         "Zjistěte, proč AI nástroj běží jako správce (nález „AI nástroj běží s právy správce“), a spouštějte ho bez povýšení. \
          Uživatelům, kteří správu nepotřebují, odeberte místní práva správce.",
+        "",
+    ),
+    risk(
+        "agent-encoded",
+        "Zakódovaný příkaz přímo od AI agenta",
+        "Proces AI agenta (např. `claude.exe`) sám spustil PowerShell s `-EncodedCommand`. Agenti to dělají běžně, aby předali skript bez problémů s uvozovkami. \
+         `ao-agent` příkaz na stanici dekódoval a obsah ohodnotil stejnými pravidly jako ostatní příkazy; rizikový obsah má vlastní štítky. Text příkazu se neodesílá.",
+        "Samotný štítek nic napravit nevyžaduje. Rozhodují další štítky u záznamu. \
+         Chcete-li vidět i obsah, zapněte přes GPO protokolování bloků skriptů PowerShellu (Script Block Logging) a čtěte ho na stanici.",
+        "",
+    ),
+    risk(
+        "mentions",
+        "Hledání textu s rizikovým výrazem",
+        "Nástroj na hledání textu (`grep`, `rg`, `findstr`, `git grep`, `git log -S`) hledal výraz, který zní jako rizikový příkaz (např. `arp -a`, `Get-ADComputer`). \
+         Příkaz se nespustil, jen se hledal v souborech nebo historii. Agenti tak běžně procházejí kód.",
+        "Obvykle není co napravit. Shell, který grep jen obaluje (`bash -c \"grep …\"`), se hodnotí jako běžný příkaz, protože v něm může být i něco jiného.",
+        "",
+    ),
+    risk(
+        "in-dangerous-mode",
+        "Pod agentem v režimu bez potvrzování",
+        "Příkaz spustil AI agent, který byl spuštěn s přepínačem vypínajícím potvrzování nebo sandbox (záznam „Agent spuštěn v režimu bez potvrzování“). \
+         Uživatel ho tedy předem neschválil. Štítek se přidává jen k novým záznamům, starší historie ho nemá.",
+        "Postupujte jako u štítku „Agent spuštěn v režimu bez potvrzování“: zakažte tento režim centrálně ve spravovaném nastavení agentů.",
+        "",
+    ),
+    risk(
+        "agent-shell",
+        "Spouštěč příkazů Claude Code",
+        "Claude Code spouští každý příkaz přes vlastní spouštěč: `cmd.exe` nastaví UTF-8 a PowerShell přes `Invoke-Expression` spustí skript předaný v proměnné prostředí. \
+         `ao-agent` tento tvar rozpozná jen přesně, cokoli navíc v příkazu se hodnotí běžnými pravidly. Hodnotu proměnné nečte. \
+         Skutečný příkaz je samostatný proces s vlastním záznamem. Cmdlety PowerShellu běžící uvnitř spouštěče (např. `Get-ADComputer`) samostatný proces nemají, a proto vidět nejsou.",
+        "Není co napravit. Rizikové jsou až příkazy pod spouštěčem, ty mají vlastní štítky.",
         "",
     ),
     risk(

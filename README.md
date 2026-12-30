@@ -59,7 +59,21 @@ Zjišťuje, **jaké AI nástroje se ve firmě používají, kým, jak často a s
 - **DNS přes HTTPS zapnuté v prohlížeči** politikou: data o webových AI pak mohou chybět.
 - **Spuštění agenta s nebezpečným přepínačem** (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`…).
 - **Práva správce:** AI nástroj běžící povýšeně (příkazy takového agenta mají štítek *elevated*), vypnuté UAC (`EnableLUA=0`), povýšení bez dotazu (`ConsentPromptBehaviorAdmin=0`), přihlášený správce domény (Domain, Schema nebo Enterprise Admins v tokenu relace, i odpojené; na řadiči domény se nehlásí). Že je uživatel správce, agent jen hlásí, nález a jeho závažnost určuje server.
-- **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované příkazy PowerShellu, stahování.
+- **Příkazy agentů:** skenování sítě, průzkum AD (`nltest`, `Get-ADComputer`…), vzdálené spouštění (`psexec`, `Enter-PSSession`), přístup k heslům, vypínání ochrany, kódované příkazy PowerShellu (dekódované a ohodnocené podle obsahu), stahování. Podrobnosti níže.
+
+#### Štítky příkazů, které hodnocení zpřesňují
+
+| Štítek | Kdy ho agent dá | Závažnost |
+|---|---|---|
+| *agent-shell* | `cmd.exe` nebo `powershell.exe` pod Claude Code, jehož příkaz má **přesně** tvar spouštěče Claude Code (`$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; … Invoke-Expression -Command $__claudeCodeScript`, případně s `chcp 65001` a výstupem do souboru úlohy). Cokoli navíc v příkazu se hodnotí běžnými pravidly. Hodnotu proměnné agent nečte | informativní |
+| *agent-encoded* | PowerShell s `-EncodedCommand` (`-enc`, `-ec`, `-e`), který spustil přímo proces AI agenta. Agent příkaz dekóduje na stanici a obsah ohodnotí stejnými pravidly, štítky obsahu přidá k záznamu | střední, nebo podle obsahu |
+| *encoded-exec* | totéž, ale mezi agentem a PowerShellem je jiný proces (shell), nebo příkaz nejde dekódovat; dál i `Invoke-Expression` a stažení s okamžitým spuštěním | vysoká |
+| *mentions* | nástroj na hledání textu (`grep`, `findstr`, `git grep`, `git log -S/-G/--grep`; `rg` se jako pomocný proces agentů nezaznamenává vůbec) hledá výraz, který zní jako rizikový příkaz. Nahradí štítky *network-scan, ad-recon, remote-exec, credentials, security-tamper, encoded-exec*. Shell s grepem uvnitř (`bash -c "grep …"`) se hodnotí normálně a uvozovky samy nic nesnižují | nízká |
+| *in-dangerous-mode* | příkaz, nad nímž je AI agent spuštěný s nebezpečným přepínačem (`--dangerously-skip-permissions`…). Ostatní štítky i *elevated* zůstávají. Jen u nových záznamů | beze změny |
+
+Dekódovaný text zakódovaného příkazu agent nikam neposílá, neloguje ani neukládá. V zachyceném příkazovém řádku zůstává místo něj `***`.
+
+Omezení: agent vidí procesy, ne příkazy uvnitř jednoho procesu. Cmdlety PowerShellu (např. `Get-ADComputer`, `Test-NetConnection`) spuštěné ve spouštěči Claude Code nebo v jiném už běžícím PowerShellu nemají vlastní proces, a proto vidět nejsou. Vidět je jen příkazový řádek PowerShellu, se kterým se spustil.
 
 U editorů (VS Code, Cursor) se ukládají jen rizikové příkazy, protože jejich terminál používá i sám uživatel. U samostatných agentů (Claude Code, Codex…) se ukládají všechny příkazy spuštěné přes shell agenta. Pomocné procesy aplikací (runtime, MCP servery, kontroly verzí) se ukládají jen tehdy, když jsou rizikové.
 
