@@ -49,8 +49,8 @@ async fn receive(st: &crate::Shared, input: &'static str) {
     let mut headers = HeaderMap::new();
     headers.insert("Authorization","Bearer test-token-1234567890".parse().unwrap());
     let res = crate::ingest(State(st.clone()),ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-        axum::Extension(false),headers,axum::body::Bytes::from_static(input.as_bytes())).await;
-    assert_eq!(res.status(),StatusCode::OK);
+        axum::Extension(false),headers,Ok(axum::body::Bytes::from_static(input.as_bytes()))).await;
+    assert_eq!(res,StatusCode::OK);
 }
 
 async fn queued(st: &crate::Shared) -> i64 {

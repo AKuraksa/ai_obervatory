@@ -126,8 +126,19 @@ fn env(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
 }
 
-fn ack(status: StatusCode, ok: bool, message: &str) -> Response {
-    (status, Json(Ack { ok, message: message.into() })).into_response()
+/// Every answer on `/api/v1/report` passes through here, also axum's own
+/// rejections (body too large, unsupported method): the station learns only
+/// `{"ok":true}` or `{"ok":false}` and the HTTP status. Reasons stay in the
+/// server log (WP-35).
+async fn bare_ack(response: Response) -> Response {
+    let status = response.status();
+    (status, Json(Ack { ok: status.is_success(), message: String::new() })).into_response()
+}
+
+/// Logs why a report was refused, without the token or the station key.
+fn refuse(status: StatusCode, ip: std::net::IpAddr, reason: &str) -> StatusCode {
+    eprintln!("report odmítnut ({ip}, {}): {reason}", status.as_u16());
+    status
 }
 
 fn valid_hostname(h: &str) -> bool {
@@ -135,11 +146,17 @@ fn valid_hostname(h: &str) -> bool {
 }
 
 async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    axum::Extension(https): axum::Extension<bool>, headers: HeaderMap, body: Bytes) -> Response {
+    axum::Extension(https): axum::Extension<bool>, headers: HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>) -> StatusCode {
+    let peer = addr.ip();
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     if auth.strip_prefix("Bearer ") != Some(st.token.as_str()) {
-        return ack(StatusCode::UNAUTHORIZED, false, "neplatný token");
+        return refuse(StatusCode::UNAUTHORIZED, peer, "neplatný token");
     }
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return refuse(e.status(), peer, &format!("tělo nelze přečíst: {}", e.body_text())),
+    };
     let mut keys = headers.get_all(proto::station::HEADER).iter();
     let key = match (keys.next(), keys.next()) {
         (None, _) => proto::station::presented(None),
@@ -148,11 +165,12 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     };
     let report: Report = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return ack(StatusCode::BAD_REQUEST, false, &format!("neplatný JSON: {e}")),
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, peer, &format!("neplatný JSON: {e}")),
     };
     if !valid_hostname(&report.hostname) {
-        return ack(StatusCode::BAD_REQUEST, false, "neplatný hostname");
+        return refuse(StatusCode::BAD_REQUEST, peer, "neplatný hostname");
     }
+    let hostname = report.hostname.clone();
     let admin_list_reported = admin::inventory_reported(&report, &body);
     let ip = addr.ip().to_string();
     let mut conn = st.db.clone().lock_owned().await;
@@ -164,30 +182,26 @@ async fn ingest(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketA
     })
     .await;
     match res {
-        Ok(Ok((_, db::Outcome::Malformed))) => ack(StatusCode::BAD_REQUEST, false, "neplatný formát klíče stanice"),
-        Ok(Ok((_, db::Outcome::Required))) => ack(StatusCode::FORBIDDEN, false, "chybí povinný klíč stanice"),
-        Ok(Ok((_, db::Outcome::Refused))) =>
-            (StatusCode::FORBIDDEN, Json(serde_json::json!({"ok":false,"error":"station key mismatch"}))).into_response(),
+        Ok(Ok((_, db::Outcome::Malformed))) =>
+            refuse(StatusCode::BAD_REQUEST, peer, &format!("{hostname}: neplatný formát klíče stanice")),
+        Ok(Ok((_, db::Outcome::Required))) =>
+            refuse(StatusCode::FORBIDDEN, peer, &format!("{hostname}: chybí povinný klíč stanice")),
+        Ok(Ok((_, db::Outcome::Refused))) => refuse(StatusCode::FORBIDDEN, peer,
+            &format!("{hostname}: klíč stanice nesouhlasí s vazbou (zrušit vazbu lze v detailu stanice)")),
         Ok(Ok((r, db::Outcome::Accepted(true)))) => {
             println!(
                 "report {} ({}): {} nástrojů, {} nálezů, {} událostí",
-                r.hostname, addr.ip(), r.installs.len(), r.findings.len(), r.activity.len()
+                r.hostname, peer, r.installs.len(), r.findings.len(), r.activity.len()
             );
-            ack(StatusCode::OK, true, "přijato")
+            StatusCode::OK
         }
         Ok(Ok((r, db::Outcome::Accepted(false)))) => {
             // The agent resent a batch whose first delivery arrived; confirm it so the agent drops it.
-            println!("report {} ({}): opakovaná dávka {}, události už jsou uložené", r.hostname, addr.ip(), r.report_id);
-            ack(StatusCode::OK, true, "přijato, dávka už byla uložena")
+            println!("report {} ({}): opakovaná dávka {}, události už jsou uložené", r.hostname, peer, r.report_id);
+            StatusCode::OK
         }
-        Ok(Err(e)) => {
-            eprintln!("ingest {}: {e}", addr.ip());
-            ack(StatusCode::INTERNAL_SERVER_ERROR, false, "chyba databáze")
-        }
-        Err(e) => {
-            eprintln!("ingest task: {e}");
-            ack(StatusCode::INTERNAL_SERVER_ERROR, false, "interní chyba")
-        }
+        Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, peer, &format!("{hostname}: chyba databáze: {e}")),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, peer, &format!("{hostname}: interní chyba: {e}")),
     }
 }
 
@@ -615,7 +629,8 @@ async fn shutdown() {
 
 fn routes(state: Shared, https: bool, admin: bool) -> Router {
     let api = Router::new()
-        .route("/api/v1/report", post(ingest))
+        // `layer`, not `route_layer`: it also covers the 405 answer for other methods.
+        .route("/api/v1/report", post(ingest).layer(middleware::map_response(bare_ack)))
         .route("/health", get(health))
         .layer(axum::Extension(https));
     let app = if admin { api.merge(dashboard(state.clone())) } else { api };
@@ -1630,9 +1645,9 @@ mod downloads {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, format!("Bearer {}", st.token).parse().unwrap());
         let request = ingest(State(st.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()), axum::Extension(false), headers,
-            Bytes::from_static(br#"{"hostname":"LAB01"}"#));
+            Ok(Bytes::from_static(br#"{"hostname":"LAB01"}"#)));
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response, StatusCode::OK);
         finish.send(()).unwrap();
         assert_eq!(task.await.unwrap().status(), StatusCode::OK);
         assert!(db::host_exists(&*st.reader.lock().await, "LAB01"));

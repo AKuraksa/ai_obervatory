@@ -424,6 +424,8 @@ pub const BROWSERS: &[(&str, &str)] = &[
 #[serde(default)]
 pub struct Ack {
     pub ok: bool,
+    /// Sent only by servers before WP-35; a current server answers just `{"ok":...}`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
 
@@ -576,6 +578,18 @@ mod tests {
         // A report from before WP-25 is a regular report with unknown interval and boot time.
         let r: Report = serde_json::from_str(old).unwrap();
         assert_eq!((r.state.as_str(), r.interval_s, r.boot_time), (state::REGULAR, 0, 0));
+    }
+
+    #[test]
+    fn ack_is_bare_and_still_reads_an_older_server() {
+        for ok in [true, false] {
+            let wire = serde_json::to_string(&Ack { ok, message: String::new() }).unwrap();
+            assert_eq!(wire, format!(r#"{{"ok":{ok}}}"#));
+        }
+        // An older server adds a message; it still loads, nothing else is needed.
+        let old: Ack = serde_json::from_str(r#"{"ok":false,"message":"neplatný token"}"#).unwrap();
+        assert!(!old.ok && old.message == "neplatný token");
+        assert!(serde_json::from_str::<Ack>(r#"{"ok":true}"#).unwrap().ok);
     }
 
     #[test]

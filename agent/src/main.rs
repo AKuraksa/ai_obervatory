@@ -182,16 +182,31 @@ fn send_within(cfg: &Config, report: &Report, connect: Duration, total: Duration
     let mut req = client.agent.post(&url).set("Authorization", &format!("Bearer {}", cfg.token));
     // Without a key (older install, or `send` run without admin rights) the server sees an agent "bez klíče".
     // The key goes only to ServerUrl from the registry, never to a server named by --server or AO_SERVER.
-    if let Some(k) = station_key_for(cfg) {
+    let keyed = station_key_for(cfg);
+    if let Some(k) = keyed {
         req = req.set(proto::station::HEADER, k.wire());
     }
     match req.send_json(report) {
         Ok(_) => Ok(()),
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = net::scrub(&resp.into_string().unwrap_or_default(), cfg);
-            Err(format!("server vrátil {code}: {}", body.chars().take(200).collect::<String>()))
-        }
+        // The body is never read: a current server sends only {"ok":false},
+        // an older one a text that does not belong in the log or status.
+        Err(ureq::Error::Status(code, _)) => Err(format!("server vrátil {code}: {}", refusal(code, keyed.is_some()))),
         Err(e) => Err(net::scrub(&client.explain(&url, &e), cfg)),
+    }
+}
+
+/// Why the server refused a report, from the HTTP status alone (WP-35).
+fn refusal(status: u16, sent_key: bool) -> &'static str {
+    match status {
+        401 => "neplatný token (zkontrolujte Token v nastavení agenta a AO_TOKEN na serveru)",
+        403 if sent_key => "server odmítl klíč stanice – je potřeba zrušit vazbu stanice na nástěnce (detail stanice, Zrušit vazbu)",
+        403 => "server odmítl hlášení bez klíče stanice – spusťte agenta jako službu (klíč je v HKLM), \
+                nebo zrušte vazbu stanice na nástěnce",
+        400 => "hlášení odmítnuto jako chybné (neplatný formát hlášení, názvu stanice nebo klíče stanice)",
+        413 => "hlášení je příliš velké",
+        429 | 503 => "server přetížen, hlášení se zopakuje později",
+        500..=599 => "chyba na serveru, podrobnosti jsou v logu serveru",
+        _ => "neočekávaná odpověď serveru",
     }
 }
 
@@ -1969,9 +1984,11 @@ mod loop_tests {
         stop.store(true, Ordering::SeqCst);
         runner.join().unwrap();
         let raw = std::fs::read_to_string(&status_path).unwrap();
-        assert!(raw.contains("server vrátil 403"), "{raw}");
+        assert!(raw.contains("server vrátil 403: server odmítl klíč stanice"), "{raw}");
         let log = log::CAPTURED.lock().unwrap().clone();
-        assert!(log.contains("server vrátil 403"), "loop did not log the failure");
+        assert!(log.contains("server vrátil 403: server odmítl klíč stanice"), "loop did not log the failure");
+        // The echoed body is not read at all.
+        assert!(!raw.contains("refused") && !log.contains("refused:"), "response body stored");
         let spooled = std::fs::read_to_string(&path).unwrap_or_default();
         for (what, text) in [("status.json", &raw), ("log", &log), ("spool", &spooled)] {
             assert!(!text.contains(key.wire()), "station key in {what}");
@@ -1986,6 +2003,50 @@ mod loop_tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(warnings, vec!["nešifrované spojení"]);
         assert!(text.contains("šifrování:     NEŠIFROVANÉ SPOJENÍ"), "{text}");
+    }
+
+    /// Answers one request with `status` and the body of a server before WP-35.
+    fn old_server(status: u16, body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = net::tests::read_request(&mut s);
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        port
+    }
+
+    #[test]
+    fn refusal_reason_comes_from_the_status_code() {
+        let key = stationkey::StationKey::from_bytes([0x42; 32]);
+        let old = r#"{"ok":false,"message":"TEXT ZE SERVERU","error":"station key mismatch"}"#;
+        let cases = [
+            (401, true, "neplatný token"),
+            (403, true, "server odmítl klíč stanice – je potřeba zrušit vazbu"),
+            (403, false, "server odmítl hlášení bez klíče stanice"),
+            (400, true, "hlášení odmítnuto jako chybné"),
+            (413, true, "hlášení je příliš velké"),
+            (429, true, "server přetížen"),
+            (503, true, "server přetížen"),
+            (500, true, "chyba na serveru"),
+            (418, true, "neočekávaná odpověď serveru"),
+        ];
+        for (code, with_key, reason) in cases {
+            for body in [old, r#"{"ok":false}"#, ""] {
+                let mut cfg = keyed(old_server(code, body), &key);
+                if !with_key { cfg.station_key = None; }
+                let e = send(&cfg, &Report::default()).unwrap_err();
+                assert!(e.starts_with(&format!("server vrátil {code}: {reason}")), "{code} {with_key}: {e}");
+                assert_eq!(e, format!("server vrátil {code}: {}", refusal(code, with_key)));
+                assert!(!e.contains("TEXT ZE SERVERU") && !e.contains("mismatch"), "{e}");
+            }
+        }
+        // An older server's acknowledgement with a message still counts as delivered.
+        for body in [r#"{"ok":true,"message":"přijato"}"#, r#"{"ok":true}"#] {
+            send(&keyed(old_server(200, body), &key), &Report::default()).unwrap();
+        }
     }
 
     #[test]
