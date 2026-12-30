@@ -794,6 +794,7 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
                 if !skipped {
                     health.server = cfg.server;
                     health.collector = status::collector();
+                    health.web_traffic = status::web_traffic();
                     health.pending_events = state.unsent.as_ref().map_or(0, |u| u.activity.len());
                     health.watched = watched.load(Ordering::Relaxed);
                     let _ = status::save(&status_path, &health);
@@ -892,6 +893,7 @@ pub fn agent_loop(stop: &AtomicBool, opts: LoopOpts) {
     state.persist(&opts.spool);
     health.pid = 0;
     health.collector = status::collector();
+    health.web_traffic = status::web_traffic();
     health.watched = watched.load(Ordering::Relaxed);
     let _ = status::save(&status_path, &health);
 }
@@ -989,6 +991,7 @@ fn print_status() -> i32 {
             let running = if h.pid != 0 { format!("běží (PID {})", h.pid) } else { "zastaven".into() };
             println!("  běh agenta:    {running}, verze {}, spuštěn {}", h.version, status::age(h.started_at, now));
             println!("  procesy:       {}", status::collector_name(h.collector));
+            println!("  provoz s AI:   {}", status::web_traffic_name(h.web_traffic));
             println!("  poslední pokus: {}", status::age(h.last_attempt, now));
             println!("  poslední OK:   {}", status::age(h.last_ok, now));
             for l in state_lines(&h, now) {
@@ -1012,6 +1015,9 @@ fn print_status() -> i32 {
             }
             if h.collector == status::COLLECTOR_SNAPSHOT && h.pid != 0 {
                 problems.push("ETW nedostupné, krátké příkazy agentů mohou chybět");
+            }
+            if matches!(h.web_traffic, status::WEB_NO_DNS | status::WEB_NO_NET) && h.pid != 0 {
+                problems.push("provoz prohlížečů s webovými AI se neměří");
             }
         }
         None => println!("  běh agenta:    zatím žádný záznam (služba ještě neodeslala hlášení)"),

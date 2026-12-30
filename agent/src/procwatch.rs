@@ -195,13 +195,18 @@ impl Watcher {
         // Addresses come from DNS answers, so without DNS events there is nothing to match.
         let net = if dns.is_some() {
             match etw::start_net() {
-                Ok(n) => Some(n),
+                Ok(n) => {
+                    crate::status::set_web_traffic(crate::status::WEB_ON);
+                    Some(n)
+                }
                 Err(e) => {
+                    crate::status::set_web_traffic(crate::status::WEB_NO_NET);
                     crate::log!("síťové události ETW nedostupné ({e}), provoz prohlížečů s AI neměřím, weby AI jen z DNS");
                     None
                 }
             }
         } else {
+            crate::status::set_web_traffic(crate::status::WEB_NO_DNS);
             None
         };
         Watcher {

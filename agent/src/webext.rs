@@ -5,7 +5,8 @@
 //!   catalog extension is read for its version and whether it may read all
 //!   sites (`<all_urls>` or a `*` host in `permissions`, `host_permissions` or
 //!   `content_scripts[].matches`); nothing else of it is kept.
-//! - Firefox: only the add-on ids in `<profile>\extensions.json`.
+//! - Firefox: the add-on ids in `<profile>\extensions.json`; for a catalog
+//!   add-on also its version and granted permissions (`userPermissions`).
 //! - Policies `ExtensionInstallForcelist`, `ExtensionInstallBlocklist` and
 //!   `ExtensionInstallAllowlist` of Chrome, Edge and Brave (a subkey of the
 //!   browser's policy key with values "1", "2", ...; Forcelist entries are
@@ -84,19 +85,28 @@ pub fn parse_manifest(text: &str) -> Manifest {
     Manifest { version, all_sites }
 }
 
-/// Add-on ids in a Firefox `extensions.json`, nothing else.
-pub fn firefox_ids(text: &str) -> Vec<String> {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Addon {
-        id: String,
+/// Catalog add-ons in a Firefox `extensions.json`. Every entry is checked by
+/// its id only; version and granted permissions (`userPermissions`, which
+/// Firefox fills from the manifest's `permissions` and host permissions) are
+/// read only for catalog matches.
+pub fn firefox_catalog(text: &str) -> Vec<(&'static BrowserExtension, String, Manifest)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return vec![] };
+    let Some(addons) = v.get("addons").and_then(|a| a.as_array()) else { return vec![] };
+    let mut out = Vec::new();
+    for a in addons.iter().take(MAX_EXTENSIONS) {
+        let Some(id) = a.get("id").and_then(|x| x.as_str()) else { continue };
+        let Some(ext) = firefox_match(id) else { continue };
+        let version = a.get("version").and_then(|x| x.as_str()).map(|s| s.chars().take(40).collect());
+        let perms = a.get("userPermissions");
+        let strings = |key: &str| -> Vec<String> {
+            perms.and_then(|p| p.get(key)).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        let mut patterns = strings("origins");
+        patterns.extend(strings("permissions"));
+        let all_sites = patterns.into_iter().find(|p| all_sites_pattern(p));
+        out.push((ext, id.to_string(), Manifest { version, all_sites }));
     }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Db {
-        addons: Vec<Addon>,
-    }
-    serde_json::from_str::<Db>(text.trim_start_matches('\u{feff}')).map(|d| d.addons.into_iter().map(|a| a.id).collect()).unwrap_or_default()
+    out
 }
 
 /// Extension install policy of one browser in one scope.
@@ -195,11 +205,9 @@ pub fn firefox_found(profiles: &Path) -> Vec<Found> {
     for (profile, dir) in subdirs(profiles, MAX_PROFILES) {
         let path = dir.join("extensions.json");
         let Some(text) = read_small(&path) else { continue };
-        for id in firefox_ids(&text) {
-            if let Some(ext) = firefox_match(&id) {
-                if !out.iter().any(|f: &Found| f.ext == ext.tool && f.profile == profile) {
-                    out.push(Found { ext: ext.tool, browser: "Firefox", id, profile: profile.clone(), version: None, all_sites: None, path: path.clone() });
-                }
+        for (ext, id, m) in firefox_catalog(&text) {
+            if !out.iter().any(|f: &Found| f.ext == ext.tool && f.profile == profile) {
+                out.push(Found { ext: ext.tool, browser: "Firefox", id, profile: profile.clone(), version: m.version, all_sites: m.all_sites, path: path.clone() });
             }
         }
     }
@@ -246,17 +254,25 @@ pub fn report(found: &[Found], user: Option<&str>, lists: &dyn Fn(&'static str) 
             let mut finding = Finding {
                 tool: f.ext.into(),
                 user: user.map(str::to_string),
-                severity: Severity::Medium,
+                // Like local admin rights: the extension reads mail and intranet pages.
+                severity: Severity::High,
                 code: "browser.ai-extension-all-sites".into(),
-                title: format!("AI rozšíření {name} čte všechny stránky v {}", f.browser),
+                title: format!("AI rozšíření {name} čte všechny stránky {}", if f.browser == "Firefox" { "ve Firefoxu".to_string() } else { format!("v {}", f.browser) }),
                 detail: format!("{name}{version}, profil {}, oprávnění {pattern}", f.profile),
                 source: f.path.display().to_string(),
                 ..Default::default()
             };
-            if let Some(b) = &blocked {
+            // Forced by IT means approved (owner's decision 2026-12-30); blocked
+            // means the browser disables it. Either way only information.
+            let mitigated = if forced {
+                Some(format!("vynuceno politikou {}\\ExtensionInstallForcelist (schváleno IT)", policy.source))
+            } else {
+                blocked.as_ref().map(|b| format!("{}\\ExtensionInstallBlocklist: {b}", policy.source))
+            };
+            if let Some(m) = mitigated {
                 finding.raw_severity = Some(finding.severity);
                 finding.severity = Severity::Info;
-                finding.mitigated_by = format!("{}\\ExtensionInstallBlocklist: {b}", policy.source);
+                finding.mitigated_by = m;
             }
             findings.push(finding);
         }
@@ -324,10 +340,20 @@ mod tests {
     }
 
     #[test]
-    fn firefox_db_gives_ids_only() {
-        let ids = firefox_ids(r#"{"schemaVersion":36,"addons":[{"id":"firefox-extension@deepl.com","version":"1.2","path":"C:\\x"},{"id":"other@example.org"},{"version":"9"}]}"#);
-        assert_eq!(ids, vec!["firefox-extension@deepl.com", "other@example.org", ""]);
-        assert!(firefox_ids("{").is_empty());
+    fn firefox_db_gives_catalog_addons_with_their_permissions() {
+        let db = r#"{"schemaVersion":36,"addons":[
+            {"id":"firefox-extension@deepl.com","version":"1.2","path":"C:\\x","userPermissions":{"permissions":["storage"],"origins":["<all_urls>"]}},
+            {"id":"languagetool-webextension@languagetool.org","version":"8","userPermissions":{"permissions":["<all_urls>"],"origins":[]}},
+            {"id":"87677a2c52b84ad3a151a4a72f5bd3c4@jetpack","userPermissions":{"origins":["https://*.grammarly.com/*"]}},
+            {"id":"other@example.org","userPermissions":{"origins":["<all_urls>"]}},{"version":"9"}]}"#;
+        let got: Vec<(&str, Option<String>, Option<String>)> = firefox_catalog(db).into_iter().map(|(e, _, m)| (e.tool, m.version, m.all_sites)).collect();
+        assert_eq!(got, vec![
+            ("bext-deepl", Some("1.2".into()), Some("<all_urls>".into())),
+            ("bext-languagetool", Some("8".into()), Some("<all_urls>".into())),
+            ("bext-grammarly", None, None),
+        ]);
+        assert!(firefox_catalog("{").is_empty());
+        assert!(firefox_catalog(r#"{"addons":{}}"#).is_empty());
         assert_eq!(firefox_match("FIREFOX-EXTENSION@DEEPL.COM").map(|e| e.tool), Some("bext-deepl"));
         assert!(firefox_match("other@example.org").is_none());
     }
@@ -372,7 +398,7 @@ mod tests {
             r#"{"addons":[{"id":"languagetool-webextension@languagetool.org"},{"id":"ublock0@raymondhill.net"},{"id":"languagetool-webextension@languagetool.org"}]}"#).unwrap();
         let found = firefox_found(&ff);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].ext, found[0].version.as_deref()), ("bext-languagetool", None));
+        assert_eq!((found[0].ext, found[0].version.as_deref(), found[0].all_sites.as_deref()), ("bext-languagetool", None, None));
         assert!(chromium_found("Chrome", &ff.join("missing")).is_empty());
     }
 
@@ -381,28 +407,32 @@ mod tests {
     }
 
     #[test]
-    fn all_sites_access_is_a_finding_unless_blocked() {
+    fn all_sites_access_is_high_unless_blocked_or_forced() {
         let none = |_: &'static str| Lists::default();
         let (i, f) = report(&[found("Edge", "Default", Some("<all_urls>")), found("Edge", "Profile 1", None), found("Firefox", "x", None)], Some("FIRMA\\jan"), &none);
         assert_eq!(i.len(), 2, "one install per browser");
         assert_eq!((i[0].name.as_str(), i[0].category.as_str()), ("Grammarly (rozšíření Edge)", "browser-extension"));
         assert!(i[0].source.contains("profil Default") && i[0].source.contains("profil Profile 1"));
         assert_eq!(f.len(), 1);
-        assert_eq!((f[0].code.as_str(), f[0].severity, f[0].user.as_deref()), ("browser.ai-extension-all-sites", Severity::Medium, Some("FIRMA\\jan")));
+        assert_eq!((f[0].code.as_str(), f[0].severity, f[0].user.as_deref()), ("browser.ai-extension-all-sites", Severity::High, Some("FIRMA\\jan")));
         assert_eq!(f[0].detail, "Grammarly 14.1, profil Default, oprávnění <all_urls>");
 
         let block_all = |_: &'static str| Lists { block: ["*".to_string()].into(), source: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge".into(), ..Default::default() };
         let (_, f) = report(&[found("Edge", "Default", Some("<all_urls>"))], None, &block_all);
-        assert_eq!((f[0].severity, f[0].raw_severity), (Severity::Info, Some(Severity::Medium)));
+        assert_eq!((f[0].severity, f[0].raw_severity), (Severity::Info, Some(Severity::High)));
         assert_eq!(f[0].mitigated_by, "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\ExtensionInstallBlocklist: *");
 
-        // Allowed or forced despite "*": not blocked.
+        // Allowed despite "*": not blocked, a risk. Forced by IT: approved, information only.
         let allowed = |_: &'static str| Lists { block: ["*".to_string()].into(), allow: [GRAMMARLY_EDGE.to_string()].into(), ..Default::default() };
-        assert_eq!(report(&[found("Edge", "Default", Some("<all_urls>"))], None, &allowed).1[0].severity, Severity::Medium);
+        assert_eq!(report(&[found("Edge", "Default", Some("<all_urls>"))], None, &allowed).1[0].severity, Severity::High);
         let forced = |_: &'static str| Lists { block: ["*".to_string()].into(), force: [GRAMMARLY_EDGE.to_string()].into(), source: "HKLM\\K".into(), ..Default::default() };
         let (i, f) = report(&[found("Edge", "Default", Some("<all_urls>"))], None, &forced);
-        assert_eq!(f[0].severity, Severity::Medium);
+        assert_eq!((f[0].severity, f[0].raw_severity), (Severity::Info, Some(Severity::High)));
+        assert_eq!(f[0].mitigated_by, "vynuceno politikou HKLM\\K\\ExtensionInstallForcelist (schváleno IT)");
         assert!(i[0].source.contains("vynuceno politikou HKLM\\K\\ExtensionInstallForcelist"));
+        // Firefox: the permission comes from extensions.json, no Chromium policy applies.
+        let (_, f) = report(&[found("Firefox", "abc.default", Some("<all_urls>"))], None, &forced);
+        assert_eq!((f[0].severity, f[0].title.as_str()), (Severity::High, "AI rozšíření Grammarly čte všechny stránky ve Firefoxu"));
     }
 
     #[test]

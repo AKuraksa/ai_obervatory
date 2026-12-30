@@ -24,9 +24,37 @@ pub fn collector_name(v: u8) -> &'static str {
     }
 }
 
+/// Whether browser traffic with AI services is measured (WP-31).
+pub static WEB_TRAFFIC: AtomicU8 = AtomicU8::new(0);
+pub const WEB_ON: u8 = 1;
+/// DNS-Client ETW did not start, so no address can be attributed.
+pub const WEB_NO_DNS: u8 = 2;
+/// The kernel network session did not start (e.g. all system logger
+/// sessions taken, at most 8, some by security software).
+pub const WEB_NO_NET: u8 = 3;
+
+pub fn web_traffic_name(v: u8) -> &'static str {
+    match v {
+        WEB_ON => "měří se (síťové ETW jádra)",
+        WEB_NO_DNS => "neměří se, události DNS klienta (ETW) nejsou k dispozici; weby AI jen z DNS cache",
+        WEB_NO_NET => "neměří se, síťovou relaci ETW nešlo spustit (obsazené relace?); weby AI jen z DNS",
+        _ => "zatím nespuštěno (starší verze agenta měření nemá)",
+    }
+}
+
+pub fn set_web_traffic(v: u8) {
+    WEB_TRAFFIC.store(v, Ordering::Relaxed);
+}
+
+pub fn web_traffic() -> u8 {
+    WEB_TRAFFIC.load(Ordering::Relaxed)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(default)]
 pub struct AgentStatus {
+    /// `WEB_*`; 0 in files written by older versions.
+    pub web_traffic: u8,
     pub version: String,
     pub pid: u32,
     pub started_at: i64,
@@ -163,5 +191,15 @@ mod tests {
             assert_ne!(state_label(s), "neznámý stav", "{s:?}");
         }
         assert_eq!(state_label("later-version"), "neznámý stav");
+    }
+
+    #[test]
+    fn web_traffic_states_have_names() {
+        for v in [WEB_ON, WEB_NO_DNS, WEB_NO_NET] {
+            assert!(!web_traffic_name(v).starts_with("zatím"), "{v}");
+        }
+        assert!(web_traffic_name(0).starts_with("zatím"));
+        let old: AgentStatus = serde_json::from_str(r#"{"version":"old"}"#).unwrap();
+        assert_eq!(old.web_traffic, 0);
     }
 }
