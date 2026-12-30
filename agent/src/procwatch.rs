@@ -15,7 +15,7 @@ use proto::{Activity, Severity, Usage};
 use crate::admin::ELEVATED_TAG;
 use crate::catalog::{self, classify_process, needs_details, Watch};
 use crate::dns::Source;
-use crate::rules::{dangerous_flags, redact_cmdline, tag_command};
+use crate::rules::{dangerous_flags, redact_cmdline, tag_spawned, Origin, IN_DANGEROUS_MODE};
 use crate::{etw, win};
 
 const MAX_CMDLINE: usize = 600;
@@ -128,6 +128,8 @@ struct Node {
     /// Full administrator token; probed once for AI tool processes in a user
     /// session, None for others and when the process could not be opened.
     elevated: Option<bool>,
+    /// An AI tool started with a dangerous flag (`rules::dangerous_flags`).
+    dangerous: bool,
 }
 
 struct Fresh {
@@ -293,7 +295,7 @@ impl Watcher {
                 let path = Some(s.image.as_str()).filter(|p| p.contains('\\'));
                 let (tool, cmd) = Self::classify(&name, path, s.pid, s.cmdline.as_deref());
                 let elevated = self.probe(s.pid, tool, Some(s.session));
-                self.tree.insert(s.pid, Node { ppid: s.ppid, name, session: Some(s.session), tool, last_alive: tick_start, elevated });
+                self.tree.insert(s.pid, Node { ppid: s.ppid, name, session: Some(s.session), tool, last_alive: tick_start, elevated, dangerous: false });
                 fresh.push(Fresh { pid: s.pid, cmdline: cmd });
             }
         }
@@ -307,7 +309,7 @@ impl Watcher {
                     let (tool, cmd) = Self::classify(&p.name, None, p.pid, None);
                     let session = win::process_session(p.pid);
                     let elevated = self.probe(p.pid, tool, session);
-                    self.tree.insert(p.pid, Node { ppid: p.ppid, name: p.name.clone(), session, tool, last_alive: tick_start, elevated });
+                    self.tree.insert(p.pid, Node { ppid: p.ppid, name: p.name.clone(), session, tool, last_alive: tick_start, elevated, dangerous: false });
                     fresh.push(Fresh { pid: p.pid, cmdline: cmd });
                 }
             }
@@ -346,7 +348,9 @@ impl Watcher {
             crate::webuse::with_meter(|m| self.attribute_traffic(cells, m));
         }
 
-        // 3. Attribute new processes.
+        // 3. Attribute new processes. AI tools first, so their children in the
+        // same tick already know whether the tool runs in dangerous mode.
+        self.agents_first(&mut fresh);
         for f in fresh {
             self.inspect(out, f);
         }
@@ -414,6 +418,9 @@ impl Watcher {
         if let Some(tool) = own_tool.filter(|t| catalog::tool(t).is_some_and(|x| x.watch != Watch::No)) {
             let cmd = f.cmdline.clone().or_else(|| win::command_line(f.pid)).unwrap_or_default();
             if let Some(title) = dangerous_flags(&cmd) {
+                if let Some(n) = self.tree.get_mut(&f.pid) {
+                    n.dangerous = true;
+                }
                 let user = self.user_of_session(session);
                 let mut a = Activity {
                     ts: now(),
@@ -458,13 +465,18 @@ impl Watcher {
         if own_tool == Some(agent) {
             return;
         }
+        // The loop stopped at the agent: the process and the agent, nothing between.
+        let parent_is_agent = chain.len() == 2;
         chain.reverse();
         let cmd = f.cmdline.or_else(|| win::command_line(f.pid)).unwrap_or_default();
-        let (mut tags, severity) = tag_command(&name, &cmd);
+        let (mut tags, severity) = tag_spawned(&name, &cmd, &Origin { agent, parent_is_agent });
         if severity < Severity::Medium && (watch == Watch::Risky || (severity == Severity::Info && !via_shell)) {
             return;
         }
         // `cursor` is the AI tool the loop above stopped at.
+        if self.under_dangerous_agent(cursor) {
+            tags.push(IN_DANGEROUS_MODE.into());
+        }
         if self.command_elevated(f.pid, Some(cursor)) {
             tags.push(ELEVATED_TAG.into());
         }
@@ -480,6 +492,27 @@ impl Watcher {
             severity,
             count: 1,
         });
+    }
+
+    /// AI tool processes first, otherwise in the order they came (ETW order is start order).
+    fn agents_first(&self, fresh: &mut [Fresh]) {
+        fresh.sort_by_key(|f| self.tree.get(&f.pid).is_none_or(|n| n.tool.is_none()));
+    }
+
+    /// The AI tool `pid`, or an AI tool above it, was started with a dangerous flag.
+    fn under_dangerous_agent(&self, pid: u32) -> bool {
+        let mut cursor = pid;
+        for _ in 0..16 {
+            let Some(n) = self.tree.get(&cursor) else { break };
+            if n.dangerous {
+                return true;
+            }
+            if n.ppid == 0 || n.ppid == 4 || n.ppid == cursor {
+                break;
+            }
+            cursor = n.ppid;
+        }
+        false
     }
 
     fn emit(&self, out: &mut Collected, a: Activity) {
@@ -499,7 +532,7 @@ mod tests {
     fn watcher(procs: &[(u32, u32, &str, Option<&'static str>)]) -> Watcher {
         let mut tree = HashMap::new();
         for &(pid, ppid, name, tool) in procs {
-            tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now(), elevated: None });
+            tree.insert(pid, Node { ppid, name: name.into(), session: Some(0), tool, last_alive: Instant::now(), elevated: None, dangerous: false });
         }
         Watcher {
             tree,
@@ -663,6 +696,65 @@ mod tests {
         assert_eq!((git.len(), git[0].severity), (1, Severity::Info));
         // Risky commands are kept even without a shell in between.
         assert_eq!(record(&mut w, 25, "nmap -sn 10.0.0.0/24")[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn claude_code_launcher_encoded_commands_and_dangerous_mode() {
+        // No pid 4: the walk up the tree stops at the System process.
+        let mut w = watcher(&[
+            (21, 0, "code.exe", Some("vscode")),
+            (22, 21, "claude.exe", Some("ext-claude-code")),
+            (23, 22, "cmd.exe", None),
+            (24, 23, "powershell.exe", None),
+            (25, 24, "arp.exe", None),
+            (26, 22, "powershell.exe", None),
+            (27, 23, "powershell.exe", None),
+            (10, 0, "claude.exe", Some("claude-code")),
+            (11, 10, "node.exe", None),
+            (12, 11, "claude.exe", Some("claude-code")),
+            (13, 12, "bash.exe", None),
+            (14, 13, "nmap.exe", None),
+            (15, 13, "git.exe", None),
+        ]);
+        let script = "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT = $null; Invoke-Expression -Command $__claudeCodeScript";
+        let ps = format!(r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{script}""#);
+        let cmd = format!(r#"C:\WINDOWS\System32\cmd.exe /q /d /s /c ""C:\WINDOWS\System32\chcp.com" 65001 >nul & {ps} > "C:\Users\uzivatel\AppData\Local\Temp\claude\t\tasks\a1.output" 2>&1""#);
+        // The launcher's cmd.exe is plumbing of the agent; its PowerShell is kept as info.
+        assert!(record(&mut w, 23, &cmd).is_empty());
+        let launcher = record(&mut w, 24, &ps);
+        assert_eq!((launcher[0].tags.clone(), launcher[0].severity), (vec!["agent-shell".to_string()], Severity::Info));
+        // The real command below the launcher is judged on its own.
+        assert_eq!(record(&mut w, 25, "arp -a")[0].tags, vec!["network-scan".to_string()]);
+
+        // -EncodedCommand straight from claude.exe vs. through the launcher's cmd.exe.
+        // "Get-Date" in UTF-16LE base64.
+        let enc = "powershell.exe -NoProfile -EncodedCommand RwBlAHQALQBEAGEAdABlAA==";
+        let direct = record(&mut w, 26, enc);
+        assert_eq!((direct[0].tags.clone(), direct[0].severity), (vec!["shell".to_string(), "agent-encoded".to_string()], Severity::Medium));
+        assert!(direct[0].cmdline.ends_with("-EncodedCommand ***"), "{}", direct[0].cmdline);
+        let nested = record(&mut w, 27, enc);
+        assert_eq!(nested[0].severity, Severity::High);
+        assert!(nested[0].tags.contains(&"encoded-exec".to_string()));
+
+        // Nothing is in dangerous mode yet.
+        assert!(!record(&mut w, 14, "nmap -sn 10.0.0.0/24")[0].tags.contains(&"in-dangerous-mode".to_string()));
+        // The outer agent starts with a dangerous flag: commands of the agent it runs inherit it.
+        assert_eq!(record(&mut w, 10, "claude --dangerously-skip-permissions")[0].tags, vec!["dangerous-mode".to_string()]);
+        let scan = record(&mut w, 14, "nmap -sn 10.0.0.0/24");
+        assert_eq!(scan[0].tags, vec!["network-scan".to_string(), "in-dangerous-mode".to_string()]);
+        assert_eq!(scan[0].severity, Severity::High);
+        let git = record(&mut w, 15, "git status");
+        assert_eq!((git[0].tags.clone(), git[0].severity), (vec!["in-dangerous-mode".to_string()], Severity::Info));
+        // The VS Code agent is not in dangerous mode.
+        assert!(!record(&mut w, 25, "arp -a")[0].tags.contains(&"in-dangerous-mode".to_string()));
+    }
+
+    #[test]
+    fn agents_are_inspected_before_their_children_in_one_tick() {
+        let mut fresh = vec![Fresh { pid: 2, cmdline: None }, Fresh { pid: 1, cmdline: None }, Fresh { pid: 3, cmdline: None }];
+        let w = watcher(&[(1, 0, "claude.exe", Some("claude-code")), (2, 1, "bash.exe", None), (3, 2, "nmap.exe", None)]);
+        w.agents_first(&mut fresh);
+        assert_eq!(fresh.iter().map(|f| f.pid).collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 
     #[test]
