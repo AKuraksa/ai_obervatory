@@ -114,6 +114,11 @@ pub struct Report {
     /// When Windows started, Unix seconds UTC (agent clock, about ±1 s).
     /// 0 when unknown and from older agents.
     pub boot_time: i64,
+    /// SHA-256 of the `ao-agent.exe` file the agent runs from, 64 lowercase hex
+    /// digits as in `SHA256SUMS`. Computed once per run. The station reports it
+    /// itself, so it serves inventory (the same binary everywhere), not proof.
+    /// Empty when the file could not be read and from older agents.
+    pub agent_sha256: String,
 }
 
 /// Values of `Report.state` (WP-25).
@@ -499,6 +504,33 @@ mod tests {
         // A report from before WP-25 is a regular report with unknown interval and boot time.
         let r: Report = serde_json::from_str(old).unwrap();
         assert_eq!((r.state.as_str(), r.interval_s, r.boot_time), (state::REGULAR, 0, 0));
+    }
+
+    #[test]
+    fn agent_sha256_is_optional() {
+        // A report from before WP-16b has no binary fingerprint.
+        let old: Report = serde_json::from_str(r#"{"protocol":1,"hostname":"LAB01","boot_time":1800000000}"#).unwrap();
+        assert_eq!((old.hostname.as_str(), old.agent_sha256.as_str()), ("LAB01", ""));
+        // The new field round-trips.
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let r = Report { hostname: "LAB01".into(), agent_sha256: sha.into(), ..Default::default() };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains(&format!(r#""agent_sha256":"{sha}""#)), "{json}");
+        let back: Report = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.agent_sha256, sha);
+        // An empty value (file not readable) loads as empty.
+        let empty: Report = serde_json::from_str(r#"{"agent_sha256":""}"#).unwrap();
+        assert!(empty.agent_sha256.is_empty());
+        // A server from before WP-16b ignores the field.
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        #[allow(dead_code)]
+        struct OlderReport {
+            hostname: String,
+            boot_time: i64,
+        }
+        let older: OlderReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(older.hostname, "LAB01");
     }
 
     #[test]
