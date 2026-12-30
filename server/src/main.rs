@@ -56,7 +56,7 @@ type Database = Arc<Mutex<Connection>>;
 
 struct AppState {
     require_station_key: bool,
-    tls_install: Option<(String, String)>,
+    tls_pin: Option<String>,
     notifications: notify::Live,
     db: Database,
     reader: Database,
@@ -230,10 +230,12 @@ async fn p_coverage_import(State(st): State<Shared>, Extension(actor): Extension
 
 async fn p_hosts(State(st): State<Shared>, Query(q): Query<filters::Query>) -> Response {
     let available = st.available_agent();
-    let install = st.tls_install.clone();
+    let state = st.clone();
     page(&st, move |c| {
         let mut v = View::new(c, &q, "/hosts", now());
-        v.tls_install = install;
+        if auth::show_controls() {
+            v.tls_install = state.tls_pin.as_ref().map(|pin| (state.settings.install_url(c), pin.clone()));
+        }
         v.available_agent = available;
         web::hosts(c, &v)
     }).await
@@ -426,7 +428,7 @@ async fn main() {
     let http = env("AO_LISTEN_HTTP", "");
     let identity = tls::load(&env("AO_TLS_CERT", ""), &env("AO_TLS_KEY", ""), &http)
         .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
-    let tls_install = identity.as_ref().map(|id| (notify::dashboard_url(&listen, true, env), id.pin.clone()));
+    let tls_pin = identity.as_ref().map(|id| id.pin.clone());
     let listener = bind(&listen).await;
     let legacy = if http.is_empty() { None } else { Some(bind(&http).await) };
     let (db, reader) = match connections(&db_path) {
@@ -458,7 +460,7 @@ async fn main() {
         "0" => false, "1" => true,
         _ => { eprintln!("AO_REQUIRE_STATION_KEY musí být 0 nebo 1."); std::process::exit(2) }
     };
-    let state: Shared = Arc::new(AppState { require_station_key, tls_install, db, reader, token, auth, settings, agent_dir, notifications });
+    let state: Shared = Arc::new(AppState { require_station_key, tls_pin, db, reader, token, auth, settings, agent_dir, notifications });
 
     // Record timeouts even without dashboard traffic or notification channels.
     {

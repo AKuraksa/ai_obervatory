@@ -55,6 +55,8 @@ struct Current {
     directory: Option<Arc<ldap::Directory>>,
 }
 
+type AttemptLocks = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
 pub struct Config {
     pub disabled: bool,
     basic: bool,
@@ -62,6 +64,7 @@ pub struct Config {
     pub http_login: bool,
     idle: AtomicI64,
     directory: RwLock<Current>,
+    attempts: std::sync::Mutex<AttemptLocks>,
 }
 
 /// Idle session lifetime from AO_SESSION_IDLE_SECONDS.
@@ -86,6 +89,7 @@ impl Config {
             basic,
             http_login,
             idle: AtomicI64::new(IDLE),
+            attempts: Default::default(),
             directory: RwLock::new(Current { generation: 0, directory: directory.map(Arc::new) }),
         }
     }
@@ -120,6 +124,7 @@ impl Config {
             basic: crate::env("AO_BASIC_AUTH", "0") == "1",
             http_login,
             idle: AtomicI64::new(idle),
+            attempts: Default::default(),
         })
     }
 
@@ -127,6 +132,22 @@ impl Config {
     pub fn scripts(db: &crate::Database) -> Self {
         bootstrap(&mut db.try_lock().unwrap(), "admin", "test").unwrap();
         Self::testing(None, false, true, false)
+    }
+
+    // Serialize the check through the audit commit for one IP only. Concurrent
+    // probes must not all see the same remaining attempt before the first bind finishes.
+    async fn attempt(&self, ip: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut active = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, lock| lock.strong_count() > 0);
+            let entry = active.entry(ip.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     fn current(&self) -> (u64, Option<Arc<Directory>>) {
@@ -409,7 +430,7 @@ fn hash_id(id: &str) -> Vec<u8> {
 
 /// The dashboard runs without TLS because the administrator allowed HTTP sign-in.
 pub fn plain(st: &Shared) -> bool {
-    st.auth.http_login && st.tls_install.is_none()
+    st.auth.http_login && st.tls_pin.is_none()
 }
 
 /// Who may reach the signed-in dashboard: anyone over TLS, the server itself,
@@ -513,30 +534,67 @@ enum Verification {
     Domain(String, ldap::Outcome),
 }
 
+// Return the number of previous failures for backoff, or None when limited.
+fn check_login_limit(tx: &Transaction, ip: &str) -> Result<Option<u32>> {
+    let at = now();
+    let failures: u32 = tx.query_row(
+        "SELECT count(*) FROM audit_log WHERE action='login.failed' AND ip=?1 AND at>?2",
+        params![ip, at - 60],
+        |r| r.get(0),
+    )?;
+    if failures < 5 {
+        return Ok(Some(failures));
+    }
+    tx.execute(
+        "INSERT INTO audit_log(at,actor,ip,action,target)
+        SELECT ?1,'',?2,'login.limited','' WHERE NOT EXISTS(
+            SELECT 1 FROM audit_log WHERE at>?1-60 AND ip=?2 AND action='login.limited')",
+        params![at, ip],
+    )?;
+    Ok(None)
+}
+
+// A settings probe never creates an account or changes membership or sessions.
+pub(crate) async fn probe_login(
+    st: &Shared, actor: &Actor, directory: &Directory, name: &str, password: &str,
+) -> std::result::Result<ldap::Probe, StatusCode> {
+    let guard = st.auth.attempt(&actor.ip).await;
+    let ip = actor.ip.clone();
+    let failures = write(st, move |tx| check_login_limit(tx, &ip)).await?
+        .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+    let probe = directory.probe(name, password).await;
+    let outcome = probe.outcome;
+    if !matches!(outcome, Outcome::Member { .. }) {
+        let ip = actor.ip.clone();
+        let name = name.to_owned();
+        write(st, move |tx| {
+            let known = known_ad(tx, &name)?;
+            if outcome == Outcome::Unavailable {
+                audit(tx, &known, &ip, "login.unavailable", "AD")
+            } else {
+                audit(tx, &known, &ip, "login.failed", "")
+            }
+        }).await?;
+    }
+    drop(guard);
+    if matches!(outcome, Outcome::Invalid | Outcome::NoGroup) {
+        tokio::time::sleep(Duration::from_millis(250 << failures)).await;
+    }
+    Ok(probe)
+}
+
 async fn authenticate(
     st: &Shared,
     ip: String,
     login: Login,
     mode: Mode,
 ) -> std::result::Result<(Actor, String), StatusCode> {
+    let guard = st.auth.attempt(&ip).await;
     let slot = HASH_SLOTS.acquire().await.map_err(|_| ERROR)?;
     let (generation, directory) = st.auth.current();
     let directory_name = directory.as_ref().and_then(|d| d.account(&login.username));
     let attempt = write(st, move |tx| {
-        let failures: u32 = tx.query_row(
-            "SELECT count(*) FROM audit_log WHERE action='login.failed' AND ip=?1 AND at>?2",
-            params![ip, now() - 60],
-            |r| r.get(0),
-        )?;
-        if failures >= 5 {
-            tx.execute(
-                "INSERT INTO audit_log(at,actor,ip,action,target)
-                SELECT ?1,'',?2,'login.limited','' WHERE NOT EXISTS(
-                    SELECT 1 FROM audit_log WHERE at>?1-60 AND ip=?2 AND action='login.limited')",
-                params![now(), ip],
-            )?;
-            return Ok(None);
-        }
+        let Some(failures) = check_login_limit(tx, &ip)? else { return Ok(None) };
         let account = credentials(tx, &login.username, ip.clone())?;
         let domain = if let (None, Some(name)) = (&account, directory_name) {
             let conflict = tx.query_row(
@@ -590,10 +648,19 @@ async fn authenticate(
         finish_login(tx, verification, &ip, mode, idle, maximum)
     })
     .await?;
+    drop(guard);
     if matches!(user, Err(StatusCode::UNAUTHORIZED)) {
         tokio::time::sleep(Duration::from_millis(250 << failures)).await;
     }
     user
+}
+
+fn known_ad(tx: &Transaction, name: &str) -> Result<String> {
+    Ok(tx.query_row(
+        "SELECT username FROM accounts WHERE kind='ad' AND username=?1",
+        [name],
+        |r| r.get::<_, String>(0),
+    ).optional()?.map(|n| format!("{n} (AD)")).unwrap_or_default())
 }
 
 // Keep role synchronization, session issuance and audit atomic. Rejections
@@ -610,15 +677,7 @@ fn finish_login(
     let (candidate, known) = match verification {
         Verification::Local(candidate, name) => (candidate, name),
         Verification::Domain(name, outcome) => {
-            let known = tx
-                .query_row(
-                    "SELECT username FROM accounts WHERE kind='ad' AND username=?1",
-                    [&name],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|n| format!("{n} (AD)"))
-                .unwrap_or_default();
+            let known = known_ad(tx, &name)?;
             match outcome {
                 ldap::Outcome::Unavailable => {
                     audit(tx, &known, ip, "login.unavailable", "AD")?;
@@ -811,7 +870,7 @@ async fn authorize(
     headers: &HeaderMap,
     post: bool,
 ) -> std::result::Result<Access, StatusCode> {
-    let https = st.tls_install.is_some();
+    let https = st.tls_pin.is_some();
     if post && !same_origin(headers, https) {
         return Err(StatusCode::FORBIDDEN);
     }

@@ -15,7 +15,7 @@ pub fn state(dir: &std::path::Path, path: &str) -> Shared {
     let (db, reader) = connections(path).unwrap();
     Arc::new(AppState {
         require_station_key: false,
-        tls_install: None,
+        tls_pin: None,
         notifications: Default::default(),
         db, reader,
         token: "t".repeat(16),

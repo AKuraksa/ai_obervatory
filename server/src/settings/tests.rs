@@ -82,7 +82,7 @@ fn state(env: &[(&str, &str)]) -> Shared {
     let auth = crate::auth::Config::scripts(&db);
     Arc::new(crate::AppState {
         require_station_key: false,
-        tls_install: None,
+        tls_pin: None,
         notifications: Default::default(),
         db,
         reader,
@@ -194,13 +194,16 @@ async fn saved_values_apply_without_restart_and_are_audited() {
 
 #[tokio::test]
 async fn server_env_locks_its_group_and_wins() {
-    let env = [("AO_LDAP_URL", "ldaps://dc.demo.test"), ("AO_RETENTION_DAYS", "90"), ("AO_SLACK_WEBHOOK_URL", "https://hooks.slack.com/env-secret")];
+    let env = [("AO_LDAP_URL", "ldaps://dc.demo.test"), ("AO_RETENTION_DAYS", "90"),
+        ("AO_SLACK_WEBHOOK_URL", "https://hooks.slack.com/env-secret"), ("AO_DASHBOARD_URL", "https://127.0.0.1:8443")];
     let st = state(&env);
     {
         let c = st.db.lock().await;
         c.execute_batch("INSERT INTO settings VALUES('AO_LDAP_DOMAIN','LAB,demo.test',1,'x');
             INSERT INTO settings VALUES('AO_RETENTION_DAYS','10',1,'x');
+            INSERT INTO settings VALUES('AO_DASHBOARD_URL','https://127.0.0.1:9443',1,'x');
             INSERT INTO settings VALUES('AO_WEBHOOK_MIN','low',1,'x');").unwrap();
+        assert_eq!(st.settings.install_url(&c), "https://127.0.0.1:8443");
     }
     let store = load(&*st.db.lock().await).unwrap();
     {
@@ -420,6 +423,43 @@ async fn ad_tests_without_and_with_a_service_account() {
         assert!(fake.connections.load(Ordering::SeqCst) >= 6);
     })
     .await;
+}
+
+#[tokio::test]
+async fn settings_and_sign_in_share_the_ip_limit_before_binding() {
+    let fake = fake::start(&[("alice", fake::user("pw", true, true))]).await;
+    with_server(&[], move |client| {
+        // Use the cookie so Basic authentication cannot mask a missing check on /settings.
+        let cookie = client.login("admin", "test").cookie.unwrap();
+        let mut login = ad_form(&fake, false, "login");
+        login.extend([("test_user", "unknown-user"), ("test_password", "bad-sample-pw")]);
+        let body = encode(&login);
+        let probe = || client.send("POST", "/settings", None, &cookie, Some(&body));
+        assert_eq!(client.login("admin", "wrong").status, 401);
+        for _ in 0..3 {
+            assert!(probe().body.contains("neplatné jméno nebo heslo"));
+        }
+        // Two simultaneous requests compete for the last attempt.
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(probe);
+            let b = probe();
+            (a.join().unwrap(), b)
+        });
+        let (last, denied) = if a.status == 429 { (b, a) } else { (a, b) };
+        assert_eq!(last.status, 200);
+        assert_eq!(denied.status, 429);
+        assert!(denied.body.contains("Příliš mnoho pokusů"));
+        assert_eq!(client.login("admin", "test").status, 429);
+        assert_eq!(fake.connections.load(Ordering::SeqCst), 4);
+        let log = client.audit();
+        assert_eq!(log.matches("login.failed").count(), 5);
+        assert_eq!(log.matches("settings.test.login").count(), 4);
+        assert_eq!(log.matches("login.limited").count(), 1);
+        assert!(!log.contains("unknown-user") && !log.contains("bad-sample-pw"));
+        client.st.db.blocking_lock().execute("UPDATE audit_log SET at=at-61 WHERE action='login.failed'", []).unwrap();
+        assert_eq!(probe().status, 200);
+        assert_eq!(fake.connections.load(Ordering::SeqCst), 5);
+    }).await;
 }
 
 #[tokio::test]

@@ -65,7 +65,8 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
     let mut st = crate::test_support::state(&dir,":memory:");
     let auth = crate::auth::Config::scripts(&st.db);
     Arc::get_mut(&mut st).unwrap().auth = auth;
-    Arc::get_mut(&mut st).unwrap().tls_install = Some((secure.clone(),fingerprint.clone()));
+    Arc::get_mut(&mut st).unwrap().tls_pin = Some(fingerprint.clone());
+    Arc::get_mut(&mut st).unwrap().settings = crate::settings::Live::testing_at(&addr.to_string(), true, &[]);
     let (tx,rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(crate::serve(st,socket,Some(identity),Some(legacy),async { let _ = rx.await; }));
     // A client that never starts TLS must not stall others.
@@ -100,6 +101,14 @@ async fn trusted_https_and_legacy_http_share_state_but_only_tls_serves_admin_pag
         let expected = proto::station::fingerprint(&"5a".repeat(32)).unwrap();
         assert!(detail.contains("HTTPS") && detail.contains(&proto::station::short(&expected)));
         assert!(html.contains(&format!("-Server {secure} -Pin {fingerprint}")));
+        for (setting, expected) in [("https://127.0.0.1:9443/", "https://127.0.0.1:9443"), ("", secure.as_str())] {
+            let saved = agent.post(&format!("{secure}/settings")).set("Cookie", cookie).set("Origin", &secure)
+                .send_form(&[("group", "notify"), ("AO_DASHBOARD_URL", setting)]).unwrap();
+            assert_eq!(saved.status(), 303);
+            let html = page("/hosts");
+            assert!(html.contains(&format!("-Server {expected} -Pin {fingerprint}")));
+            assert!(html.contains(&format!("--server {expected} --token TOKEN --pin {fingerprint}")));
+        }
         let downgrade = agent.post(&format!("{http}/api/v1/report")).set("Authorization","Bearer tttttttttttttttt")
             .send_string(r#"{"hostname":"LAB"}"#);
         assert!(matches!(downgrade,Err(ureq::Error::Status(403,_))));
