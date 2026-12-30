@@ -540,7 +540,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 320 testů prošlo (149 agent, 13 protokol, 152 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 330 testů prošlo (149 agent, 13 protokol, 162 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
