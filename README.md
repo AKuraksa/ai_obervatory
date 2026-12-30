@@ -311,6 +311,21 @@ Každé hlášení nese stav stanice: `start` po startu agenta, `stop` při zast
 - **Stanice bez klíče** (starší agent) mají v nástěnce štítek „bez klíče“. Po přechodu všech stanic nastavte `AO_REQUIRE_STATION_KEY=1`.
 - `ao-agent send` bez práv správce klíč nepřečte a odešle hlášení jako agent bez klíče. Se `--server` nebo `AO_SERVER` na jinou adresu se klíč neposílá.
 
+**Odpověď serveru.** Na hlášení server odpoví jen `{"ok":true}` nebo `{"ok":false}` a stavovým kódem HTTP, bez textu a dalších polí. Platí to i pro chyby, které hlásí samotný webový framework (příliš velké tělo, jiná metoda než POST). Důvod odmítnutí server zapíše jen do svého logu (`journalctl -u ai-observatory`, řádek `report odmítnut (IP, kód): …`), bez tokenu a klíče. Agent tělo odpovědi nečte ani neukládá. Důvod pro log a `ao-agent status` odvodí z kódu:
+
+| Kód | Hláška agenta | Co udělat |
+|---|---|---|
+| 200 | (doručeno, i opakovaná dávka) | nic |
+| 401 | `neplatný token` | sjednotit `Token` v registru agenta s `AO_TOKEN` na serveru |
+| 403 | `server odmítl klíč stanice – je potřeba zrušit vazbu stanice na nástěnce` | stanice má nový klíč (reinstalace, obnova image): v detailu stanice **Zrušit vazbu klíče**. Jiná stanice se stejným jménem je podezřelá, vazbu nerušte |
+| 403 | `server odmítl hlášení bez klíče stanice` | agent běží bez přístupu ke klíči (např. `send` bez práv správce), nebo server vyžaduje klíč (`AO_REQUIRE_STATION_KEY=1`). Spusťte agenta jako službu, případně zrušte vazbu |
+| 400 | `hlášení odmítnuto jako chybné` | neplatné JSON, jméno stanice nebo formát klíče stanice. Podrobnost je v logu serveru |
+| 413 | `hlášení je příliš velké` | tělo nad 16 MiB, podrobnost v logu serveru |
+| 429, 503 | `server přetížen` | nic, agent dávku podrží a zkusí znovu za 2 min, pak s rostoucí prodlevou, nejpozději v dalším intervalu. To platí pro každé odmítnutí |
+| 5xx | `chyba na serveru` | podrobnost v logu serveru |
+
+Starší server posílá ve `{"ok":...}` ještě text `message`. Nový agent s ním funguje, text jen ignoruje.
+
 ## Aktualizace
 
 Data, hesla, token, certifikát i port zůstávají. Na serveru stačí
@@ -470,7 +485,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 299 testů prošlo (136 agent, 12 protokol, 145 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 302 testů prošlo (137 agent, 13 protokol, 146 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -493,6 +508,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | HTTPS na serveru | certifikát z OpenSSL, shoda otisku, chyby klíče a certifikátu, souběh s HTTP. Nová instalace s HTTPS na Debianu zatím neověřena |
 | TLS s otiskem v agentovi | správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, otisk jiného typu než REG_SZ ověření nevypne |
 | Klíč stanice | vytvoření, oprávnění, zachování při reinstalaci, smazání při odinstalaci, žádný klíč v logu ani spoolu (na dočasném klíči v HKCU). Server: první vazba, odmítnutí, hodinové souhrny, rušení vazby, povinný klíč |
+| Odpověď serveru jen `{"ok":...}` | přesné tělo pro 200, opakovanou dávku, 401, 403, 400, 413 a 405 přes HTTP. Agent: hláška podle kódu se serverem nového i starého formátu na 127.0.0.1, tělo odpovědi se nedostane do logu ani `status.json` |
 | Účty, role a audit | přihlášení, vypršení relace, omezení pokusů, vynucená změna hesla, blokace, oprávnění, ochrana posledního správce, CSRF, audit, retence |
 | Přihlášení AD | syntetický server LDAPS: skupinové filtry, změny rolí, chybná hesla, cizí identita, kontrola certifikátu, časový limit, délka relace, místní přihlášení při výpadku. Skutečné AD a vnořené členství neověřeny |
 | Nastavení v nástěnce | uložení bez restartu, přednost `server.env`, neplatné hodnoty, tajné hodnoty mimo HTML a audit, testy AD, ukončení relací při ztrátě členství |

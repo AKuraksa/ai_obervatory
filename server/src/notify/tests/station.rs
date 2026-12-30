@@ -62,7 +62,7 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
         response(post().set(HEADER,&a).send_string(valid),200);
         response(post().set(HEADER,&a.to_ascii_uppercase()).send_string(valid),200);
         let error = response(post().set(HEADER,&b).send_string(forged),403);
-        assert_eq!(serde_json::from_str::<Value>(&error).unwrap(), json!({"ok":false,"error":"station key mismatch"}));
+        assert_eq!(error, r#"{"ok":false}"#);
         response(post().send_string(forged),403);
         response(post().set(HEADER,"malformed").send_string(forged),400);
         let html = page("/host/LAB");
@@ -111,6 +111,66 @@ async fn station_binding_refusal_alert_and_authenticated_replacement() {
     for table in ["station_refusals","station_key_alerts","hosts","webhook_queue"] {
         assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r| r.get::<_,i64>(0)).unwrap(),0);
     }
+}
+
+#[tokio::test]
+async fn report_answers_carry_only_ok_and_the_status() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let st = state(None);
+    let base = listen(&st).await;
+    let url = format!("{base}/api/v1/report");
+    let a = "a5".repeat(32);
+    let b = "bf".repeat(32);
+    let target = url.clone();
+    tokio::task::spawn_blocking(move || {
+        let client = client(Duration::from_secs(5));
+        let post = || client.post(&target).set("Authorization",TOKEN);
+        let batch = r#"{"hostname":"LAB","report_id":"0123456789abcdef0123456789abcdef"}"#;
+        let cases: Vec<(&str, std::result::Result<ureq::Response,ureq::Error>, u16)> = vec![
+            ("accepted", post().set(HEADER,&a).send_string(batch), 200),
+            ("same batch again", post().set(HEADER,&a).send_string(batch), 200),
+            ("any content type", post().set(HEADER,&a).set("Content-Type","text/plain").send_string(EMPTY), 200),
+            ("no token", client.post(&target).set(HEADER,&a).send_string(EMPTY), 401),
+            ("wrong token", client.post(&target).set("Authorization","Bearer wrong-token-0000000000").send_string(EMPTY), 401),
+            ("another key", post().set(HEADER,&b).send_string(EMPTY), 403),
+            ("no key for a bound station", post().send_string(EMPTY), 403),
+            ("malformed key", post().set(HEADER,"malformed").send_string(EMPTY), 400),
+            ("not JSON", post().set(HEADER,&a).send_string("{\"hostname\":"), 400),
+            ("bad hostname", post().set(HEADER,&a).send_string(r#"{"hostname":"LAB 01"}"#), 400),
+            ("wrong method", client.get(&target).set("Authorization",TOKEN).call(), 405),
+        ];
+        for (what, result, status) in cases {
+            let resp = crate::test_support::expect(result, status);
+            assert_eq!(resp.content_type(), "application/json", "{what}");
+            let ok = status == 200;
+            assert_eq!(resp.into_string().unwrap(), format!(r#"{{"ok":{ok}}}"#), "{what}");
+        }
+    }).await.unwrap();
+
+    // Too large: axum's own rejection is plain text without the layer.
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /api/v1/report HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {TOKEN}\r\n\
+        Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{", (16 << 20) + 1);
+    socket.write_all(head.as_bytes()).await.unwrap();
+    // axum refuses only once the limit is read; it may close before the last byte.
+    let filler = vec![b' '; 1 << 20];
+    for _ in 0..17 {
+        if socket.write_all(&filler).await.is_err() { break; }
+    }
+    // Read until the answer is complete; the server may close without waiting for the rest.
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let _ = timeout(Duration::from_secs(5), async {
+        while !String::from_utf8_lossy(&reply).ends_with('}') {
+            match socket.read(&mut chunk).await { Ok(0) | Err(_) => break, Ok(n) => reply.extend_from_slice(&chunk[..n]) }
+        }
+    }).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+    assert!(reply.ends_with("\r\n\r\n{\"ok\":false}"), "{reply}");
+    let c = st.db.lock().await;
+    assert_eq!(stored(&c).1, 3, "only the accepted reports count");
 }
 
 async fn key_report(st: &crate::Shared, host: &str, at: i64, byte: Option<u8>) -> db::Outcome {
@@ -198,7 +258,7 @@ async fn station_required_rejects_legacy_and_counts_omit_identity() {
     tokio::task::spawn_blocking(move || {
         let client = client(Duration::from_secs(5));
         let post = || client.post(&format!("{base}/api/v1/report")).set("Authorization",TOKEN);
-        response(post().send_string(EMPTY),403);
+        assert_eq!(response(post().send_string(EMPTY),403), r#"{"ok":false}"#);
         response(post().set(HEADER,&"ff".repeat(32)).send_string(EMPTY),200);
         response(post().send_string(EMPTY),403);
     }).await.unwrap();
