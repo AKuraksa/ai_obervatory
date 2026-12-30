@@ -456,7 +456,16 @@ async fn main() {
                 std::process::exit(2);
             }
         };
-        match backup::create(std::path::Path::new(&db_path), target) {
+        let db = std::path::Path::new(&db_path);
+        if matches!(db.try_exists(), Ok(false)) {
+            if target.is_none() {
+                println!("Databáze {db_path} zatím neexistuje, záloha se přeskakuje.");
+                return;
+            }
+            eprintln!("Zálohování selhalo: Databáze {db_path} neexistuje.");
+            std::process::exit(1);
+        }
+        match backup::create(db, target) {
             Ok(path) => println!("Záloha databáze: {}", path.display()),
             Err(e) => {
                 eprintln!("Zálohování selhalo: {e}");

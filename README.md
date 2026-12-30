@@ -320,7 +320,7 @@ Data, hesla, token, certifikát i port zůstávají. Na serveru stačí
 cd ~/ai_obervatory && git pull && bash build.sh update
 ```
 
-Skript sestaví server i agenta pro Windows. Při aktualizaci instalátor ještě před výměnou serveru zazálohuje běžící databázi pod účtem služby. Při chybě zálohy se aktualizace zastaví. Po výměně binárek se služba restartuje a při startu převede databázi na nové schéma. Před aktualizací si uschovejte také dosavadní binárku `/usr/local/bin/ao-server` a odpovídající konfiguraci.
+Skript sestaví server i agenta pro Windows. Při aktualizaci instalátor ještě před výměnou serveru zazálohuje běžící databázi pod účtem služby. Pokud soubor databáze zatím neexistuje, zálohu přeskočí a pokračuje. Při chybě zálohy vypíše důvod, odstraní `ao-server.new` a skončí s chybou. Původní server běží dál. Po úspěšné výměně binárek se služba restartuje a při startu převede databázi na nové schéma. Před aktualizací si uschovejte také dosavadní binárku `/usr/local/bin/ao-server` a odpovídající konfiguraci.
 
 - **Stanice přes GPO:** nahrajte nový `ao-agent.exe` z **Stanice → Stáhnout agenta** do `\\DOMENA\NETLOGON\AIObservatory\`. Naplánovaná úloha ho do hodiny nasadí, bez restartu a odinstalace.
 - **Jednotlivá stanice:** spusťte nový `.\ao-agent.exe install` jako správce. Služba se zastaví, program se vymění a služba se znovu spustí. Konfigurace zůstane.
@@ -340,6 +340,8 @@ sudo -u ai-observatory /usr/local/bin/ao-server backup \
 Příkaz čte zdroj z `AO_DB` (výchozí `/var/lib/ai-observatory/ao.db`). U jiné cesty použijte `sudo -u ai-observatory env AO_DB=/cesta/data.db /usr/local/bin/ao-server backup /cesta/kopie.bak`. Cílová složka musí být zapisovatelná pro službu a podporovat pevné odkazy. Cílový soubor nesmí existovat. SQLite zahrne i potvrzené změny z WAL. Samostatnou kopii server před zveřejněním pod cílovým názvem ověří pomocí `quick_check`. Vlastní ji účet, pod kterým příkaz běžel, na Debianu s právy `0600`.
 
 **Automatické zálohy** vznikají při aktualizaci vedle databáze pod názvem `ao.db.<číslo schématu před migrací>.<datum a čas UTC>.bak`. Při vlastní cestě se použije název souboru z `AO_DB` v `server.env`. Instalátor uchová tři poslední automatické zálohy napříč verzemi schématu. Pro ruční kopie volte jiné názvy. Záloha může obsahovat přihlašovací údaje integrací. Uchovávejte chráněnou kopii také mimo server spolu s `/etc/ai-observatory/server.env`, certifikátem, soukromým klíčem a odpovídající verzí serveru.
+
+**Když databáze chybí**, ani jeden příkaz nezaloží databázi ani zálohu. Instalační příkaz `ao-server backup-before-update` vypíše „`Databáze <cesta> zatím neexistuje, záloha se přeskakuje.`“ a skončí s kódem 0. Ruční `ao-server backup <cíl>` vypíše chybu s cestou k chybějící databázi a skončí s kódem 1. Pokud jste očekávali existující data, ověřte cestu `AO_DB` a připojení datového disku.
 
 **Obnova** vrátí data ke chvíli pořízení snímku. Pozdější hlášení, změny vazeb i účtů v něm chybějí. Nejdřív ověřte kopii v izolovaném prostředí. Následující příklad spusťte jako správce v Bashi, upravte cesty a před spuštěním služby obnovte odpovídající konfiguraci a dvojici certifikátu a klíče, pokud se změnily.
 
@@ -507,7 +509,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 317 testů prošlo (148 agent, 12 protokol, 151 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 320 testů prošlo (148 agent, 12 protokol, 154 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -527,7 +529,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 
 | Co | Co testy pokrývají |
 |---|---|
-| Záloha a obnova | Kopie při zápisu do WAL, oprávnění na Windows, rotace podle data, start serveru nad obnoveným souborem, přihlášení a příjem hlášení na 127.0.0.1. Automatická záloha přes systemd a návrat ke starší verzi na Debianu čekají na ověření. |
+| Záloha a obnova | Kopie při zápisu do WAL, oprávnění na Windows, rotace podle data, start serveru nad obnoveným souborem, přihlášení a příjem hlášení na 127.0.0.1. Ověřeny oba příkazy při chybějící databázi, chyba při poškozené databázi a úklid instalátoru v simulaci. Automatická záloha přes systemd a návrat ke starší verzi na Debianu čekají na ověření. |
 | CSV, Přehled a Pokrytí | Odkazy a rozsah devíti exportů na syntetických datech, stažení čtenářem a audit, vysoká rizika podle stavu a počty stanic, posledních 24 hodin včetně hranice a omezení na import AD a OU. |
 | HTTPS na serveru | certifikát z OpenSSL, shoda otisku, chyby klíče a certifikátu, souběh s HTTP. Nová instalace s HTTPS na Debianu zatím neověřena |
 | TLS s otiskem v agentovi | správný otisk projde, jiný certifikát se odmítne před odesláním tokenu, `https://` bez otisku odmítne certifikát podepsaný sám sebou, otisk jiného typu než REG_SZ ověření nevypne |
