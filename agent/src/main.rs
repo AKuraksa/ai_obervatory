@@ -125,6 +125,25 @@ pub fn build_report(usage: Vec<Usage>, activity: Vec<Activity>, web: Vec<WebHit>
         state: String::new(),
         interval_s: 0,
         boot_time: win::boot_time(),
+        agent_sha256: agent_sha256().to_string(),
+    }
+}
+
+/// SHA-256 of the running `ao-agent.exe`, read once per run (a replaced file
+/// takes effect only with a restart of the service, which an upgrade does).
+fn agent_sha256() -> &'static str {
+    static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHA.get_or_init(|| own_sha256(std::env::current_exe()))
+}
+
+/// The fingerprint for the report, empty when the path or the file cannot be read.
+fn own_sha256(exe: std::io::Result<PathBuf>) -> String {
+    match exe.and_then(|p| file_sha256(&p)) {
+        Ok(h) => h,
+        Err(e) => {
+            log!("SHA-256 programu nelze spočítat: {e}");
+            String::new()
+        }
     }
 }
 
@@ -1900,6 +1919,29 @@ mod loop_tests {
         let own = binary_lines(std::env::current_exe());
         assert!(own[1].len() == "  SHA-256:       ".len() + 64, "{own:?}");
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn report_carries_sha256_of_the_program_or_nothing() {
+        let dir = std::env::temp_dir().join(format!("ao-reporthash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ao-agent.exe");
+        std::fs::write(&exe, b"abc").unwrap();
+        assert_eq!(own_sha256(Ok(exe.clone())), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // A file that cannot be read, or no path at all: the field stays empty.
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(own_sha256(Ok(exe)), "");
+        assert_eq!(own_sha256(Err(std::io::Error::other("x"))), "");
+        let _ = std::fs::remove_dir(&dir);
+        // The running program, the same value as `ao-agent status` prints, read once.
+        let own = agent_sha256();
+        assert_eq!(own, file_sha256(&std::env::current_exe().unwrap()).unwrap());
+        assert!(own.len() == 64 && own.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{own}");
+        assert!(std::ptr::eq(own, agent_sha256()), "computed more than once");
+        // The stop report repeats it from the last scan.
+        let scan = Report { agent_sha256: own.into(), ..Default::default() };
+        let stop = final_report(&scan, &Pending::default(), proto::state::STOP, &Config::default());
+        assert_eq!(stop.agent_sha256, own);
     }
 
     #[test]

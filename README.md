@@ -346,7 +346,7 @@ AI Observatory agent 3.0.0-beta.1+724b3c8.20261229T1622
   SHA-256:       <64 hex znaků, malými písmeny>
 ```
 
-Nástěnka otisk zatím neukazuje.
+Agent stejnou hodnotu posílá v každém hlášení (pole `agent_sha256`, spočítané jednou za běh služby). Nástěnka ho zatím neukazuje, zobrazení doplní server. Otisk hlásí stanice sama, slouží tedy k přehledu (všude stejná binárka), ne jako důkaz. Podepsaný a nepodepsaný soubor mají jiný otisk.
 
 **Reprodukovatelné sestavení.** Stejný commit sestavený stejnou verzí Rustu dá bajtově shodné `ao-agent.exe` a `ao-server` v jakékoli složce a pod jakýmkoli účtem. Časy ve verzi, v hlavičce PE a v archivech jsou časem commitu. Cesty ke zdrojům se v binárce nahradí pevnými `/build` a `/cargo`, takže neobsahuje jméno toho, kdo ji sestavil.
 
@@ -442,7 +442,7 @@ Struktura: `proto/` (formát hlášení), `agent/` (Windows), `server/` (API, SQ
 
 Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zkušební doméně se serverem na Debianu a dvěma stanicemi s Windows 11.
 
-**Automatické testy:** 244 testů prošlo (103 agent, 9 protokol, 126 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
+**Automatické testy:** 246 testů prošlo (104 agent, 10 protokol, 126 server, 6 SBOM a nástroje sestavení) a 10 testů podpisu.
 
 ### Ověřeno ve VM
 
@@ -475,7 +475,7 @@ Testy používají jen syntetická data a `127.0.0.1`. Ve VM se ověřuje ve zku
 | Výkon nástěnky | 300 stanic a 360 000 příkazů na syntetických datech |
 | Podpis a `-RequireSignature` / `-SignerThumbprint` | podpis přes `Set-AuthenticodeSignature`, odmítnutí nepodepsaného, nedůvěryhodného, cizího a pozměněného souboru. `signtool`, `osslsigncode`, časové razítko a certifikát důvěryhodné CA neověřeny |
 | SBOM | všech 184 balíčků z `Cargo.lock` s verzí, licencí a checksumem |
-| SHA-256 programu v `ao-agent status` | test a ruční `status` na vývojové stanici |
+| SHA-256 programu v `ao-agent status` a v hlášení | test a ruční `status` na vývojové stanici. Hlášení: test pole v protokolu a výpočtu v agentovi, ve VM neověřeno |
 | Reprodukovatelné sestavení ve Windows | dvě sestavení jednoho commitu v různých složkách dala shodných všech 7 souborů. Na jiném počítači a pod jiným účtem neověřeno |
 
 ### Zatím neověřeno
